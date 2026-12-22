@@ -20,6 +20,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScreen>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSortFilterProxyModel>
 #include <QSplitter>
@@ -67,6 +68,45 @@ void ReaAnalysisDialog::populateViews() {
         view_->setItemData(view_->count()-1,tip,Qt::ToolTipRole);
     }
     if (!official) view_->setCurrentIndex(view_->findData("overview"));
+}
+
+void ReaAnalysisDialog::updateFileInputs(const QString& id) {
+    const bool pair = ReaViews::needsOther(id);
+    const bool directory = ReaViews::needsDirectory(id);
+    const auto* material = ReaCatalogLabels::managedInput(id);
+    const auto next = material ? id : QString{};
+    if (next!=materialView_) {
+        // Never reinterpret a comparison file as evidence or carry one JSON
+        // format into the other operation. Keep the previous comparison intact.
+        const QSignalBlocker block(other_);
+        if (materialView_.isEmpty()) comparisonPath_ = other_->text();
+        other_->setText(material ? QString{} : comparisonPath_);
+        materialView_ = next;
+    }
+    baseTarget_->setText(material ? QStringLiteral("程序集") : QStringLiteral("基准文件"));
+    otherTarget_->setText(material ? QStringLiteral("JSON 资料") : QStringLiteral("对比文件"));
+    baseTarget_->setShortcut(material ? QKeySequence(Qt::AltModifier | Qt::Key_1) : QKeySequence{});
+    otherTarget_->setShortcut(material ? QKeySequence(Qt::AltModifier | Qt::Key_2) : QKeySequence{});
+    baseTarget_->setAccessibleName(material ? QStringLiteral("从文件树选择托管程序集") : baseTarget_->text());
+    otherTarget_->setAccessibleName(material ? QStringLiteral("从文件树选择%1 JSON").arg(material->name) : otherTarget_->text());
+    path_->setAccessibleName(material ? QStringLiteral("托管程序集的项目相对路径") :
+                             directory ? QStringLiteral("相对项目根目录的子目录路径") :
+                             pair ? QStringLiteral("基准文件的项目相对路径") : QStringLiteral("相对项目根目录的文件路径"));
+    path_->setPlaceholderText(material ? QStringLiteral("选择 .NET 程序集或输入项目相对路径") :
+                              directory ? QStringLiteral("选择项目内的子目录，或输入相对目录，如 build/app") :
+                              pair ? QStringLiteral("选择基准文件或输入项目相对路径")
+                                   : QStringLiteral("从文件树选择，或输入项目相对路径，如 bin/app.exe"));
+    other_->setAccessibleName(material ? QStringLiteral("%1 JSON 的项目相对路径").arg(material->name) :
+                                        QStringLiteral("对比文件的项目相对路径"));
+    other_->setPlaceholderText(material ? QStringLiteral("选择%1（UTF-8 JSON）或输入项目相对路径").arg(material->name) :
+                                         QStringLiteral("选择对比文件或输入项目相对路径"));
+    other_->setAccessibleDescription(material ? material->format : QString{});
+    other_->setToolTip(other_->accessibleDescription());
+    path_->setVisible(ReaViews::needsFile(id));
+    baseTarget_->setVisible(pair);
+    otherTarget_->setVisible(pair);
+    other_->setVisible(pair);
+    if (pair) (path_->text().isEmpty() ? baseTarget_ : otherTarget_)->setChecked(true);
 }
 
 ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* preview, QWidget* parent)
@@ -135,15 +175,12 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
 
     path_ = new QLineEdit;
     path_->setObjectName("reaFilePath");
-    path_->setAccessibleName(QStringLiteral("相对项目根目录的文件路径"));
     auto* fileLabel = new QLabel(QStringLiteral("项目文件"));
     fileLabel->setBuddy(path_);
     other_ = new QLineEdit;
     other_->setObjectName("reaOtherPath");
-    other_->setAccessibleName(QStringLiteral("对比文件的项目相对路径"));
-    other_->setPlaceholderText(QStringLiteral("选择对比文件或输入项目相对路径"));
-    baseTarget_ = new QRadioButton(QStringLiteral("基准文件"));
-    otherTarget_ = new QRadioButton(QStringLiteral("对比文件"));
+    baseTarget_ = new QRadioButton;
+    otherTarget_ = new QRadioButton;
     baseTarget_->setObjectName("reaBaseTarget");
     otherTarget_->setObjectName("reaOtherTarget");
     for (auto* field : {path_,other_}) {
@@ -200,6 +237,9 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     split_ = new QSplitter(Qt::Horizontal);
     split_->setChildrenCollapsible(false);
     auto* tree = new QTreeView;
+    auto* chooseCurrent = new QShortcut(tree);
+    chooseCurrent->setKeys({QKeySequence(Qt::Key_Return),QKeySequence(Qt::Key_Enter)});
+    chooseCurrent->setContext(Qt::WidgetShortcut);
     tree->setObjectName("reaFileTree");
     tree->setAccessibleName(QStringLiteral("当前项目的文件"));
     tree->setHeaderHidden(true);
@@ -367,12 +407,13 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         resetPreview();
         updateCollection();
     });
-    const auto updateView = [this,detail,tree,fileLabel,filterLabel,updateCollection,
+    const auto updateView = [this,detail,tree,chooseCurrent,fileLabel,filterLabel,updateCollection,
                              resultHint=result_->placeholderText(),hint,draftHint=hint->text()] {
         resetPreview();
         const auto id = view_->currentData().toString();
         const bool needsPath = ReaViews::needsFile(id), directory = ReaViews::needsDirectory(id);
-        const bool il = id=="il", compare = ReaViews::needsOther(id);
+        const bool il = id=="il", pair = ReaViews::needsOther(id);
+        const auto* material = ReaCatalogLabels::managedInput(id);
         const bool official = group_->currentIndex()>0;
         const bool collection = id=="inspect_analysis_view";
         if (collection) {
@@ -380,14 +421,15 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
             collection_->setCurrentIndex(0);
             filterLabel->setBuddy(collection_);
         } else filterLabel->setBuddy(query_);
-        hint->setText(collection ? QStringLiteral("草稿保留所选分析内容，不含筛选词和预览结果。编辑后可手动发送。") : draftHint);
+        hint->setText(material ? QStringLiteral("Alt+1 选择程序集，Alt+2 选择 JSON 资料。草稿仅附两条项目相对路径，不含资料内容或预览结果。") :
+                      collection ? QStringLiteral("草稿保留所选分析内容，不含筛选词和预览结果。编辑后可手动发送。") : draftHint);
         if (id=="inventory") {
             const QSignalBlocker filterSignals(availableOnly_);
             availableOnly_->setChecked(true);
         }
         availableOnly_->setVisible(id=="inventory");
         const auto* entry = ReaViews::officialEntry(id);
-        detail->setText(entry ? ReaCatalogLabels::inputLabel(id)+QStringLiteral(" · ")+entry->description
+        detail->setText(entry ? ReaCatalogLabels::inputLabel(id)+QStringLiteral(" · ")+ReaCatalogLabels::describe({},id).description
                               : view_->currentData(Qt::ToolTipRole).toString());
         view_->setToolTip(view_->currentData(Qt::ToolTipRole).toString().toHtmlEscaped());
         updateCollection();
@@ -401,24 +443,20 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
             alternatePath_ = previous;
             directoryMode_ = directory;
         }
-        fileLabel->setVisible(needsPath && !compare);
+        fileLabel->setVisible(needsPath && !pair);
         fileLabel->setText(directory ? QStringLiteral("项目子目录") : QStringLiteral("项目文件"));
-        path_->setVisible(needsPath);
-        path_->setAccessibleName(directory ? QStringLiteral("相对项目根目录的子目录路径") : QStringLiteral("相对项目根目录的文件路径"));
-        path_->setPlaceholderText(directory ? QStringLiteral("选择项目内的子目录，或输入相对目录，如 build/app") :
-                                  compare ? QStringLiteral("选择基准文件或输入项目相对路径")
-                                          : QStringLiteral("从文件树选择，或输入项目相对路径，如 bin/app.exe"));
-        baseTarget_->setVisible(compare);
-        otherTarget_->setVisible(compare);
-        other_->setVisible(compare);
-        if (compare) (path_->text().isEmpty() ? baseTarget_ : otherTarget_)->setChecked(true);
+        updateFileInputs(id);
+        chooseCurrent->setEnabled(material!=nullptr);
+        if (material) query_->setToolTip(QStringLiteral("仅筛选本地摘要条目，各页保留 REA 的结论。筛选词不会写入草稿。"));
         tree->setAccessibleName(directory ? QStringLiteral("选择当前项目内的子目录") : QStringLiteral("当前项目的文件"));
+        tree->setAccessibleDescription(material ? QStringLiteral("Alt+1 选择程序集，Alt+2 选择%1 JSON，用方向键和回车选择文件。").arg(material->name) : QString{});
         tree->setVisible(needsPath && tree->model());
         filterLabel->setText(collection ? QStringLiteral("分析内容") : il ? QStringLiteral("筛选方法") :
                              id=="inventory" ? QStringLiteral("查找工具") : QStringLiteral("筛选条目"));
         if (il) query_->setPlaceholderText(QStringLiteral("可选，按类型或方法名查找，如 Calculator 或 Add"));
         if (id=="inventory") query_->setPlaceholderText(QStringLiteral("搜索名称、分组、用途、支持范围或工具 ID"));
         inspect_->setText(official ? QStringLiteral("运行官方工具") : needsPath ? QStringLiteral("本地分析") : QStringLiteral("查询目录"));
+        result_->setAccessibleName(material ? ReaViews::label(id)+QStringLiteral(" · 只读摘要") : QStringLiteral("本地分析结果"));
         result_->setPlaceholderText(resultHint);
         if (!preview_) return;
         if (id=="inventory") inventorySearch_->start();
@@ -427,10 +465,12 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
             if (collection) result_->setPlaceholderText(QStringLiteral("选择分析内容和匹配的项目文件，点击“运行官方工具”分页查看结果。"));
             else if (!needsPath) result_->setPlaceholderText(QStringLiteral("无需选择文件。点击“运行官方工具”查看本地运行参数。"));
             else if (directory) result_->setPlaceholderText(QStringLiteral("选中项目子目录，再点击“运行官方工具”。不能选择项目根目录。"));
-            else if (compare) result_->setPlaceholderText(QStringLiteral("从文件树分别选择基准文件和对比文件，再点击“运行官方工具”。"));
+            else if (material) result_->setPlaceholderText(QStringLiteral("分别选择程序集与%1，再点击“运行官方工具”。\n\n%2")
+                .arg(material->name,material->format));
+            else if (pair) result_->setPlaceholderText(QStringLiteral("从文件树分别选择基准文件和对比文件，再点击“运行官方工具”。"));
             else result_->setPlaceholderText(QStringLiteral("选择项目文件，再点击“运行官方工具”。"));
         }
-        else if (compare) result_->setPlaceholderText(QStringLiteral("选择基准文件和对比文件，点击“本地分析”查看公开 API 的变化。"));
+        else if (pair) result_->setPlaceholderText(QStringLiteral("选择基准文件和对比文件，点击“本地分析”查看公开 API 的变化。"));
         else if (!needsPath) result_->setPlaceholderText(QStringLiteral("点击“查询目录”查看列表。可按名称或分组筛选。"));
     };
     connect(view_, &QComboBox::currentIndexChanged, this,updateView);
@@ -472,6 +512,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         };
         connect(tree->selectionModel(), &QItemSelectionModel::currentChanged, this,choose);
         connect(tree, &QTreeView::clicked, this,choose);
+        connect(chooseCurrent, &QShortcut::activated, this, [tree,choose] { choose(tree->currentIndex()); });
     }
     updateView();
     path_->setFocus();
@@ -514,8 +555,8 @@ QString ReaAnalysisDialog::projectTarget(QLineEdit* input, bool directory) {
         parent.setPath(info.filePath());
     }
     if (!verified) {
-        const auto target = directory ? QStringLiteral("子目录") : input==other_ ? QStringLiteral("对比文件") :
-            ReaViews::needsOther(view_->currentData().toString()) ? QStringLiteral("基准文件") : QStringLiteral("文件");
+        const auto target = directory ? QStringLiteral("子目录") : input==other_ ? otherTarget_->text() :
+            ReaViews::needsOther(view_->currentData().toString()) ? baseTarget_->text() : QStringLiteral("文件");
         error_->setText(QStringLiteral("请选择当前项目内可读取的%1。不能使用项目根目录、链接、受限路径或项目外路径。").arg(target));
         error_->show();
         input->setFocus();
@@ -683,6 +724,10 @@ void ReaAnalysisDialog::accept() {
             const auto* selected = ReaViews::selection(args["query"].toString());
             request_ = request + QStringLiteral("查看当前项目文件“%1”的%2（query=%3）。仅做只读静态分析，不运行文件。")
                 .arg(args["path"].toString(),selected->label,selected->selector);
+        } else if (const auto* material=ReaCatalogLabels::managedInput(id)) {
+            request_ = request + QStringLiteral("处理当前项目的托管程序集“%1”和%2 JSON“%3”。按 REA 回执概括%4，说明未核实之处。"
+                "仅做只读静态分析，不运行文件，不复述资料正文、源码、地址、路径或备注。")
+                .arg(args["path"].toString(),material->name,args["other"].toString(),material->result);
         } else if (!ReaViews::needsFile(id)) {
             request_ = request + QStringLiteral("查看本地运行参数，无需选择文件。");
         } else {

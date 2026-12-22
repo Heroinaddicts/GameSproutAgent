@@ -5,6 +5,7 @@ import json
 import re
 from DesktopFixture import GUIDANCE_TOOLS
 import ReaEngineeringOfficial as engineering
+import CheckReaManaged as managed
 
 
 PAIRS = {"compare_artifacts", "compare_managed_members", "compare_web_screenshots"}
@@ -74,6 +75,13 @@ def arguments(view):
     if view in PAIRS:
         args["other"] = f"Service/{view}-other.bin"
     return args
+
+
+def views():
+    # Assembly + JSON operations have their own native material and UI suite.
+    static = cases().keys()
+    assert static.isdisjoint(managed.VIEWS)
+    return static | managed.VIEWS
 
 
 def prepare(root):
@@ -183,7 +191,7 @@ def exercise(root, inspect, reject):
         return inspect("official-" + label, args)
 
     fixtures = cases()
-    count = len(fixtures)
+    count = len(views())
     index = run("index", {"view": "inventory"})
     assert index["total"] == index["official_tools"] == 285 and index["official_groups"] == 19, index
     assert index["available_views"] == 19 and index["callable_tools"] == count, index
@@ -202,14 +210,15 @@ def exercise(root, inspect, reject):
         assert page["callable"] == [row.split(" · ")[1] for row in page["items"]], page
         assert page["capabilities"].keys() == set(page["callable"]), page
         for name, cap in page["capabilities"].items():
-            shape = ("none" if name == SETTINGS else "pair" if name in PAIRS else
+            shape = ("assembly-json" if name in managed.VIEWS else
+                     "none" if name == SETTINGS else "pair" if name in PAIRS else
                      "directory" if name in DIRECTORIES else "file")
             assert cap["callable"] is True and cap["source"] == "rea-mcp" and cap["input"] == shape, cap
             assert cap["description"].strip(), name
             if name == engineering.DETAIL:
                 assert cap["selectors"].keys() == engineering.SELECTORS.keys() and all(cap["selectors"].values())
         listed.extend(page["items"])
-    assert len(listed) == count and {row.split(" · ")[1] for row in listed} == fixtures.keys(), listed
+    assert len(listed) == count and {row.split(" · ")[1] for row in listed} == views(), listed
     chinese = run("chinese", dict(query, query="available:程序集"))
     assert "managed · compare_managed_members" in chinese["items"] and set(chinese["items"]) <= set(listed), chinese
     # Guidance is exposed by its own native MCP server, never as a project file view.
@@ -333,7 +342,7 @@ def exercise(root, inspect, reject):
 
 def verify(completed):
     expected = {"rea-official-" + key for key in cases().keys() | EXTRA}
-    expected.update(f"rea-official-available-{offset}" for offset in range(0, len(cases()), PAGE))
+    expected.update(f"rea-official-available-{offset}" for offset in range(0, len(views()), PAGE))
     assert completed.keys() == expected, expected.symmetric_difference(completed)
     for view, (data, other, marker) in cases().items():
         key = "rea-official-" + view

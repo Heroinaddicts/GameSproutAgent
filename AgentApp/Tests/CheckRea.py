@@ -70,19 +70,24 @@ def inspect(root, suite, tools, messages, threads):
         assert key not in seen, key
         seen.add(key)
         rpc = "request-" + key
+        material = suite in ("managed", "managed-project") and args.get("view") in ReaInspection.ReaOfficial.managed.VIEWS
         send(id=rpc, method="item/tool/call", params=dict(
             threadId=thread, turnId=turn, callId=key, tool="rea_inspect", arguments=args))
         reply = next(messages)
-        assert reply["id"] == rpc and "error" not in reply, reply
+        assert reply["id"] == rpc and "error" not in reply, key if material or suite == "managed-project" else reply
         result = reply["result"]
-        assert result["success"] is (not failed), (key, result)
+        if material:
+            ReaInspection.ReaOfficial.managed.private(result)
+        assert result["success"] is (not failed), key if suite == "managed-project" else (key, result)
         item, = result["contentItems"]
-        assert item["type"] == "inputText" and item["text"], item
+        assert item["type"] == "inputText" and item["text"], key if suite == "managed-project" else item
         if thread == "unbound":
             assert "ExampleExport" not in item["text"]
             return
         body = json.loads(item["text"])
-        assert body["ok"] is result["success"], (key, body)
+        if material:
+            ReaInspection.ReaOfficial.managed.private(body)
+        assert body["ok"] is result["success"], key if suite == "managed-project" else (key, body)
         return body
 
     sample = dict(path=ReaInspection.SAMPLE, view="exports")
@@ -122,13 +127,20 @@ def inspect(root, suite, tools, messages, threads):
             completed[key] = (args, body)
         return body
 
-    ReaInspection.exercise(root, suite, tools, exercise_call)
-    ReaInspection.verify(suite, completed)
-    evidence = {"suite": suite, "received": len(seen), "verified": len(completed)}
+    if suite == "managed-project":
+        from CheckReaProject import exercise
+        evidence = exercise(root, tools, exercise_call)
+    else:
+        ReaInspection.exercise(root, suite, tools, exercise_call)
+        ReaInspection.verify(suite, completed, root)
+        evidence = {}
+    evidence.update(suite=suite, received=len(seen), verified=len(completed))
     if suite == "collections":
         from ReaEngineeringOfficial import SELECTORS
         evidence.update(selectors=sorted(SELECTORS), views=sorted(ReaInspection.inspection_views()),
                         pages=[completed[f"rea-collection-methods-Step-{index}"][1]["items"][0] for index in (0, 1)])
+    if suite == "managed":
+        evidence["material"] = (root / "material").read_text(encoding="ascii")
     return evidence
 
 
@@ -196,7 +208,7 @@ def check(args, root, suite):
     evidence = json.loads((root / "verified").read_bytes())
     assert evidence["suite"] == suite and evidence["received"] > evidence["verified"]
     assert (evidence["verified"] == 0) == (suite == "offline")
-    if suite == "collections":
+    if suite in ("collections", "managed"):
         assert (root / "preview-verified").is_file()
     assert not list(profile.glob("rea-*")), "REA did not release its private directory"
     assert (root / "p" / ReaInspection.SAMPLE).read_bytes() == ReaInspection.sample()

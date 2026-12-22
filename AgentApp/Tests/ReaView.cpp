@@ -14,8 +14,11 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
+#include <QRegularExpression>
 #include <QTextBrowser>
 #include <QThread>
 
@@ -27,8 +30,11 @@ class ReaView final : public AgentApp::IAgentView {
     IToolRunModule* tools_ = nullptr;
     QDir root_;
     QString id_;
-    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, First, Next, Back, Finished } step_ = Project;
+    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, First, Next, Back,
+                Verify, WrongDocument, Import, Finished } step_ = Project;
     QPointer<QDialog> dialog_;
+    QPointer<QPlainTextEdit> draft_;
+    QString materialPath_;
     QJsonArray pages_;
     bool pending_ = false;
     bool offline_ = false;
@@ -81,15 +87,20 @@ class ReaView final : public AgentApp::IAgentView {
         if (step == Cancel) cancelled->store(true);
     }
 
-    void showDetails(const QJsonObject& evidence) {
+    void showPreview(const QJsonObject& evidence) {
         for (auto* window : QApplication::topLevelWidgets()) {
             auto* open = window->findChild<QPushButton*>("reaAnalysisButton");
             if (!open || !open->isVisible() || !open->isEnabled()) continue;
+            draft_ = window->findChild<QPlainTextEdit*>("messageInput");
             open->click();
             dialog_ = window->findChild<QDialog*>("reaAnalysisDialog");
             break;
         }
         if (!dialog_ || !dialog_->isVisible()) return fail("REA dialog unavailable");
+        if (evidence["suite"] == "managed") {
+            materialPath_ = evidence["material"].toString();
+            return selectMaterial(false);
+        }
         const auto combo = [this](const char* id) { return dialog_->findChild<QComboBox*>(id); };
         auto* group = combo("reaViewGroup");
         auto* view = combo("reaView");
@@ -148,15 +159,85 @@ class ReaView final : public AgentApp::IAgentView {
         if (step_ == First) { step_ = Next; return next->click(); }
         if (step_ == Next) { step_ = Back; return back->click(); }
         dialog_->reject();
+        finishPreview();
+    }
+
+    void finishPreview() {
         QFile verified(root_.filePath("preview-verified"));
         if (!verified.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail("cannot record UI result");
         step_ = Finished;
         QCoreApplication::quit();
     }
 
+    void selectMaterial(bool importing) {
+        auto* group = dialog_->findChild<QComboBox*>("reaViewGroup");
+        auto* view = dialog_->findChild<QComboBox*>("reaView");
+        auto* assembly = dialog_->findChild<QLineEdit*>("reaFilePath");
+        auto* other = dialog_->findChild<QLineEdit*>("reaOtherPath");
+        auto* left = dialog_->findChild<QRadioButton*>("reaBaseTarget");
+        auto* right = dialog_->findChild<QRadioButton*>("reaOtherTarget");
+        auto* error = dialog_->findChild<QLabel*>("reaError");
+        auto* run = dialog_->findChild<QPushButton*>("reaPreviewButton");
+        if (!group || !view || !assembly || !other || !left || !right || !error || !run || !draft_)
+            return fail("missing managed inputs");
+        group->setCurrentIndex(group->findData(".NET"));
+        const auto operation = importing ? "import_managed_reconstruction" : "verify_managed_native_boundaries";
+        view->setCurrentIndex(view->findData(operation));
+        const auto format = other->accessibleDescription();
+        if (view->currentIndex()<0 || !other->isVisible() || !other->text().isEmpty() ||
+            left->text()!=QStringLiteral("程序集") || !right->text().contains("JSON") ||
+            !format.contains("UTF-8") || !format.contains(importing ? "methods" : "native_observations") ||
+            (importing && !format.contains("decompiler")) || !run->isEnabled())
+            return fail("wrong assembly + JSON guidance or stale material");
+        assembly->setText(importing ? "Service/Calculator.dll" : "Service/Interop.dll");
+        other->setText("../q/outside.bin");
+        run->click();
+        if (!error->isVisible() || error->text().isEmpty()) return fail("outside material accepted");
+        other->setText("Service/Native.json");
+        step_ = importing ? WrongDocument : Verify;
+        run->click();
+    }
+
+    void checkMaterial() {
+        if (!dialog_ || !dialog_->isVisible() || !draft_ || !draft_->toPlainText().isEmpty())
+            return fail("managed preview changed draft or closed");
+        auto* run = dialog_->findChild<QPushButton*>("reaPreviewButton");
+        auto* result = dialog_->findChild<QTextBrowser*>("reaPreviewResult");
+        if (!run || !result) return fail("missing managed preview");
+        if (!run->isEnabled()) return;
+        const auto text = result->toPlainText();
+        const QRegularExpression privateData("Omitted|HIDDEN|0x06000001|ev_[a-f0-9]{64}|HiddenSource|forty two");
+        if (text.contains(privateData) || text.contains("Service/") || text.contains(root_.absolutePath()))
+            return fail("private material in preview");
+        if (step_ == Verify) {
+            if (!text.contains("verified=1") || !text.contains("accepted=1")) return fail("no verified declaration");
+            return selectMaterial(true);
+        }
+        if (step_ == WrongDocument) {
+            if (!text.contains("decompiler") || !text.contains("methods") || text.contains("verified=1"))
+                return fail("incorrect material error guidance");
+            auto* other = dialog_->findChild<QLineEdit*>("reaOtherPath");
+            if (!other || materialPath_.isEmpty()) return fail("no reconstruction material");
+            other->setText(materialPath_);
+            step_ = Import;
+            return run->click();
+        }
+        auto* insert = dialog_->findChild<QPushButton*>("reaInsertButton");
+        if (!text.contains("imported_methods=1") || !text.contains(QStringLiteral("推断")) ||
+            !insert || !insert->isEnabled()) return fail("missing reconstruction conclusion");
+        insert->click();
+        const auto draft = draft_->toPlainText();
+        if (draft.count("Service/Calculator.dll")!=1 || draft.count(materialPath_)!=1 ||
+            !draft.contains("import_managed_reconstruction") || draft.contains("Service/Native.json") ||
+            draft.contains("imported_methods") || draft.contains(privateData) || draft.contains("SHA-256"))
+            return fail("draft lost selection or included private data");
+        finishPreview();
+    }
+
     void Update(AgentApp::AgentViewApi*) override {
         if (pending_ || step_ == Finished) return;
         if (step_ == First || step_ == Next || step_ == Back) return checkPage();
+        if (step_ == Verify || step_ == WrongDocument || step_ == Import) return checkMaterial();
         if (step_ == Project) {
             if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
             if (!projects_->ProjectsReady()) return;
@@ -198,7 +279,7 @@ class ReaView final : public AgentApp::IAgentView {
             QFile verified(root_.filePath("verified"));
             if (!verified.open(QIODevice::ReadOnly)) return fail("missing peer result");
             const auto evidence = QJsonDocument::fromJson(verified.readAll()).object();
-            if (evidence["suite"] == "collections") return showDetails(evidence);
+            if (evidence["suite"] == "collections" || evidence["suite"] == "managed") return showPreview(evidence);
             step_ = Finished;
             QCoreApplication::quit();
         }

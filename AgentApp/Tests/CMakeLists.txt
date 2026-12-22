@@ -125,7 +125,7 @@ endif()
 add_desktop_test(Agent.Desktop.Session SessionView CheckSession.py 120)
 add_desktop_test(Agent.Desktop.UiReplay UiReplayView UiReplay.py 180)
 add_desktop_test(Agent.Desktop.RealClient RealClientView CheckRealClient.py 180)
-add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 90)
+add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 180)
 set_tests_properties(Agent.Execution.NativeEngineering PROPERTIES
     LABELS "integration;native;local-rea" RESOURCE_LOCK "agent_restart;rea" PROCESSORS 2)
 get_target_property(adapter_build CodexAdapterModule BINARY_DIR)
@@ -152,8 +152,13 @@ add_test(NAME Agent.Tools.ReaCollections COMMAND ${test_python} "${CMAKE_CURRENT
     --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
     --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
     --scratch "${CMAKE_CURRENT_BINARY_DIR}/rea-collections/$<CONFIG>")
-set_tests_properties(Agent.Tools.ReaCollections PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-set_tests_properties(Agent.Tools.Rea Agent.Tools.ReaCollections
+add_test(NAME Agent.Tools.ReaManaged COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/CheckReaManaged.py"
+    --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
+    --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
+    --scratch "${CMAKE_CURRENT_BINARY_DIR}/rea-managed/$<CONFIG>")
+set_tests_properties(Agent.Tools.ReaCollections Agent.Tools.ReaManaged
+    PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(Agent.Tools.Rea Agent.Tools.ReaCollections Agent.Tools.ReaManaged
     PROPERTIES LABELS "integration;local-rea" RESOURCE_LOCK rea PROCESSORS 2)
 set_tests_properties(Agent.Desktop.RealClient Agent.Execution.NativeAppServer
     PROPERTIES LABELS "integration;native" PROCESSORS 2)
@@ -195,7 +200,7 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     endif()
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
-        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.]Rea(Collections)?$|Execution[.]ProfileExit$)")
+        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.]Rea(Collections|Managed)?$|Execution[.]ProfileExit$)")
             set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
         endif()
     endforeach()

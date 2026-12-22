@@ -1,7 +1,9 @@
 """Windows .NET project checks. Run with an approved Python 3.11+ in isolated mode."""
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -67,6 +69,7 @@ def installed(*paths):
 
 def inventory():
     vs = sorted(PF.glob("Microsoft Visual Studio/*/*/MSBuild/Current/Bin"), reverse=True)
+    netfx = sorted((X86 / "Microsoft SDKs/Windows/v10.0A/bin").glob("NETFX * Tools"), reverse=True)
     sdks = {}
     for sdk in sorted((DOTNET / "sdk").glob("*")):
         if sdk.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+[-.\w]*", sdk.name):
@@ -81,6 +84,9 @@ def inventory():
     return {
         "host": HOST, "dotnet": installed(DOTNET / "dotnet.exe"), "sdks": sdks,
         "netstandard20Feed": reference_feed(),
+        "ildasm": installed(*(sdk / arch / "ildasm.exe" for sdk in netfx
+                              if re.fullmatch(r"NETFX \d+\.\d+(?:\.\d+)? Tools", sdk.name)
+                              for arch in (("x64", "") if HOST else ("",)))),
         "referencePacks": sorted(str(p) for p in (DOTNET / "packs").glob("*.Ref/*/ref/*") if any(p.glob("*.dll"))),
         "frameworkPacks": sorted(str(p.parent) for p in refs.glob("v*/mscorlib.dll") if p.is_file()),
         "msbuild": installed(*(p / HOST / "MSBuild.exe" for p in vs)),
@@ -106,18 +112,347 @@ def need(tool, name):
     return tool
 
 
+ASSEMBLY_LIMIT = 32 * 1024 * 1024
+DOCUMENT_LIMIT = 4 * 1024 * 1024
+# Match Tools/REA/install.py. No global Node, project-local package, or npm.
+NODE_HASHES = {"arm64": "172e320db179ce416fc012b96b9917dacfb442beb081de57c4deaed7b5a24644",
+               "amd64": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6"}
+REA_TREE = "3b03b875d4cd9879ed6f76426ab97099353ea4f4bcf4fa66776a993776a26386"
+
+
+class PreparationError(ValueError):
+    """Only fixed messages may leave the preparation process."""
+
+
+def standalone(path, info=None):
+    if info is None:
+        info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise PreparationError("Expected an ordinary file without links")
+    return info
+
+
+def rea_runtime():
+    launcher = Path(__file__).resolve().parents[3]
+    root = next((p / "runtime/rea" for p in (launcher, *launcher.parents)
+                 if not (p / "runtime/rea").is_relative_to(ROOT) and (p / "runtime/rea").is_dir()), None)
+    if root is None:
+        raise PreparationError("Missing the private REA 7.1 runtime. Deploy AgentApp's verified REA package")
+    node, package = root / "node.exe", root / "node_modules/rea-agents"
+    if (root.drive.startswith("\\") or root.resolve() != root or ROOT.is_relative_to(root)
+            or package.resolve() != package):
+        raise PreparationError("Use a separate local REA package outside the project")
+    tree = hashlib.sha256()
+
+    def visit(folder):
+        for path in sorted(folder.iterdir(), key=lambda p: p.name):
+            info = path.lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PreparationError("Linked REA package entry")
+            if stat.S_ISDIR(info.st_mode):
+                visit(path)
+            else:
+                standalone(path, info)
+                with path.open("rb") as stream:
+                    tree.update(path.relative_to(package).as_posix().encode() + b"\0")
+                    # Most packaged JS modules are much smaller than the default digest buffer.
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(32 * 1024), b""):
+                        digest.update(block)
+                    tree.update(digest.digest())
+
+    try:
+        standalone(node)
+        with node.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        visit(package)
+    except OSError:
+        raise PreparationError("Incomplete REA runtime. Restore the verified Node and REA 7.1 package") from None
+    if digest != NODE_HASHES.get(HOST) or tree.hexdigest() != REA_TREE:
+        raise PreparationError("Unexpected REA or Node digest. Restore the verified AgentApp runtime")
+    return node, package
+
+
+def data_path(value, suffixes, *, new=False):
+    path = Path(value)
+    if ((suffixes is not None and path.suffix.lower() not in suffixes)
+            or path.anchor or ":" in value or ROOT.drive.startswith("\\")
+            or any(part.startswith(".") or part.endswith((" ", ".")) or
+                   re.match(r"(?i)^(?:credentials|secrets?|tokens?|passwords?|auth|keystore|wallet|node_modules|"
+                            r"__pycache__|con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", part) for part in path.parts)):
+        raise PreparationError("Use a non-sensitive project-relative file")
+    candidate = local(value, new=new)
+    if new and (os.path.lexists(candidate) or not candidate.parent.is_dir()):
+        raise PreparationError("Select a new destination in an existing project directory")
+    return candidate
+
+
+def read_input(path, limit):
+    before = standalone(path)
+    if not 0 < before.st_size <= limit:
+        raise PreparationError("Empty input or size limit exceeded")
+    with path.open("rb") as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise PreparationError("Input changed during inspection")
+        data = stream.read(limit + 1)
+    after = standalone(path)
+    if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns or len(data) != before.st_size:
+        raise PreparationError("Input changed during inspection")
+    return data
+
+
+def observations(inputs):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(pairs) != len(result):
+            raise PreparationError("Duplicate JSON keys")
+        return result
+
+    payload = bytearray(b'{"native_observations":[')
+    for index, filename in enumerate(inputs):
+        raw = read_input(data_path(filename, {".json"}), DOCUMENT_LIMIT - len(payload))
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        if (not isinstance(record, dict) or record.get("operation") not in ("inspect_macho", "analyze_function")
+                or "kind" in record or record.get("evidence_format") != 2
+                or not isinstance(record.get("normalized_result"), dict) or not record.get("evidence_id")):
+            raise PreparationError("Supply one complete supported native REA Evidence object per file")
+        if index:
+            payload.extend(b",")
+        payload.extend(raw)  # Preserve the producer's record, including number spellings.
+    return bytes(payload) + b"]}"
+
+
+def capture(command, home, env):
+    # No provider diagnostics, IL listing, or full Evidence goes to the terminal.
+    with tempfile.TemporaryFile(dir=home) as output:
+        result = subprocess.run(command, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                stderr=subprocess.DEVNULL, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode or not 0 < output.tell() <= 2 * ASSEMBLY_LIMIT:
+            raise PreparationError("Tool rejected the input or exceeded the output limit")
+        output.seek(0)
+        return output.read()
+
+
+def reconstruction(tool, members, tokens, snapshot, home, env):
+    options = ["/text", "/nobar", "/tokens", "/noca"]
+    listing = capture([tool, *options, snapshot], home, env).decode("mbcs")
+    # Extract whole ILDasm declarations by their printed MethodDef tokens.
+    # Only REA interprets metadata and computes the per-build method locks.
+    marker = re.compile(r"(?m)^([ \t]*)(?:\.method[ \t]+/\*(06[0-9a-fA-F]{6})\*/|\}[ \t]+// end of method[^\r\n]*)")
+    lines = {}
+    start = None
+    for match in marker.finditer(listing):
+        if match[2]:
+            if start is not None:
+                raise PreparationError("Incomplete ILDasm method listing")
+            start = match
+        elif start is not None and start[1] == match[1]:
+            token = "0x" + start[2].lower()
+            if token in tokens:
+                if token in lines:
+                    raise PreparationError("Ambiguous ILDasm method token")
+                lines[token] = listing[start.start():match.end()]
+            start = None
+    methods = []
+    for token in tokens:
+        matches = [m for m in members["methods"] if m["token"] == token]
+        if (len(matches) != 1 or token not in lines or matches[0]["body"]["status"] != "present"
+                or not matches[0]["body"]["normalized_il_sha256"]):
+            raise PreparationError("Select a MethodDef with a complete observed body from this build")
+        method = matches[0]
+        methods.append(dict(token=method["token"], signature_sha256=method["signature"]["raw_sha256"],
+                            normalized_il_sha256=method["body"]["normalized_il_sha256"],
+                            reconstruction=dict(kind="decompiled-il", language="il", text=lines[token])))
+    with Path(tool).open("rb") as stream:
+        identity = hashlib.file_digest(stream, "sha256").hexdigest()
+    producer = dict(name="Microsoft ILDasm", family="other", options=options, executable_sha256=identity)
+    return json.dumps(dict(decompiler=producer, methods=methods), ensure_ascii=False).encode()
+
+
+def rea_command(home):
+    node, package = rea_runtime()
+    return [node, "--permission", f"--allow-fs-read={package}", f"--allow-fs-read={home}",
+            "--no-addons", "--no-global-search-paths", "--disallow-code-generation-from-strings",
+            "--max-old-space-size=192", package / "scripts/rea.mjs"]
+
+
+def check_artifact(path):
+    # Only inspect fresh output. Do not reflect over or execute either assembly.
+    with tempfile.TemporaryDirectory(prefix="artifact-") as temp:
+        home = Path(temp)
+        snapshot = home / "build.dll"
+        snapshot.write_bytes(read_input(path, ASSEMBLY_LIMIT))
+        command = [*rea_command(home), "inspect-managed-artifact", snapshot, "--json",
+                   "--no-retain", "--detail", "complete", "--max-snapshot-bytes", str(ASSEMBLY_LIMIT),
+                   "--max-metadata-representation-bytes", "16777216"]
+        evidence = json.loads(capture(command, home, inspection_environment(temp)))
+    facts = evidence["normalized_result"]
+    artifact = facts["artifact"]
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if (evidence["operation"] != "inspect_managed_artifact" or facts["metadata"]["status"] != "complete"
+            or evidence["subject"]["identity"]["sha256"] != digest or artifact["sha256"] != digest
+            or artifact["byte_length"] != path.stat().st_size or not facts.get("assembly")):
+        raise PreparationError("Cannot establish the managed assembly identity")
+    return facts["assembly"]["name"], digest
+
+
+def inspection_environment(temp):
+    return dict(SystemRoot=str(WINDOWS), WINDIR=str(WINDOWS), TEMP=temp, TMP=temp, USERPROFILE=temp,
+                HOME=temp, APPDATA=temp, LOCALAPPDATA=temp)
+
+
+def prepare(args, found):
+    importing = args.action == "prepare-import"
+    if (not args.project or not args.output or args.feed or args.baseline or args.sarif
+            or bool(args.method) != importing or bool(args.evidence) == importing):
+        raise PreparationError("Use a managed assembly, --output and only the corresponding --method or --evidence")
+    target = data_path(args.project, {".dll", ".exe"})
+    output = data_path(args.output, {".json"}, new=True)
+    if importing:
+        if not found["ildasm"]:
+            raise PreparationError("Install the Microsoft .NET Framework SDK with ILDasm and check probe")
+        if len(set(args.method)) != len(args.method) or not all(re.fullmatch("0x06[0-9a-f]{6}", t) for t in args.method):
+            raise PreparationError("Specify distinct MethodDef tokens from this build")
+    else:
+        payload = observations(args.evidence)
+    assembly = read_input(target, ASSEMBLY_LIMIT)
+    digest = hashlib.sha256(assembly).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="managed-check-") as temp:
+        home = Path(temp)
+        env = inspection_environment(temp)
+        snapshot = home / "input.dll"
+        snapshot.write_bytes(assembly)
+        cli = rea_command(home)
+
+        def invoke(action, document, *flags):
+            response = json.loads(capture([*cli, action, document, "--json", "--no-retain", *flags], home, env))
+            if response["operation"] != action.replace("-", "_"):
+                raise PreparationError("Unexpected REA operation")
+            return response
+
+        inspect = "inspect-managed-members" if importing else "inspect-managed-native-boundaries"
+        flags = ["--detail", "complete"] if importing else []
+        source = invoke(inspect, snapshot, "--max-snapshot-bytes", str(ASSEMBLY_LIMIT),
+                        "--max-metadata-representation-bytes", "16777216", *flags)
+        if (source["subject"]["identity"]["sha256"] != digest
+                or source["normalized_result"]["artifact"]["sha256"] != digest):
+            raise PreparationError("Unexpected REA input identity")
+        if importing:
+            payload = reconstruction(found["ildasm"], source["normalized_result"], args.method, snapshot, home, env)
+        if len(payload) > DOCUMENT_LIMIT:
+            raise PreparationError("Select fewer items to fit the 4 MiB document limit")
+        # Only the private CLI validation request contains the managed source.
+        key = b"static_members" if importing else b"managed_boundaries"
+        request = home / "request.json"
+        request.write_bytes(b'{"' + key + b'":' + json.dumps(source).encode() + b"," + payload[1:])
+        action = "import-managed-reconstruction" if importing else "verify-managed-native-boundaries"
+        result = invoke(action, request)["normalized_result"]
+        # A verification is multi-source. Its subject is not a single PE file.
+        origin = result["static_observation" if importing else "managed_boundary"]
+        if origin["artifact_sha256"] != digest or origin["evidence_id"] != source["evidence_id"]:
+            raise PreparationError("Unexpected REA result identity")
+        if importing:
+            count = result["summary"]["decompiled_il_methods"]
+            if result["executed"] is not False or count != len(args.method):
+                raise PreparationError("Incomplete REA import")
+        else:
+            count = result["native_observations"]["accepted"]
+            if count != len(args.evidence):
+                raise PreparationError("Incomplete REA native observations")
+        if read_input(target, ASSEMBLY_LIMIT) != assembly:
+            raise PreparationError("Assembly changed during validation")
+        # Publish without replacing an existing file, including on racing writers.
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".managed-") as pending:
+            candidate = Path(pending) / "document.json"
+            candidate.write_bytes(payload)
+            candidate.rename(data_path(args.output, {".json"}, new=True))  # Windows rename is no-replace.
+    print(json.dumps(dict(ok=True, operation=action.replace("-", "_"), accepted=count)))
+
+
+def sdk_environment(home, packages):
+    temp = str(home)
+    env = dict(SystemRoot=str(WINDOWS), WINDIR=str(WINDOWS), ProgramFiles=str(PF), ProgramW6432=str(PF),
+               PATH=f"{DOTNET};{WINDOWS / 'System32'}", DOTNET_ROOT=str(DOTNET),
+               TEMP=temp, TMP=temp, USERPROFILE=temp, HOME=temp, APPDATA=temp, LOCALAPPDATA=temp,
+               DOTNET_CLI_HOME=temp, DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
+               DOTNET_GENERATE_ASPNET_CERTIFICATE="false", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
+               NUGET_PACKAGES=str(packages), NUGET_CERT_REVOCATION_MODE="offline", NUGET_XMLDOC_MODE="skip",
+               MSBUILDDISABLENODEREUSE="1", MSBUILDUSESERVER="0", VSCMD_SKIP_SENDTELEMETRY="1")
+    env["ProgramFiles(x86)"] = str(X86)
+    return env, ["-p:UseSharedCompilation=false", "-p:NuGetAudit=false", "-nr:false", "-noAutoResponse"]
+
+
+def offline_restore(found, target, home, feed, flags):
+    packages = found["netstandard20Feed"]
+    feeds = []
+    if packages["ready"]:
+        feeds.append(Path(packages["path"]))
+    elif packages["reason"] != "not installed":
+        raise ValueError("Invalid EngineeringTools/nuget: " + packages["reason"])
+    if feed is not None:
+        if not feed.is_dir():
+            raise ValueError("--feed must be a local directory")
+        feeds.append(feed)
+    if not feeds:
+        feeds.append(home / "empty-feed")
+        feeds[0].mkdir()
+    config = home / "isolated.config"
+    config.write_text("<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")
+    cmd = [found["dotnet"], "restore", target, "--configfile", config,
+           "-p:RestoreAdditionalProjectSources=", "-p:RestoreFallbackFolders=",
+           "-p:RestoreAdditionalProjectFallbackFolders=", *flags]
+    for directory in feeds:
+        cmd.extend(["--source", directory])
+    return cmd
+
+
+def rebuild_skill():
+    # -I excludes the project and script directories from the module search path.
+    path = Path(__file__).resolve().with_name("rebuild.py")
+    standalone(path)
+    spec = importlib.util.spec_from_file_location("rebuild", path)
+    skill = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(skill)
+    return skill
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("action", choices=("probe", "restore", "build", "dependencies", "api", "msbuild", "vstest", "framework-test"))
+    parser.add_argument("action", choices=("probe", "restore", "build", "dependencies", "api", "msbuild",
+                                           "vstest", "framework-test", "prepare-import", "prepare-observations",
+                                           "reconstruct", "verify-build"))
     parser.add_argument("project", nargs="?")
     parser.add_argument("--config", choices=("Debug", "Release"), default="Release")
     parser.add_argument("--feed", help="Local folder of approved .nupkg files")
     parser.add_argument("--baseline", help="Existing reference package for api")
     parser.add_argument("--sarif", action="store_true", help="Roslyn diagnostics for one C# project")
+    parser.add_argument("--method", action="append", type=str.lower, help="One MethodDef token per selected method")
+    parser.add_argument("--evidence", action="append", help="One complete native REA Evidence JSON file")
+    parser.add_argument("--output", help="New JSON file for material, or a new directory for C# export or build")
+    parser.add_argument("--references", help="Project directory of approved assembly references")
     args = parser.parse_args()
     found = inventory()
     action = args.action
+    if action in ("reconstruct", "verify-build"):
+        return rebuild_skill().run(args, found, data_path, sdk_environment, offline_restore, check_artifact)
+    if args.references is not None:
+        parser.error("--references applies only to reconstruct")
+    if action in ("prepare-import", "prepare-observations"):
+        try:
+            prepare(args, found)
+            return 0
+        except PreparationError as exc:
+            message = str(exc)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError, RecursionError):
+            message = "Check local project files, SDK installation and REA package. No document published"
+        print(json.dumps(dict(ok=False, diagnostic=message)))
+        return 1
+    if args.method or args.evidence or args.output:
+        parser.error("--method, --evidence and --output apply only to document preparation")
     if action == "probe":
+        found["ilspycmd"] = rebuild_skill().probe(found["dotnet"])
         print(json.dumps(found, indent=2))
         return 0
     if not args.project:
@@ -135,16 +470,7 @@ def main():
         home = Path(temp)
         work = local("obj/agentapp-dotnet", new=True)
         work.mkdir(parents=True, exist_ok=True)
-        env = dict(SystemRoot=str(WINDOWS), WINDIR=str(WINDOWS), ProgramFiles=str(PF), ProgramW6432=str(PF),
-                   PATH=f"{DOTNET};{WINDOWS / 'System32'}", DOTNET_ROOT=str(DOTNET),
-                   TEMP=temp, TMP=temp, USERPROFILE=temp, HOME=temp, APPDATA=temp, LOCALAPPDATA=temp,
-                   DOTNET_CLI_HOME=temp, DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                   DOTNET_GENERATE_ASPNET_CERTIFICATE="false", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
-                   NUGET_PACKAGES=str(local("obj/agentapp-dotnet/packages", new=True)),
-                   NUGET_CERT_REVOCATION_MODE="offline", NUGET_XMLDOC_MODE="skip",
-                   MSBUILDDISABLENODEREUSE="1", MSBUILDUSESERVER="0", VSCMD_SKIP_SENDTELEMETRY="1")
-        env["ProgramFiles(x86)"] = str(X86)
-        flags = ["-p:UseSharedCompilation=false", "-p:NuGetAudit=false", "-nr:false", "-noAutoResponse"]
+        env, flags = sdk_environment(home, local("obj/agentapp-dotnet/packages", new=True))
         if action == "msbuild":
             cmd = [need(found["msbuild"], "Visual Studio MSBuild"), target, "-t:Build",
                    "-p:Configuration=" + args.config, *flags]
@@ -154,27 +480,7 @@ def main():
             dotnet = need(found["dotnet"], "machine .NET SDK")
             need(found["sdks"], ".NET SDK")
             if action == "restore":
-                packages = found["netstandard20Feed"]
-                feeds = []
-                if packages["ready"]:
-                    feeds.append(Path(packages["path"]))
-                elif packages["reason"] != "not installed":
-                    raise ValueError("Invalid EngineeringTools/nuget: " + packages["reason"])
-                if args.feed:
-                    feed = local(args.feed)
-                    if not feed.is_dir():
-                        parser.error("--feed must be a local directory")
-                    feeds.append(feed)
-                if not feeds:
-                    feeds.append(home / "empty-feed")
-                    feeds[0].mkdir()
-                config = home / "isolated.config"
-                config.write_text("<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")
-                cmd = [dotnet, "restore", target, "--configfile", config,
-                       "-p:RestoreAdditionalProjectSources=", "-p:RestoreFallbackFolders=",
-                       "-p:RestoreAdditionalProjectFallbackFolders=", *flags]
-                for feed in feeds:
-                    cmd.extend(["--source", feed])
+                cmd = offline_restore(found, target, home, local(args.feed) if args.feed else None, flags)
             elif action == "dependencies":
                 cmd = [dotnet, "list", target, "package", "--no-restore", "--include-transitive", "--format", "json"]
             elif action == "vstest":

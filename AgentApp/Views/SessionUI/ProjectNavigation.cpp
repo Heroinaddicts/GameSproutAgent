@@ -7,12 +7,12 @@
 
 #include <QAction>
 #include <QDir>
-#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMenu>
@@ -30,19 +30,18 @@
 using namespace UiParts;
 
 namespace {
-// Selection can trigger thread/read and resume. Keep a menu already on screen
-// in sync with the button when the session finishes checking the action.
-class NavigationAction final : public QAction {
-public:
-    NavigationAction(QPushButton* source, QMenu* menu) : QAction(source->text(),menu) {
-        setObjectName(source->objectName() + "Action");
-        setEnabled(source->isEnabled());
-        source->installEventFilter(this);
-    }
-private:
-    bool eventFilter(QObject* source, QEvent* event) override {
-        if (event->type() == QEvent::EnabledChange) setEnabled(static_cast<QWidget*>(source)->isEnabled());
-        return false;
+class NavigationTree final : public QTreeWidget {
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Menu ||
+            (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)) {
+            if (auto* item = currentItem(); item && !item->isHidden()) {
+                scrollToItem(item);
+                emit customContextMenuRequested(visualItemRect(item).center());
+            }
+            event->accept();
+            return;
+        }
+        QTreeWidget::keyPressEvent(event);
     }
 };
 
@@ -81,7 +80,7 @@ void Workspace::buildNavigation() {
     search_->setClearButtonEnabled(true);
     search_->addAction(QIcon(":/workbench/search.svg"), QLineEdit::LeadingPosition);
     layout->addWidget(search_);
-    tree_ = new QTreeWidget;
+    tree_ = new NavigationTree;
     tree_->setObjectName("sessionTree");
     tree_->setHeaderHidden(true);
     tree_->setColumnCount(2);
@@ -95,28 +94,6 @@ void Workspace::buildNavigation() {
     tree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     tree_->setExpandsOnDoubleClick(false);
     layout->addWidget(tree_, 1);
-    auto* start = new QHBoxLayout;
-    start->setSpacing(5);
-    create_ = button("newThreadButton", QStringLiteral("＋ 新会话"), true);
-    chooseModel_ = button("newThreadWithModelButton", QStringLiteral("选模型…"));
-    chooseModel_->setToolTip(QStringLiteral("选择模型服务，新建独立会话"));
-    start->addWidget(create_,1);
-    start->addWidget(chooseModel_);
-    layout->addLayout(start);
-    auto* threadActions = new QHBoxLayout;
-    threadActions->setSpacing(5);
-    renameThread_ = button("renameThreadButton",QStringLiteral("会话改名"));
-    deleteThread_ = button("deleteThreadButton",QStringLiteral("删除会话"));
-    threadActions->addWidget(renameThread_);
-    threadActions->addWidget(deleteThread_);
-    layout->addLayout(threadActions);
-    auto* actions = new QHBoxLayout;
-    actions->setSpacing(5);
-    rename_ = button("renameProjectButton", QStringLiteral("项目改名"));
-    remove_ = button("removeProjectButton", QStringLiteral("删除项目"));
-    actions->addWidget(rename_);
-    actions->addWidget(remove_);
-    layout->addLayout(actions);
     split_->addWidget(navigation_);
 
     connect(search_, &QLineEdit::textChanged, this, &Workspace::filterTree);
@@ -128,12 +105,6 @@ void Workspace::buildNavigation() {
         search_->selectAll();
     });
     connect(add, &QPushButton::clicked, this, &Workspace::openProject);
-    connect(rename_, &QPushButton::clicked, this, &Workspace::renameProject);
-    connect(remove_, &QPushButton::clicked, this, &Workspace::removeProject);
-    connect(renameThread_,&QPushButton::clicked,this,[this] { editThread(false); });
-    connect(deleteThread_,&QPushButton::clicked,this,[this] { editThread(true); });
-    connect(create_, &QPushButton::clicked, this, [this] { selectPermission(mode_, true); });
-    connect(chooseModel_, &QPushButton::clicked, this, [this] { chooseThreadModel(); });
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item, QTreeWidgetItem* previous) {
         if (!item) return;
         const auto state = sessions_.Snapshot();
@@ -146,7 +117,9 @@ void Workspace::buildNavigation() {
         if (item->parent()) {
             if (projects_.ActiveProjectId() == projectId_ && id != state.value("threadId").toString())
                 sessions_.SelectThread(id);
-        } else if (id != projects_.ActiveProjectId()) {
+        } else {
+            // Leave keyboard focus on the project row until the menu can be opened.
+            if (id == projects_.ActiveProjectId()) return;
             QString error;
             if (!projects_.SelectProject(id, error)) warn(this, error);
         }
@@ -161,56 +134,62 @@ void Workspace::buildNavigation() {
     };
     connect(tree_,&QTreeWidget::itemCollapsed,this,expansion);
     connect(tree_,&QTreeWidget::itemExpanded,this,expansion);
-    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(tree_,&QTreeWidget::customContextMenuRequested,this,[this](QPoint point) {
+    // Keep the actions alive so asynchronous list/resume checks also update an open menu.
+    auto* projectMenu = new QMenu(tree_);
+    auto* threadMenu = new QMenu(tree_);
+    projectMenu->setObjectName("projectMenu");
+    threadMenu->setObjectName("threadMenu");
+    projectMenu->setToolTipsVisible(true);
+    threadMenu->setToolTipsVisible(true);
+    const auto action = [this,projectMenu](QMenu* menu, const char* name, const QString& title, auto invoke) {
+        auto* item = menu->addAction(title);
+        item->setObjectName(name);
+        connect(item,&QAction::triggered,this,[this,project=menu == projectMenu,invoke] {
+            const auto state = sessions_.Snapshot();
+            if (projectPending_ || !projects_.ProjectsReady() || state.value("creatingThread").toBool() ||
+                menuTarget_.isEmpty() || menuTarget_ != (project ? projectId_ : threadId_) || !current(state)) {
+                schedule();
+                return;
+            }
+            invoke();
+        });
+        return item;
+    };
+    create_ = action(projectMenu,"newThreadAction",QStringLiteral("新建会话"),[this] { selectPermission(mode_,true); });
+    rename_ = action(projectMenu,"renameProjectAction",QStringLiteral("重命名项目…"),[this] { renameProject(); });
+    projectMenu->addSeparator();
+    action(projectMenu,"searchHistoryAction",QStringLiteral("搜索历史…"),[this] { browseHistory(false); });
+    action(projectMenu,"archivedThreadsAction",QStringLiteral("已归档会话…"),[this] { browseHistory(true); });
+    projectMenu->addSeparator();
+    remove_ = action(projectMenu,"removeProjectAction",QStringLiteral("删除项目…"),[this] { removeProject(); });
+
+    renameThread_ = action(threadMenu,"renameThreadAction",QStringLiteral("重命名会话…"),[this] { editThread(false); });
+    fork_ = action(threadMenu,"forkThreadAction",QStringLiteral("创建分支…"),[this] { threadHistoryAction("fork"); });
+    compactThread_ = action(threadMenu,"compactThreadAction",QStringLiteral("压缩上下文…"),[this] { threadHistoryAction("compact"); });
+    archive_ = action(threadMenu,"archiveThreadAction",QStringLiteral("归档会话…"),[this] { threadHistoryAction("archive"); });
+    threadMenu->addSeparator();
+    deleteThread_ = action(threadMenu,"deleteThreadAction",QStringLiteral("删除会话…"),[this] { editThread(true); });
+
+    const auto popup = [this,projectMenu,threadMenu](QPoint point) {
         if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) return;
         auto* item = tree_->itemAt(point);
         if (!item) return;
         const auto id = item->data(0,Qt::UserRole).toString();
         const auto kind = item->data(0,Qt::UserRole+1).toString();
+        if (kind != "project" && kind != "thread") return;
         tree_->setCurrentItem(item);
         render();
         const bool project = kind == "project";
         if (id != (project ? projectId_ : threadId_)) return;
-        auto* menu = new QMenu(tree_);
-        menu->setObjectName("navigationMenu");
-        menu->setAttribute(Qt::WA_DeleteOnClose);
-        if (project) {
-            for (bool archived : {false,true}) {
-                auto* action = menu->addAction(archived ? QStringLiteral("已归档会话…") : QStringLiteral("搜索历史…"));
-                action->setObjectName(archived ? "archivedThreadsAction" : "searchHistoryAction");
-                connect(action,&QAction::triggered,this,[this,id,archived] {
-                    if (projects_.ActiveProjectId() == id && projectId_ == id) browseHistory(archived);
-                });
-            }
-            menu->addSeparator();
-        } else if (kind == "thread") {
-            const auto add = [this,menu,id](const QString& operation,const QString& title) {
-                auto* action = menu->addAction(title);
-                action->setObjectName(operation + "ThreadAction");
-                const auto sync = [this,id,operation,action] {
-                    action->setEnabled(id == threadId_ && deleteThread_->isEnabled() &&
-                        (operation == "archive" || canSend_));
-                };
-                connect(refresh_,&QTimer::timeout,action,sync);
-                sync();
-                connect(action,&QAction::triggered,this,[this,id,operation] {
-                    if (id == threadId_) threadHistoryAction(operation);
-                });
-            };
-            add("fork",QStringLiteral("创建分支…"));
-            add("compact",QStringLiteral("压缩上下文…"));
-            add("archive",QStringLiteral("归档会话…"));
-            menu->addSeparator();
-        }
-        for (auto* target : {project ? rename_ : renameThread_,project ? remove_ : deleteThread_}) {
-            auto* action = new NavigationAction(target,menu);
-            menu->addAction(action);
-            connect(action,&QAction::triggered,this,[this,project,id,target] {
-                if (id == (project ? projectId_ : threadId_) && current(sessions_.Snapshot())) target->click();
-            });
-        }
-        menu->popup(tree_->viewport()->mapToGlobal(point));
+        menuTarget_ = id;
+        (project ? projectMenu : threadMenu)->popup(tree_->viewport()->mapToGlobal(point));
+    };
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(tree_,&QTreeWidget::customContextMenuRequested,this,popup);
+    connect(projectMenu,&QMenu::aboutToHide,this,[this] {
+        if (threadId_.isEmpty()) return;
+        projectsChanged_ = true;
+        schedule();
     });
 }
 

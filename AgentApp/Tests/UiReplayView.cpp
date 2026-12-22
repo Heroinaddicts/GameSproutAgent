@@ -90,7 +90,7 @@ class UiReplayView final : public AgentApp::IAgentView {
                  Search, SearchResults, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady, ChooseOther,
                  Other, RemoveService, Reconnect, Confirm, Restored, Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
-                 ConfirmProject, SpareOnly, DeleteSpare, Empty, Finished } phase_ = Start;
+                 ConfirmProject, SpareOnly, RenameSpare, SpareRenamed, DeleteSpare, Empty, Finished } phase_ = Start;
     QMainWindow* window_ = nullptr;
     QElapsedTimer elapsed_;
     QDir root_;
@@ -115,11 +115,19 @@ class UiReplayView final : public AgentApp::IAgentView {
         QApplication::sendEvent(tree->viewport(),&menu);
     }
     void menuAction(const char* name) {
-        auto* menu = get<QMenu>("navigationMenu");
-        auto* action = menu->findChild<QAction*>(name);
-        check(menu->isVisible() && action && action->isEnabled(),QStringLiteral("native menu action unavailable: ") + name);
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        auto* action = get<QAction>(name);
+        check(menu && menu->isVisible() && menu->actions().contains(action) && action->isEnabled(),
+              QStringLiteral("native menu action unavailable: ") + name);
         action->trigger();
         menu->close();
+    }
+    void projectAction(const char* name) {
+        auto* item = get<QTreeWidget>("sessionTree")->currentItem();
+        check(item, "no selected project");
+        while (item->parent()) item = item->parent();
+        context(item);
+        menuAction(name);
     }
     QTreeWidgetItem* row(const QString& id) const {
         for (QTreeWidgetItemIterator it(get<QTreeWidget>("sessionTree")); *it; ++it)
@@ -198,7 +206,9 @@ public:
         auto* earlier = get<QPushButton>("loadEarlierButton");
         const auto text = get<QTextBrowser>("messageHistory")->toPlainText();
         const auto actions = get<QTextBrowser>("agentActivities")->toPlainText();
-        auto* erase = get<QPushButton>("deleteThreadButton");
+        auto* erase = get<QAction>("deleteThreadAction");
+        auto* remove = get<QAction>("removeProjectAction");
+        auto* create = get<QAction>("newThreadAction");
         auto* plan = get<QCheckBox>("planMode");
         auto* queue = get<QComboBox>("queuedMessages");
         auto* steer = get<QPushButton>("steerQueuedButton");
@@ -208,6 +218,9 @@ public:
         switch (phase_) {
         case Start:
             check(!send->isEnabled() && tree->topLevelItemCount() == 0, "not an isolated empty project list");
+            for (auto* name : {"newThreadButton","newThreadWithModelButton","renameProjectButton",
+                               "removeProjectButton","renameThreadButton","deleteThreadButton"})
+                check(!window_->findChild<QPushButton*>(name),QStringLiteral("obsolete sidebar control: ") + name);
             press("workbenchSettings");
             phase_ = Model;
             break;
@@ -243,18 +256,20 @@ public:
             break;
         case CheckList:
             if (!root_.exists("list-pending") || tree->topLevelItemCount() != 1) return;
-            check(!get<QPushButton>("removeProjectButton")->isEnabled(), "unverified project could be removed");
             context(tree->topLevelItem(0));
-            check(!get<QAction>("removeProjectButtonAction")->isEnabled(), "menu bypassed pending list");
+            check(get<QMenu>("projectMenu")->isVisible() && !remove->isEnabled() &&
+                  get<QMenu>("projectMenu")->actions().first() == create &&
+                  get<QMenu>("projectMenu")->actions().last() == remove &&
+                  !get<QMenu>("projectMenu")->actions().contains(erase), "incorrect menu for pending project");
             releaseReply("list");
             phase_ = ListReady;
             break;
         case ListReady:
-            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
-            check(get<QAction>("removeProjectButtonAction")->isEnabled(), "menu remained blocked after list");
+            if (!remove->isEnabled()) return;
+            check(get<QMenu>("projectMenu")->isVisible(), "project menu lost during list update");
             check(skill->currentText().contains(QStringLiteral("暂无")) &&
                   skill->toolTip().contains(QStringLiteral("操作说明")), "no empty skill explanation");
-            get<QMenu>("navigationMenu")->close();
+            get<QMenu>("projectMenu")->close();
             press("newProjectButton");
             phase_ = Project;
             break;
@@ -265,7 +280,7 @@ public:
             phase_ = Permission;
             break;
         case Permission:
-            if (!get<QPushButton>("newThreadButton")->isEnabled() || skill->count() < 2) return;
+            if (!create->isEnabled() || skill->count() < 2) return;
             check(tree->topLevelItemCount() == 2 && project(QStringLiteral("春禾手记")) == tree->currentItem(),
                   "project not selected");
             check(permission->currentData() == "workspace-write", "unexpected initial permission");
@@ -275,7 +290,7 @@ public:
         case Create:
             cancel("confirmFullAccess");
             check(permission->currentData() == "workspace-write", "cancel changed permission");
-            press("newThreadButton");
+            projectAction("newThreadAction");
             phase_ = Creating;
             break;
         case Creating: {
@@ -283,8 +298,7 @@ public:
             auto* original = project(QStringLiteral("春禾手记"));
             auto* spare = project("spare");
             check(spare && original && tree->currentItem() == original && !get<QPushButton>("newProjectButton")->isEnabled() &&
-                  !get<QPushButton>("removeProjectButton")->isEnabled() &&
-                  !get<QPushButton>("newThreadButton")->isEnabled(), "navigation open during thread/start");
+                  !remove->isEnabled() && !create->isEnabled(), "navigation open during thread/start");
             tree->setCurrentItem(spare);
             context(spare);
             check(tree->currentItem() == original && !QApplication::activePopupWidget(),
@@ -416,7 +430,7 @@ public:
             check(row("worker")->parent() == row("primary") && text.contains("c318be1") &&
                   get<QLabel>("contextUsage")->text().contains("912") && skill->currentIndex() == 0,
                   "missing child, command receipt, usage or skill reset");
-            check(!get<QPushButton>("removeProjectButton")->isEnabled(), "active child allowed project removal");
+            check(!remove->isEnabled(), "active child allowed project removal");
             capture("workbench");
             click(plan,QPoint(8,plan->height()/2));
             phase_ = Plan;
@@ -558,7 +572,7 @@ public:
             break;
         case Interrupted:
             if (stop->isVisible() || !text.contains(QStringLiteral("中断"))) return;
-            check(!get<QPushButton>("removeProjectButton")->isEnabled() &&
+            check(!remove->isEnabled() &&
                   !get<QWidget>("requestPanel")->isVisible(), "child approval leaked or allowed project removal");
             input->setPlainText(draft_);
             select("worker");
@@ -572,6 +586,8 @@ public:
             check(get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("子线程申请")),
                   "missing child approval");
             check(!get<QPushButton>("approveButton")->isVisible(),"child borrowed the parent's file approval");
+            context(row("worker"));
+            check(!QApplication::activePopupWidget(), "read-only Agent offered a management menu");
             press("declineButton");
             select("inspector");
             phase_ = Inspect;
@@ -611,21 +627,23 @@ public:
             auto* root = row("primary");
             check(root && tree->currentItem() != root, "context menu needs a different thread");
             context(root);
-            check(get<QMenu>("navigationMenu")->isVisible(), "thread context menu did not open");
+            check(get<QMenu>("threadMenu")->isVisible(), "thread context menu did not open");
             phase_ = Returning;
             break;
         }
         case Returning: {
             if (!earlier->isVisible() || !text.contains(QStringLiteral("变更清单"))) return;
-            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
-            auto* menu = get<QMenu>("navigationMenu");
-            check(menu->isVisible() && get<QAction>("renameThreadButtonAction")->isEnabled() &&
-                  get<QAction>("deleteThreadButtonAction")->isEnabled(), "stale disabled menu after switching");
+            if (!remove->isEnabled()) return;
+            auto* menu = get<QMenu>("threadMenu");
+            check(menu->isVisible() && get<QAction>("renameThreadAction")->isEnabled() &&
+                  erase->isEnabled() && menu->actions().last() == erase &&
+                  !menu->actions().contains(create) && !menu->actions().contains(remove),
+                  "wrong or stale thread menu after switching");
             check(menu->findChild<QAction*>("compactThreadAction") && menu->findChild<QAction*>("forkThreadAction") &&
                   menu->findChild<QAction*>("archiveThreadAction"),"incomplete native history menu");
             menuAction("compactThreadAction");
             cancel("compactThreadDialog");
-            check(get<QPushButton>("removeProjectButton")->isEnabled(), "resolved child still blocks removal");
+            check(remove->isEnabled(), "resolved child still blocks removal");
             check(get<QLabel>("agentActivityState")->text() == QStringLiteral("空闲"), "stale descendant activity");
             check(!text.contains("c318be1") && input->toPlainText() == draft_, "history or draft crossed threads");
             check(summary.contains(QStringLiteral("依赖关系")) && !summary.contains(QStringLiteral("最近三次提交")),
@@ -681,7 +699,7 @@ public:
             phase_ = Fork;
             break;
         case Fork:
-            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
+            if (!remove->isEnabled()) return;
             context(row("primary"));
             menuAction("forkThreadAction");
             phase_ = ForkConfirm;
@@ -690,20 +708,22 @@ public:
             click(get<QMessageBox>("forkThreadDialog")->button(QMessageBox::Yes));
             phase_ = ForkReady;
             break;
-        case ForkReady:
-            if (!row("planning-fork") || !get<QPushButton>("removeProjectButton")->isEnabled()) return;
+        case ForkReady: {
+            if (!row("planning-fork") || !remove->isEnabled()) return;
             check(row("primary") && row("planning-fork")->parent() == row("primary")->parent() &&
                   tree->currentItem() == row("primary") && input->toPlainText() == draft_,
                   "native fork became a child or replaced the source thread");
             capture("fork");
-            press("newThreadWithModelButton");
+            auto* models = get<QComboBox>("sessionModelProfile");
+            const int other = models->findText("fixture-other",Qt::MatchContains);
+            check(models->isEnabled() && other >= 0, "second service unavailable in composer");
+            models->setCurrentIndex(other);
             phase_ = ChooseOther;
             break;
+        }
         case ChooseOther: {
             auto* models = get<QComboBox>("newThreadModel");
-            const int index = models->findText("fixture-other",Qt::MatchContains);
-            check(index >= 0, "second service unavailable");
-            models->setCurrentIndex(index);
+            check(models->currentText().contains("fixture-other"), "composer selection not carried to new thread");
             check(get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model") &&
                   input->toPlainText() == draft_, "choosing a new service mutated existing thread");
             if (!get<QPushButton>("createThreadButton")->isEnabled()) return;
@@ -740,7 +760,7 @@ public:
             break;
         case Restored:
             if (root_.exists("branch-pending") && !root_.exists("branch-released")) {
-                check(!get<QPushButton>("removeProjectButton")->isEnabled(), "unverified agents allowed removal");
+                check(!remove->isEnabled(), "unverified agents allowed removal");
                 releaseReply("branch");
             }
             if (!text.contains(QStringLiteral("第二会话的历史记录"))) return;
@@ -753,7 +773,7 @@ public:
                   tree->currentItem() == row("other"), "paged descendant refresh lost hierarchy or selection");
             check(!send->isEnabled() && get<QComboBox>("sessionModelProfile")->currentIndex() < 0,
                   "missing service silently rebound");
-            press("newThreadButton");
+            projectAction("newThreadAction");
             phase_ = Replace;
             break;
         case Replace:
@@ -769,7 +789,8 @@ public:
                   get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model"),
                   "replacement reused the old thread");
             check(row("replacement")->text(0) == QStringLiteral("新会话"), "raw thread id shown as title");
-            press("renameThreadButton");
+            context(row("replacement"));
+            menuAction("renameThreadAction");
             phase_ = Rename;
             break;
         case Rename: {
@@ -781,7 +802,8 @@ public:
         }
         case Renamed:
             if (!row("replacement") || row("replacement")->text(0) != QStringLiteral("版本复核") || !erase->isEnabled()) return;
-            click(erase);
+            context(row("replacement"));
+            menuAction("deleteThreadAction");
             phase_ = CancelRemoval;
             break;
         case CancelRemoval:
@@ -791,7 +813,8 @@ public:
             break;
         case RemoveThread:
             check(row("replacement") && !root_.exists("deleted"), "cancel deleted the thread");
-            click(erase);
+            context(row("replacement"));
+            menuAction("deleteThreadAction");
             phase_ = ConfirmRemoval;
             break;
         case ConfirmRemoval:
@@ -801,8 +824,8 @@ public:
         case Removed:
             if (row("replacement")) return;
             check(row("primary") && row("other") && root_.exists("deleted"), "wrong native thread deleted");
-            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
-            press("removeProjectButton");
+            if (!remove->isEnabled()) return;
+            projectAction("removeProjectAction");
             phase_ = CancelProject;
             break;
         case CancelProject:
@@ -812,21 +835,38 @@ public:
             break;
         case RemoveProject:
             check(tree->topLevelItemCount() == 2 && row("other"), "cancel removed project");
-            press("removeProjectButton");
+            projectAction("removeProjectAction");
             phase_ = ConfirmProject;
             break;
         case ConfirmProject:
             click(get<QMessageBox>("removeProjectDialog")->button(QMessageBox::Yes));
             phase_ = SpareOnly;
             break;
-        case SpareOnly:
-            if (tree->topLevelItemCount() != 1 || !get<QPushButton>("removeProjectButton")->isEnabled()) return;
+        case SpareOnly: {
+            if (tree->topLevelItemCount() != 1 || !remove->isEnabled()) return;
             check(tree->topLevelItem(0)->text(0) == "spare" && !row("other"), "wrong remaining project");
-            press("removeProjectButton");
+            tree->setFocus();
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_F10,Qt::ShiftModifier);
+            QApplication::sendEvent(tree,&key);
+            menuAction("renameProjectAction");
+            phase_ = RenameSpare;
+            break;
+        }
+        case RenameSpare: {
+            auto* dialog = get<QInputDialog>("renameProjectDialog");
+            check(dialog->textValue() == "spare", "keyboard menu targeted the wrong project");
+            dialog->setTextValue(QStringLiteral("备用项目"));
+            dialog->accept();
+            phase_ = SpareRenamed;
+            break;
+        }
+        case SpareRenamed:
+            if (!project(QStringLiteral("备用项目")) || !remove->isEnabled()) return;
+            projectAction("removeProjectAction");
             phase_ = DeleteSpare;
             break;
         case DeleteSpare:
-            check(get<QMessageBox>("removeProjectDialog")->text().contains("spare"), "wrong final project");
+            check(get<QMessageBox>("removeProjectDialog")->text().contains(QStringLiteral("备用项目")), "wrong final project");
             click(get<QMessageBox>("removeProjectDialog")->button(QMessageBox::Yes));
             phase_ = Empty;
             break;

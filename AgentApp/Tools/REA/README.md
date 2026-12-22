@@ -26,7 +26,7 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 
 ## 官方工具
 
-本版可在工作台和会话的 `rea_inspect` 中使用下表的 62 项官方工具。目录中的 `search_guidance`、`read_guidance_section`、`guided_workflows` 由 Codex 会话在原生 MCP 服务就绪后单独调用。其余索引项会显示所需后端或限制，例如需要活动文档、第三方工具或尚未支持的输入组合。内置 WebAssembly 视图可查看节表。
+本版可在工作台和会话的 `rea_inspect` 中使用下表的 64 项官方工具。目录中的 `search_guidance`、`read_guidance_section`、`guided_workflows` 由 Codex 会话在原生 MCP 服务就绪后单独调用。其余索引项会显示所需后端或限制，例如需要活动文档或第三方工具。内置 WebAssembly 视图可查看节表。
 
 用 `inventory` 的 `query="available:"` 分页查询本地可调用 ID。回执的 `capabilities` 包含本页各项的来源、可调用状态和所需输入。仅索引和仅会话可用的条目不能作为 `rea_inspect` 视图执行。目录检索、文件分析以及手动预览均无需打开或运行目标程序。
 
@@ -59,6 +59,8 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 | 文件 | 文件概览 | `inspect_artifact` | 格式、大小、架构、文件摘要和检查范围 |
 | 文件 | 文件对比 | `compare_artifacts` | 对比基准文件和新版文件的内容与清单变化 |
 | .NET | 程序集原生接口 | `inspect_managed_native_boundaries` | 统计托管程序集中的原生接口声明 |
+| .NET | 核对程序集原生接口 | `verify_managed_native_boundaries` | 对照已有 REA 证据，统计已核实、推断、未解决和冲突的声明 |
+| .NET | 导入程序集重建结果 | `import_managed_reconstruction` | 核对已有方法重建记录与当前程序集的对应关系 |
 | .NET | Protobuf 描述符 | `recover_protobuf_descriptors` | 查看已识别的协议文件和声明统计 |
 | .NET | 程序集概览 | `inspect_managed_artifact` | 查看运行时、程序集标识和元数据统计 |
 | .NET | 程序集成员 | `inspect_managed_members` | 查看声明的类型和成员统计 |
@@ -112,6 +114,43 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 | 分块字节熵、GPU、BEAM、IL2CPP、APK 签署声明 | `entropy_blocks`、`gpu_objects`、`beam_chunks`、`il2cpp_sections`、`signers` |
 
 方法声明显示 REA 解出的参数和返回类型。字段值、特性正文、原始记录和证据 ID 不随回执发送。四种应用图沿用同一服务中的文件证据。托管图展示静态成员关系，移动应用图展示打包组件与运行时类别线索，仅支持项目内已有的 APK、IPA、ZIP、HAP、HSP 和 App Pack 文件，无法证明运行时行为。
+
+### 用已有资料核对 .NET 程序集
+
+在工作台选择上表中的核对或导入工具，选择自己的程序集和配套 JSON 文件。会话调用时，`path` 是程序集，`other` 是 UTF-8 JSON 资料，最多 4 MiB。两者均须是项目内可读的普通文件。目录用 `input=assembly-json` 标出这两项。
+
+```json
+{"view":"verify_managed_native_boundaries","path":"bin/Calculator.dll","other":"records/observations.json"}
+```
+
+资料仅含非空的 `native_observations` 数组。每项是既有 REA 调用返回的完整 Evidence 对象，可从官方 MCP 的 `structuredContent` 取得。不能使用摘要、留存引用或 AgentApp 的分页回执。宿主在同一次本地服务中调用 `inspect_managed_native_boundaries`，再用其留存证据发起核对。资料中不能指定 `managed_boundaries`。
+
+REA 7.1.0 仅支持用既有 `inspect_macho` 和 `analyze_function` 记录核对声明。`inspect_native_exports` 等其他完整记录计入 `unsupported`。工具成功返回只表示核对流程完成。查看 `verified`、`inferred`、`unresolved` 和 `contradicted` 了解各类声明数量。`coverage=partial` 表示材料覆盖不全，`unknown` 表示范围未知，`complete-within-inputs` 仅涉及所给资料。没有已核实的声明时不能据此判定通过。静态声明匹配也无法证明运行时加载或调用成功。
+
+```json
+{"view":"import_managed_reconstruction","path":"bin/Calculator.dll","other":"records/reconstruction.json"}
+```
+
+导入资料包含 `decompiler`、非空的 `methods` 数组和可选的 `notes` 字符串数组。`decompiler` 至少包含工具名 `name` 和类别 `family`。每个方法都要提供 `token`、`signature_sha256`、`normalized_il_sha256` 和含 `kind`、`language`、`text` 的 `reconstruction`。两个摘要分别对应官方成员记录的 `signature.raw_sha256` 和 `body.normalized_il_sha256`。宿主调用 `inspect_managed_members` 并在同一服务内引用完整结果，拒绝调用方指定 `static_members`。无方法体、方法版本不符或正文摘要不符时，REA 拒绝导入。已有重建结果仅供推断，此操作不会启动外部工具、编译、执行或改写程序集。
+
+JSON 仅作为数据在内存中传递。资料中的路径只是注释，宿主不会按其读取文件。回执列出两个输入的 SHA-256 和官方统计，不回显路径、地址、重建正文、备注或证据标识。筛选及翻页保留结论。收到 `INVALID_MATERIAL` 时请核对资料格式、证据完整性及程序集版本。
+
+### 在 Windows 为已授权的互操作库准备资料
+
+没有现成的原生记录时，使用 [.NET 工程技能](../Skills/dotnet-engineering/SKILL.md)中的 [native.py](../Skills/dotnet-engineering/scripts/native.py)。它只核对已明确选择的 P/Invoke 声明与对应 PE DLL 中的直接导出，不加载或执行待检库。先安装本页的 REA 运行时和[独立 Windows 工程后端](WindowsBackend.md)。后端需要匹配的 x64 Node、完整 JDK 25、Ghidra 12.2 和 REA 的 Windows 原生组件，使用本机回环桥接。在 Windows ARM64 上也使用上述 x64 后端。
+
+在获准的项目根目录中，将 `$python` 和 `$native` 分别设为受控 Python 3.11 以上解释器和已安装脚本的绝对路径。以下例子假设程序集和 DLL 都在项目根目录。先用 `probe` 检查安装完整性。实际能否取得记录以 `prepare` 结果为准。
+
+```powershell
+& $python -I -S -B $native probe
+& $python -I -S -B $native prepare ZstdNet.dll --library libzstd.dll --export ZSTD_maxCLevel --export ZSTD_compressBound --output observations.json
+```
+
+用 `--export` 重复指定本次需要的名称，区分大小写，每批最多 256 个不同的 C 导出名。没有对应声明、仅按序号导出、转发到其他库或资料不完整时会拒绝。脚本只读项目内普通文件，每个输入最多 32 MiB，输出须在项目的现有目录中新建。请为项目外独立的本机临时目录预留至少 2 GiB。脚本校验一次性后端副本，在同一 REA 会话内打开 DLL 静态快照一次，按实际入口取得完整记录并交给 REA 核对。Ghidra 的临时文件和锁随副本清理。
+
+返回的 `selected` 是所选名称数，`accepted` 是官方接受的原生记录数。多个导出名可能共用一个入口，同一名称也可能对应多个托管声明。脚本保留原始记录中的名称，`verified` 和 `unresolved` 等数字取自 REA 对整个程序集的核对结果，不能以所选数量代替。将生成的 JSON 直接作为 `verify_managed_native_boundaries` 的 `other`。文件中包含完整证据，可能含有原始路径和程序内容，仅留在获准的本地项目中，不要粘贴给模型。
+
+资料超过 4 MiB 或核对时出现 `MATERIAL_LIMIT`，请减少单批名称，分别使用新的输出文件。每批独立核对，同一声明可能在不同批次重复出现。完整证据不能裁剪。只有原生声明核对入口允许一次提交最多 262144 个 JSON 成员和数组元素，其他入口继续使用 REA 的默认上限。
 
 ### 分析程序或镜像目录
 
@@ -213,10 +252,10 @@ python -I -B AgentApp/Tools/REA/check.py
 在 Windows 上安装并核验配套运行时、构建 AgentApp Release 和测试目标后，在仓库根目录运行以下命令。测试使用隔离项目、自制样本、离屏界面与模拟 App Server，调用本机真实 REA 运行时，不访问模型。缺少配套运行时会导致验收失败。
 
 ```powershell
-ctest --test-dir AgentApp/build -C Release -R '^Agent\.Tools\.Rea(Collections)?$' --output-on-failure
+ctest --test-dir AgentApp/build -C Release -R '^Agent\.Tools\.Rea(Collections|Managed)?$' --output-on-failure
 ```
 
-`Agent.Tools.ReaCollections` 核对原生详情选择器、分页、精确匹配以及空集合与不可用状态。`Agent.Tools.Rea` 先核对缺包拒绝，再验证内置解析器和实际开放的官方目录。每组先执行手动预览，再通过线程注册的动态工具发送请求，按原请求 ID 校验成功和失败回执。范围包括未绑定线程、越界与链接拒绝、取消、摘要、双文件顺序、分页、缓存和临时目录清理。
+`Agent.Tools.ReaManaged` 用合成程序集和资料核对声明与重建记录，匹配结论由本机 REA 给出。`Agent.Tools.ReaCollections` 核对原生详情选择器、分页、精确匹配以及空集合与不可用状态。`Agent.Tools.Rea` 先核对缺包拒绝，再验证内置解析器和实际开放的官方目录。每组先执行手动预览，再通过线程注册的动态工具发送请求，按原请求 ID 校验成功和失败回执。范围包括未绑定线程、越界与链接拒绝、取消、摘要、双文件顺序、分页、缓存和临时目录清理。
 
 先通过 `--verify`，再运行 `check.py`。它调用 CLI 的 `--version`，随后复用 [ReaInspection.py](../../Tests/ReaInspection.py) 的无入口 PE 测试数据，与 [ReaInspect.h](../../Modules/ToolRunModule/ReaInspect.h) 采用相同的 Node 权限和 [rea_inspect.mjs](../../Modules/ToolRunModule/rea_inspect.mjs) 解析程序。只向标准输入传一行 JSON 和紧随其后的字节。子进程可读目录限于 REA 包，样本没有磁盘路径。测试不启动桌面、模型、MCP 服务或目标程序。
 

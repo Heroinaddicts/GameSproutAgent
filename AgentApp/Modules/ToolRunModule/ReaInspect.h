@@ -35,7 +35,7 @@ inline QJsonObject Definition() {
             views.append(view.id);
             const auto shape = ReaViews::inputs(view.id);
             if (!shape.needsFile()) noPath.append(view.id);
-            if (shape.needsOther()) pairs.append(view.id);
+            if (shape.needsOther() && !ReaViews::needsMaterial(view.id)) pairs.append(view.id);
             if (shape.allowMethod) methods.append(view.id);
             if (ReaViews::needsDirectory(view.id)) directories.append(view.id);
         }
@@ -45,7 +45,11 @@ inline QJsonObject Definition() {
     const QJsonObject properties{
         {"path",QJsonObject{{"type","string"},{"description",QStringLiteral("Omit for %1. For %2 use a subdirectory (512 entries, 32 MiB total). Otherwise use a file up to 32 MiB. Project-relative, no links.")
             .arg(noPath.join(", "),directories.join(" or "))}}},
-        {"other",QJsonObject{{"type","string"},{"description",QStringLiteral("Required only for %1. Project-relative newer file.").arg(pairs.join(", "))}}},
+        {"other",QJsonObject{{"type","string"},{"description",QStringLiteral(
+            "Project-relative newer file for %1. For verify_managed_native_boundaries or import_managed_reconstruction, "
+            "path is the .NET assembly and other is a project-relative UTF-8 JSON file (up to 4 MiB) with "
+            "native_observations (complete REA Evidence records), or decompiler and methods (optional notes), respectively. "
+            "No retained references or source overrides. Omit for all other views.").arg(pairs.join(", "))}}},
         {"view",QJsonObject{{"type","string"},{"enum",views},{"default","overview"}}},
         {"query",QJsonObject{{"type","string"},{"maxLength",128},{"description","Case-insensitive literal substring. In il filters Type::Method names. For inspect_analysis_view select a collection (default methods). See inventory for selectors."}}},
         {"method",QJsonObject{{"type","string"},{"pattern","^0x06[0-9a-fA-F]{6}$"},{"maxLength",10},
@@ -174,7 +178,8 @@ inline Result catalog(const ReaRuntime::Runtime& engine, const QString& view, co
         const bool enabled=!inventory || entry;
         QJsonObject capability{{"source",inventory ? "rea-mcp" : "builtin"},{"callable",enabled}};
         if (enabled) {
-            capability["input"]=!ReaViews::needsFile(id) ? "none" : ReaViews::needsOther(id) ? "pair" :
+            capability["input"]=!ReaViews::needsFile(id) ? "none" : ReaViews::needsMaterial(id) ? "assembly-json" :
+                ReaViews::needsOther(id) ? "pair" :
                 ReaViews::needsDirectory(id) ? "directory" : "file";
             if (entry) {
                 callable.append(id);
@@ -268,9 +273,9 @@ inline Result officialReceipt(const ReaOfficial::Result& result,const QString& p
     if (!analysis.success) return analysis;
     auto page=analysis.details;
     page["official_tool"]=view;
-    if (!ReaViews::needsFile(view)) page.remove("path");
+    if (!ReaViews::needsFile(view) || ReaViews::needsMaterial(view)) page.remove("path");
     page["provider"]="rea-mcp";
-    if (ReaViews::needsOther(view)) page["other"]=args["other"];
+    if (ReaViews::needsOther(view) && !ReaViews::needsMaterial(view)) page["other"]=args["other"];
     return PageCache::instance().publish(key,page,phase,stop,true);
 }
 
@@ -363,6 +368,8 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
             return failure("UNREADABLE",QStringLiteral("目标不存在、不可读、经过链接或不是项目内普通文件。"));
         const auto size=file.size();
         if (size<0 || size>MaxBytes) return failure("SIZE_LIMIT",QStringLiteral("REA 单文件分析上限为 32 MiB。"));
+        if (ReaViews::needsMaterial(view) && QLatin1String(field)=="other" && size>ReaOfficial::Material::MaxBytes)
+            return failure("SIZE_LIMIT",QStringLiteral("程序集配套的 UTF-8 JSON 资料不能超过 4 MiB。"));
         // REA authenticates both PNGs inline. Leave space for base64 expansion
         // and the JSON-RPC envelope under the 16 MiB bridge request limit.
         if (view=="compare_web_screenshots" && input.size()+size>10*1024*1024)

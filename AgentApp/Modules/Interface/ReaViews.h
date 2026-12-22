@@ -66,6 +66,8 @@ inline const QList<Entry>& official() {
         {"inspect_kernel_build_config","内核构建版本","原生文件","仅查看 Linux 版本，不显示构建身份或配置项"},
         {"compare_web_screenshots","PNG 像素对比","文件","比较两张已有 PNG 的尺寸与变化像素，仅离线，合计最多 10 MiB"},
         {"inspect_managed_native_boundaries","程序集原生接口",".NET","统计托管程序集中的原生接口声明"},
+        {"verify_managed_native_boundaries","核对程序集原生接口",".NET","path 选程序集，other 选含 native_observations 完整 REA 证据的 JSON，核对声明与覆盖范围"},
+        {"import_managed_reconstruction","导入程序集重建结果",".NET","path 选程序集，other 选含 decompiler、methods 的 JSON，按本次构建核对已有重建记录，不编译或执行"},
         {"recover_protobuf_descriptors","Protobuf 描述符",".NET","查看已识别的协议文件和声明统计"},
         {"inspect_uniffi_library","UniFFI 接口","原生文件","查看公开接口命名空间及声明数量"},
         {"inspect_apple_ips","Apple 崩溃报告","数据文件","查看报告类型、线程和帧数统计"},
@@ -192,6 +194,14 @@ inline InputShape inputs(QStringView id) {
 // Directory inspections use the same project-relative path field as a single file.
 inline bool needsFile(const QString& id) { return inputs(id).needsFile(); }
 inline bool needsOther(const QString& id) { return inputs(id).needsOther(); }
+
+// For these operations other is inline JSON material, never a second assembly.
+inline QString materialProducer(const QString& id) {
+    if (id=="verify_managed_native_boundaries") return "inspect_managed_native_boundaries";
+    if (id=="import_managed_reconstruction") return "inspect_managed_members";
+    return {};
+}
+inline bool needsMaterial(const QString& id) { return !materialProducer(id).isEmpty(); }
 
 inline QString label(const QString& id) {
     if (const auto* entry=officialEntry(id)) return entry->label;

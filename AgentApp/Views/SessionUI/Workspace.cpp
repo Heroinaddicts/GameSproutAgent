@@ -9,6 +9,7 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QMessageBox>
@@ -241,11 +242,14 @@ void Workspace::render() {
     const bool busy = aligned && state.value("busy").toBool();
     const bool hasThread = aligned && !thread.isEmpty();
     updateActivities(selected,busy,ready);
-    const bool available = ready && !selected.value("operationPending").toBool();
+    const bool available = navigate && ready && hasThread && !subAgent_ && !selected.value("operationPending").toBool();
     renameThread_->setEnabled(available && selected.value("canRename").toBool());
     deleteThread_->setEnabled(available && selected.value("canDelete").toBool());
     deleteThread_->setToolTip(deleteThread_->isEnabled() ? QStringLiteral("删除当前会话…")
         : QStringLiteral("请先处理在途任务或审批，再选择可删除的会话。"));
+    archive_->setEnabled(deleteThread_->isEnabled());
+    fork_->setEnabled(deleteThread_->isEnabled() && state.value("canSend").toBool());
+    compactThread_->setEnabled(fork_->isEnabled());
     const auto messages = aligned ? state.value("messages").toArray() : QJsonArray{};
     const auto error = state.value("error").toString();
     const auto profile = state.value("profileId").toString();
@@ -302,10 +306,9 @@ void Workspace::render() {
     QString modelError;
     const auto selectedProfile = model_->currentData().toString();
     const bool usable = selectedProfile.isEmpty() || models_.ResolveModelProfile(selectedProfile,resolved,modelError);
-    create_->setEnabled(aligned && ready && !project.isEmpty() && usable);
+    create_->setEnabled(navigate && aligned && ready && !project.isEmpty() && usable);
     create_->setToolTip(modelError);
-    chooseModel_->setEnabled(aligned && !project.isEmpty());
-    rename_->setEnabled(!project.isEmpty());
+    rename_->setEnabled(navigate && !project.isEmpty());
     remove_->setEnabled(canRemoveProject(state));
     remove_->setToolTip(!project.isEmpty() && !remove_->isEnabled()
         ? QStringLiteral("请等会话列表和 Agent 状态核对完毕，并先处理进行中的任务或审批。")
@@ -349,7 +352,7 @@ void Workspace::render() {
         else if (project.isEmpty()) status = QStringLiteral("从左侧添加一个本地项目，再新建会话。");
         else if (model_->count() == 0) status = QStringLiteral("请先在右上角配置模型服务。");
         else if (!ready) status = QStringLiteral("正在连接 Codex…");
-        else if (!hasThread) status = QStringLiteral("选择左侧会话查看历史，或新建会话。");
+        else if (!hasThread) status = QStringLiteral("选择左侧会话查看历史，或右键点击项目新建会话。");
         else if (!requests_->isHidden()) status = QStringLiteral("等待你的决定");
         else if (subAgent_) status = busy ? QStringLiteral("Agent 正在运行 · 仅供查看") : QStringLiteral("Agent · 只读会话");
         else if (readOnly_) status = QStringLiteral("会话未开放输入，请核对模型配置和连接状态。");

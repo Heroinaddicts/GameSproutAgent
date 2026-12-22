@@ -71,9 +71,15 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 - 查阅资料时，适配器在新建、恢复和派生线程时传入原生 `mcp_servers.rea` 配置。Codex 通过 `enabled_tools` 开放指南搜索、章节阅读和工作流程查询。使用[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)，缺包时普通会话仍可使用。
 - 读取项目文件时，App Server 通过 `dynamicTools` 声明一个 `rea_inspect`。调用沿 `item/tool/call` 到达工具模块，绑定项目并校验输入，结果或失败原因按请求 ID 返回。后续推理由[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)所在的原生回合处理。原生 V2 子代理继承动态工具，适配器根据原生子代理活动或父线程标识绑定项目。手动预览直接调用相同实现，无需启动一个模型回合。项目文件内容按不可信数据展示。
 - 查询分析详情和应用图时，工具在同一次 REA 调用会话内生成来源记录，再以 REA 返回的标识查询。来源与可展示的字段由[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定。客户端按文件摘要核对分页结果，不保存独立证据库。目录中只有名称的条目不构成调用授权。
+- 两个 .NET 资料操作沿用 `rea_inspect` 的双文件输入。`path` 是托管程序集，`other` 是项目内的 JSON 资料。原生接口核对使用本次 `inspect_managed_native_boundaries` 返回的声明和外部完整观察记录。重建导入使用本次 `inspect_managed_members` 返回的成员记录和外部工具输出。托管侧引用由当前 REA 服务提供，不能从资料文件指定。REA 负责证据校验、判定覆盖范围、匹配方法及标注推断。工具回执只保留核对所需的摘要和计数，不把资料正文写进会话。
 - Flutter 构建摘要和 Dart AOT 声明使用 REA 自己的 APK 临时副本。这两项操作各自使用隔离目录，只允许写入其私有子目录。项目文件、输入快照和运行包保持只读。结果保留 REA 的覆盖状态。Dart 快照版本候选数量不用于推算 SDK 发布版本。
 
 [工程技能与工具链](../AgentApp/Tools/Toolchains/README.md)随程序部署。适配器在初始化后用 `skills/extraRoots/set` 注册校验过的技能根。技能发现、加载及命令审批由 Codex 负责。工程脚本调用对应编译器、测试器或格式检查器，独立于 REA 文件预览。技能不会自动安装依赖或在后台发起构建。
+
+Windows 上的 [.NET 工程技能](../AgentApp/Tools/Skills/dotnet-engineering/SKILL.md) 将静态核对和编译分开。
+
+- [原生资料准备](../AgentApp/Tools/Skills/dotnet-engineering/scripts/native.py) 使用配套 REA 和[独立安装的 Windows 后端](../AgentApp/Tools/REA/WindowsBackend.md)。保留官方操作类型和原始证据，复用 `verify_managed_native_boundaries` 的分类。资料生产不扩大工作台的 MCP 允许清单。
+- [工程重建与验证](../AgentApp/Tools/Skills/dotnet-engineering/scripts/rebuild.py) 由 ILSpyCmd 生成 C# 工程。经确认的 SDK 工程由微软工具离线还原和编译。验证使用独立输入和新建输出，避免把先前的产物计为本次成功。外部工具的诊断按阶段、编号和数量返回。完整方法重建记录仍由原有 REA 导入入口核对。
 
 ### 模型与数据
 

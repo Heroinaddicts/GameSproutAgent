@@ -12,10 +12,10 @@ import tempfile
 SOURCE = Path(__file__).absolute().parent
 MANIFEST = "manifest.json"
 SKILLS = {
-    "asset-engineering": "asset.py",
-    "cpp-engineering": "cpp.py",
-    "dotnet-engineering": "dotnet.py",
-    "web-engineering": "web.py",
+    "asset-engineering": ("asset.py",),
+    "cpp-engineering": ("cpp.py",),
+    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py"),
+    "web-engineering": ("web.py",),
 }
 
 
@@ -42,7 +42,7 @@ def read(path):
     return data
 
 
-def inventory(root, *, source=False):
+def inventory(root, *, source=False, installed_stamp=None):
     """Read only declared inputs. The installed catalog must contain exactly those files."""
     def check(folder, names):
         if not stat.S_ISDIR(direct(folder).st_mode):
@@ -51,11 +51,26 @@ def inventory(root, *, source=False):
             raise ValueError(f"Unexpected or missing skill resources: {folder}")
 
     check(root, set(SKILLS) | {MANIFEST})
+    # A CMake rebuild can add scripts. Before replacing a deployed package,
+    # validate the exact file set authenticated by that build's own stamp.
+    # Never take a path from a manifest, and always stage the full source set.
+    recorded = None
+    if installed_stamp and os.path.lexists(installed_stamp):
+        manifest = read(root / MANIFEST)
+        anchor(installed_stamp, manifest, verify=True)
+        catalog = json.loads(manifest)
+        if not isinstance(catalog, dict) or not isinstance(catalog.get("files"), dict):
+            raise ValueError(f"Invalid skill manifest: {root}")
+        recorded = catalog["files"]
     files = {}
-    for name, script in SKILLS.items():
+    for name, scripts in SKILLS.items():
         check(root / name, {"SKILL.md", "scripts"})
-        check(root / name / "scripts", {script})
-        for relative in (f"{name}/SKILL.md", f"{name}/scripts/{script}"):
+        if recorded is not None:
+            scripts = tuple(s for s in scripts if f"{name}/scripts/{s}" in recorded)
+        check(root / name / "scripts", set(scripts))
+        files[f"{name}/SKILL.md"] = read(root / name / "SKILL.md")
+        for script in scripts:
+            relative = f"{name}/scripts/{script}"
             files[relative] = read(root / relative)
     hashes = {key: hashlib.sha256(data).hexdigest() for key, data in files.items()}
     files[MANIFEST] = json.dumps({"schema": "agentapp-skills-v1", "files": hashes}, sort_keys=True).encode("utf-8")
@@ -64,7 +79,7 @@ def inventory(root, *, source=False):
     return files
 
 
-def deploy(app, package, verify):
+def deploy(app, package, verify, stamp):
     if not app.is_absolute() or ".." in app.parts:
         raise ValueError("--app must be an absolute launcher path")
     base = app.parent
@@ -72,7 +87,7 @@ def deploy(app, package, verify):
         base = base.parent / "Resources"
     target = base / "AgentSkills"
     exists = os.path.lexists(target)
-    if exists and inventory(target) == package:
+    if exists and inventory(target, installed_stamp=None if verify else stamp) == package:
         return target
     if verify:
         raise ValueError(f"Missing or out-of-date skills package: {target}")
@@ -100,8 +115,8 @@ def deploy(app, package, verify):
     return target
 
 
-def anchor(path, package, verify):
-    digest = hashlib.sha256(package[MANIFEST]).hexdigest()
+def anchor(path, manifest, verify):
+    digest = hashlib.sha256(manifest).hexdigest()
     header = f'#pragma once\n#define AGENTAPP_SKILLS_MANIFEST_SHA256 "{digest}"\n'.encode("ascii")
     if os.path.lexists(path) and read(path) == header:
         return
@@ -127,9 +142,9 @@ if __name__ == "__main__":
                            or args.stamp.name != "AgentSkillsManifest.h"):
             raise ValueError("--stamp must be an absolute path to AgentSkillsManifest.h")
         package = inventory(SOURCE, source=True)
-        target = deploy(args.app, package, args.verify)
+        target = deploy(args.app, package, args.verify, args.stamp)
         if args.stamp:
-            anchor(args.stamp, package, args.verify)
+            anchor(args.stamp, package[MANIFEST], args.verify)
         print("Verified skills package:", target)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Skill deployment failed: {exc}\n")

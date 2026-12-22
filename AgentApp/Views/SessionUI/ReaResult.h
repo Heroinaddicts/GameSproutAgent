@@ -100,15 +100,26 @@ inline QString reaInventoryRows(const QJsonArray& items, const QJsonObject& data
 }
 
 inline QString reaResult(const QJsonObject& target, const QJsonObject& data, bool failed, QSet<QString>& links) {
-    QJsonObject fields = target;
-    for (const auto key : {"path", "view", "other"})
-        if (data.value(key).isString()) fields.insert(key, data.value(key));
-    const auto path = fields["path"].toString();
+    const auto* material = ReaCatalogLabels::managedInput(target["view"].toString());
+    auto fields = target;
+    if (!material) {
+        for (const auto key : {"path", "view", "other"})
+            if (data.value(key).isString()) fields.insert(key, data.value(key));
+    }
     auto title = QStringLiteral("REA · ") + ReaViews::label(fields["view"].toString());
-    if (!path.isEmpty()) title += QStringLiteral(" · ") + path;
-    if (!fields["other"].toString().isEmpty()) title += QStringLiteral(" → ") + fields["other"].toString();
+    if (material) {
+        title += QStringLiteral(" · 程序集 + %1 JSON").arg(material->name);
+    } else {
+        if (!fields["path"].toString().isEmpty()) title += QStringLiteral(" · ") + fields["path"].toString();
+        if (!fields["other"].toString().isEmpty()) title += QStringLiteral(" → ") + fields["other"].toString();
+    }
     QString html = "<p style='margin:0 0 6px'><b>" + title.toHtmlEscaped() + "</b></p>";
     if (failed || data.value("ok") == false) {
+        if (material && data["code"]=="INVALID_MATERIAL") {
+            const auto message = QStringLiteral("%1无效。%2 请核对资料格式和来源后重新选择。")
+                .arg(material->name,material->format);
+            return html+"<p style='color:#993e2e'>"+message.toHtmlEscaped()+"</p>";
+        }
         const auto cause = data.value("message").toString().left(512);
         return html + "<p>" + QStringLiteral("分析失败 · ") +
             (cause.isEmpty() ? QStringLiteral("未收到错误说明。") : cause.toHtmlEscaped()) + "</p>";
@@ -117,11 +128,10 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
     const auto summary = data.value("summary").toString();
     if (!data.value("items").isArray() || !data.value("ok").toBool() || summary.isEmpty())
         return html + QStringLiteral("分析回执不完整，无法显示结果。");
-    if (!summary.isEmpty()) {
-        html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped();
-        if (data.value("cache_hit").toBool()) html += QStringLiteral(" <span style='color:#196449'>· 本地缓存</span>");
-        html += "</p>";
-    }
+    if (material) html += "<p style='margin:8px 0 3px;color:#196449'><b>"+material->result.toHtmlEscaped()+"</b></p>";
+    html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped();
+    if (data.value("cache_hit").toBool()) html += QStringLiteral(" <span style='color:#196449'>· 本地缓存</span>");
+    html += "</p>";
     if (fields["view"]=="inspect_analysis_view")
         html += QStringLiteral("<p style='margin:4px 0;color:#58705e'>文件 SHA-256 · ")+
                 data["sha256"].toString().toHtmlEscaped()+"</p>";

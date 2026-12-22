@@ -10,8 +10,34 @@ struct Label {
     QString group, title, description, scope;
 };
 
+// A second input may supply supporting material rather than another build.
+// Only the tool module reads that material and checks its provenance.
+struct ManagedInput {
+    QString name, format, result;
+};
+
+inline const ManagedInput* managedInput(const QString& id) {
+    if (!ReaViews::needsMaterial(id)) return nullptr;
+    if (id=="verify_managed_native_boundaries") {
+        static const ManagedInput observations{
+            "原生观察资料","请提供 UTF-8 JSON（不超过 4 MiB），native_observations 数组中每项须为完整的 REA 原生观察证据。",
+            "互操作声明核验结论"
+        };
+        return &observations;
+    }
+    if (id=="import_managed_reconstruction") {
+        static const ManagedInput reconstruction{
+            "重建资料","请提供 UTF-8 JSON（不超过 4 MiB），包含 decompiler 和 methods，方法标识应与当前程序集匹配。",
+            "重建结果（仅为推断）"
+        };
+        return &reconstruction;
+    }
+    return nullptr;
+}
+
 inline QString inputLabel(const QString& id) {
     if (!ReaViews::needsFile(id)) return QStringLiteral("无需文件");
+    if (ReaViews::needsMaterial(id)) return QStringLiteral("程序集 + JSON 资料");
     if (ReaViews::needsOther(id)) return QStringLiteral("双文件对比");
     if (ReaViews::needsDirectory(id)) return QStringLiteral("项目子目录");
     return QStringLiteral("单文件");
@@ -30,7 +56,9 @@ inline Label describe(const QString& family, const QString& id) {
     }
     if (const auto* tool = ReaViews::officialEntry(id)) {
         auto detail = tool->description;
-        if (id=="inspect_analysis_view")
+        if (const auto* material=managedInput(id))
+            detail = material->name+QStringLiteral(" · ")+material->result;
+        else if (id=="inspect_analysis_view")
             detail = QStringLiteral("按文件类型选择分析内容，分页查看条目。部分内容支持按精确名称查找。");
         return {tool->group, tool->label, detail, QStringLiteral("本地可调用 · ")+inputLabel(id)};
     }
@@ -144,6 +172,8 @@ inline Label describe(const QString& family, const QString& id) {
 inline QString searchText(const QString& family, const QString& id) {
     const auto row = describe(family,id);
     auto text = row.group+" "+row.title+" "+row.description+" "+row.scope;
+    if (const auto* material=managedInput(id))
+        text += " "+material->name+" "+material->format;
     if (id=="inspect_analysis_view")
         for (const auto& c : ReaViews::collections())
             text += " "+c.label+" "+c.fileType+" "+c.selector;

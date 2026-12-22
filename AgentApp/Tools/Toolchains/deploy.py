@@ -3,12 +3,15 @@
 import argparse
 from contextlib import ExitStack
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import tarfile
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -22,6 +25,35 @@ DIRECTXTEX = {
     "x64": ("", "0148eb9e284d3f9e21e792f289c544d83588710594c78f362a69533e1359cd8b",
             "0b45ededa2cd2ef99e90bdbbc4c201ed96e1cf6497ce188c8a6aedca91f7fa3c"),
 }
+# The ilspycmd metapackage only selects a runtime. The official portable
+# payload includes the CLI, its .NET 10 dependencies and Windows runtime assets.
+ILSPY_VERSION = "11.3.0.10298"
+ILSPY_ARCHIVE = f"ilspycmd.any.{ILSPY_VERSION}.nupkg"
+ILSPY_SHA256 = "5c4ca58e1ce27bcf7fc1b3b73afdf97e40a7132647e59f5d8577c4d0605663c4"
+ILSPY_ROOT = "tools/net10.0/any/"
+ILSPY_TREE_SHA256 = "cea77715be53cf2c835ab7e8c625be1d91d6803627aa2230b25c7be9b97baf65"
+# The NuGet package declares MIT but omits the text. Include the exact LICENSE
+# from https://github.com/icsharpcode/ILSpy/blob/fd0a28d0fd441f7b0cf4e586c81ec9579238ca4f/LICENSE
+ILSPY_LICENSE = b"""MIT license
+
+Copyright (c) 2011-2025 AlphaSierraPapa for the ILSpy team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE."""
+
 # The optional upstream LLVM archive uses a shorter name in the offline cache.
 LLVM_ARCHIVE = "llvm-arm64.tar.zst"
 LLVM_ROOT = "clang+llvm-23.1.7-aarch64-pc-windows-msvc/"
@@ -56,6 +88,8 @@ def packages(arch):
     for name, fingerprint in (("texdiag", diag), ("texconv", conv)):
         yield (f"https://github.com/microsoft/DirectXTex/releases/download/dec2026/{name}{suffix}.exe",
                fingerprint, None, "directxtex", (name + ".exe",))
+    yield (f"https://api.nuget.org/v3-flatcontainer/ilspycmd.any/{ILSPY_VERSION}/{ILSPY_ARCHIVE}",
+           ILSPY_SHA256, ILSPY_ROOT, "ilspycmd", ())
     for name, version, fingerprint in (
         ("netstandard.library", "2.0.3", "3eb87644f79bcffb3c0331dbdac3c7837265f2cdf58a7bfd93e431776f77c9ba"),
         ("microsoft.netcore.platforms", "1.1.0", "15e338d24b5c39b4099389cc612841eb51ff13c07bb4829f97d39b27420e7023"),
@@ -132,6 +166,40 @@ def unpack(stream, zipped, root, folder, names, accept):
                 accept(f"{folder}/{name}", source)
 
 
+def unpack_ilspy(stream, accept):
+    # Use the declared runtime layout, including the Windows-specific DLLs.
+    # Match the whole set before creating any destinations from those names.
+    with zipfile.ZipFile(stream) as archive:
+        metadata = ET.fromstring(archive.read("ilspycmd.any.nuspec")).find("{*}metadata")
+        if (metadata is None or metadata.findtext("{*}id") != "ilspycmd.any"
+                or metadata.findtext("{*}version") != ILSPY_VERSION or metadata.findtext("{*}license") != "MIT"):
+            raise ValueError("Unexpected ILSpyCmd package identity or license")
+        deps = json.loads(archive.read(ILSPY_ROOT + "ilspycmd.deps.json"))
+        targets = deps["targets"][".NETCoreApp,Version=v10.0"]
+        expected = {asset.get("localPath", path) for target in targets.values()
+                    for kind in ("runtime", "runtimeTargets") for path, asset in target.get(kind, {}).items()}
+        expected.update({"DotnetToolSettings.xml", "ilspycmd.deps.json", "ilspycmd.runtimeconfig.json",
+                         "ICSharpCode.Decompiler.xml", "ilspycmd.pdb"})
+        entries = [item for item in archive.infolist() if item.filename.startswith(ILSPY_ROOT)]
+        if (len(entries) != len(expected) or "ilspycmd.dll" not in expected or
+                {item.filename for item in entries} != {ILSPY_ROOT + name for name in expected}):
+            raise ValueError("Unexpected or missing ILSpyCmd runtime dependencies")
+        files = {"LICENSE": ILSPY_LICENSE}
+        for item in entries:
+            name = item.filename[len(ILSPY_ROOT):]
+            if (item.is_dir() or stat.S_ISLNK(item.external_attr >> 16) or not re.fullmatch(
+                    r"(?:runtimes/win/lib/net10\.0/)?[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:dll|json|xml|pdb)", name)):
+                raise ValueError(f"Invalid ILSpyCmd member: {name}")
+            files[name] = archive.read(item)
+    tree = hashlib.sha256()
+    for name in sorted(files):
+        tree.update(name.encode() + b"\0" + hashlib.sha256(files[name]).digest())
+    if tree.hexdigest() != ILSPY_TREE_SHA256:
+        raise ValueError("Unexpected ILSpyCmd installation content")
+    for name, data in files.items():
+        accept("ilspycmd/" + name, io.BytesIO(data))
+
+
 def unpack_llvm(stream, accept):
     try:
         from compression import zstd
@@ -172,6 +240,8 @@ def collect(args, accept=None):
                 stream.seek(0)
                 if path.name == LLVM_ARCHIVE:
                     unpack_llvm(stream, accept)
+                elif path.name == ILSPY_ARCHIVE:
+                    unpack_ilspy(stream, accept)
                 else:
                     unpack(stream, path.suffix == ".zip", root, folder, names, accept)
             after = direct(path)
@@ -195,20 +265,26 @@ def verify(root, files):
 
 
 def deploy(args, root):
-    # Existing trees are strictly read-only. Create only missing packages, and
-    # roll back exactly our own entries without renaming directories full of
-    # newly created Windows executables, which may have open system handles.
-    install = not args.verify and not os.path.lexists(root)
+    # A build may add a new component. Never populate holes in an existing
+    # component, replace its contents or write anything during verification.
     files = {}
     with ExitStack() as rollback:
-        if install:
+        if not args.verify and not os.path.lexists(root):
             root.mkdir()
             rollback.callback(root.rmdir)
+        direct(root, directory=True)
+        existing = {entry.name for entry in root.iterdir()}
+        creating = set()
 
         def accept(key, stream):
-            if not install:
+            component = key.split("/", 1)[0]
+            if args.verify or component in existing:
                 files[key] = digest(stream)
                 return
+            if component not in creating:
+                (root / component).mkdir()
+                rollback.callback((root / component).rmdir)
+                creating.add(component)
             directory = root
             for part in key.split("/")[:-1]:
                 directory /= part
@@ -261,5 +337,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+    except (KeyError, OSError, ValueError, ET.ParseError, tarfile.TarError, zipfile.BadZipFile) as error:
         raise SystemExit(f"Toolchain deployment failed: {error}")

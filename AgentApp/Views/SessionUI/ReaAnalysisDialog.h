@@ -33,6 +33,7 @@ private:
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void populateViews();
+    void updateFileInputs(const QString& id);
     QString projectTarget(QLineEdit* input, bool directory = false);
     QJsonObject arguments();
     void preview();
@@ -48,6 +49,7 @@ private:
     QString alternatePath_;
     bool directoryMode_ = false;
     QLineEdit* other_ = nullptr;
+    QString materialView_, comparisonPath_;
     QRadioButton* baseTarget_ = nullptr;
     QRadioButton* otherTarget_ = nullptr;
     QLineEdit* query_ = nullptr;

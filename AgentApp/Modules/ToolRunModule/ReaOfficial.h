@@ -3,6 +3,7 @@
 #include "ReaViews.h"
 #include "ReaCoreProjection.h"
 #include "ReaManagedProjection.h"
+#include "ReaManagedMaterial.h"
 #include "ReaMetadataProjection.h"
 #include "ReaDeclarationProjection.h"
 #include "ReaFormatProjection.h"
@@ -22,6 +23,8 @@ namespace ReaOfficial {
 struct Result { QString code; QJsonObject page; ToolProcess::Budget budget{}; };
 
 inline QString message(const QString& code) {
+    if (code=="MATERIAL_LIMIT") return QStringLiteral("原生证据超出本次核对的资源上限。请减少每份资料的导出项数，保留每条完整记录。");
+    if (code=="INVALID_MATERIAL") return QStringLiteral("请检查 UTF-8 JSON 资料。提供完整的 REA 证据或与当前程序集对应的重建记录，不能指定来源或留存引用。");
     if (code=="INVALID_DIRECTORY") return QStringLiteral("请选择项目内包含文件的程序或镜像子目录。");
     if (code=="DIRECTORY_LIMIT") return QStringLiteral("目录超过分析上限。请选择更小的子目录，最多 512 项、16 层、32 MiB，快照限时 15 秒。");
     if (code=="OUT_OF_SCOPE") return QStringLiteral("所选目录含受限文件、链接或越界项目，未运行分析。");
@@ -122,6 +125,7 @@ inline QStringList graphRows(const QString& id,const QJsonObject& result) {
 }
 
 inline QString inputTool(const QString& id,const QString& query) {
+    if (const auto producer=ReaViews::materialProducer(id); !producer.isEmpty()) return producer;
     if (id=="inspect_analysis_view") {
         const auto* c=selection(query);
         return c ? c->producer : QString{};
@@ -134,7 +138,7 @@ inline QString inputTool(const QString& id,const QString& query) {
 }
 
 // An entry determines its entire request, including size bounds. Neither a
-// project file nor a caller can supply MCP parameters or a retained evidence ID.
+// project file nor a caller can supply file access options or retained references.
 inline QJsonObject fileArguments(const QString& id,const QString& path) {
     QJsonObject args{{"path",path}};
     if (id=="inspect_managed_artifact" || id=="inspect_managed_members" || id=="inventory_managed_features") {
@@ -305,9 +309,11 @@ class Session final {
             if (content.isEmpty()) return fail("PARSE_FAILED");
             const auto text=content.at(0).toObject()["text"].toString();
             const auto code=QJsonDocument::fromJson(text.toUtf8()).object()["error"].toObject()["code"].toString();
+            if (id=="verify_managed_native_boundaries" && code=="resource_constraint") return fail("MATERIAL_LIMIT");
             if (code=="unsupported_target" || code=="unsupported_format") return fail("UNSUPPORTED_FORMAT");
             if (code=="capability_unavailable" || code=="backend_unavailable") return fail("CAPABILITY_UNAVAILABLE");
             if (code.contains("limit") || code.contains("budget")) return fail("PARSE_LIMIT");
+            if (ReaViews::needsMaterial(id)) return fail("INVALID_MATERIAL");
             return fail("PARSE_FAILED");
         }
         const auto evidence=result["structuredContent"].toObject();
@@ -329,6 +335,10 @@ public:
                const QString& operation={}) {
         const auto temp=QDir::toNativeSeparators(scratch.path());
         auto env=scratch.environment(node);
+        // A complete offline observation may itself exceed REA's default
+        // 1,024 JSON members. Keep the 4 MiB document, heap and time caps.
+        if (operation=="verify_managed_native_boundaries")
+            env.insert("REA_MCP_MAX_INPUT_ELEMENTS","262144");
         QStringList args{"--permission","--allow-fs-read="+QDir::toNativeSeparators(package),"--allow-fs-read="+temp};
         if (needsApkCopy(operation)) {
             // FlutterBuildProvider creates and then deletes its own private copy.
@@ -439,6 +449,25 @@ public:
                    data.value("source_evidence")!=params || data.value("root_artifact_sha256")!=sha)
             return fail("REA_INVALID_RESULT");
         return phase.complete() ? data : QJsonObject{};
+    }
+
+    Material::Report managed(const QString& id,const QJsonObject& source,const QString& sha,QJsonObject input) {
+        RequestPhase phase(*this);
+        const auto invalid=[&] { fail("REA_INVALID_RESULT"); return Material::Report{}; };
+        const bool verify=id=="verify_managed_native_boundaries";
+        const auto data=source.value("normalized_result").toObject();
+        const auto parent=(verify ? source.value("evidence_id") : data.value("parent_evidence_id")).toString();
+        if (!ReaViews::needsMaterial(id) || !Material::validId(parent) ||
+            (verify && source.value("operation")!=ReaViews::materialProducer(id)) ||
+            data.value("artifact").toObject().value("sha256")!=sha) return invalid();
+        input[verify ? "managed_boundaries" : "static_members"]=QJsonObject{
+            {"kind","retained-evidence"},{"evidence_id",parent}};
+        const auto evidence=invoke(id,input);
+        if (evidence.value("operation")!=id) return invalid();
+        const auto report=verify ? Material::verification(evidence,input,parent,sha)
+                                 : Material::reconstruction(evidence,input,parent,sha);
+        if (report.rows.isEmpty()) return invalid();
+        return phase.complete() ? report : Material::Report{};
     }
 
     QStringList settings() {
@@ -651,14 +680,24 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
                   const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
-    const bool pair=ReaViews::needsOther(id);
+    const bool material=ReaViews::needsMaterial(id);
+    const bool pair=ReaViews::needsOther(id) && !material;
     const auto size=request["length"].toInt();
     const auto query=request["query"].toString();
     const auto fileTool=inputTool(id,query);
-    const bool retained=fileTool!=id && !pair;
+    const bool retained=fileTool!=id && !pair && (!material || fileTool=="inspect_managed_members");
     const bool png=id=="compare_web_screenshots";
     QJsonArray images;
     QStringList paths,digests;
+    QJsonObject document;
+    QString materialDigest;
+    if (material) {
+        // The second file is data, never an accessible file in the MCP tree.
+        const auto bytes=QByteArrayView(input).sliced(size);
+        document=Material::parse(id,bytes);
+        if (document.isEmpty()) return {"INVALID_MATERIAL",{}};
+        materialDigest=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+    }
     for (int i=0;i<(pair ? 2 : 1);++i) {
         const auto bytes=i ? QByteArrayView(input).sliced(size) : QByteArrayView(input).first(size);
         if (png) {
@@ -701,6 +740,16 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     }
     auto evidence=server.inspect(fileTool,paths.first(),digests.first(),retained);
     if (evidence.isEmpty()) return {server.status(),{}};
+    if (material) {
+        auto report=server.managed(id,evidence,digests.first(),std::move(document));
+        if (report.rows.isEmpty()) return {server.status(),{}};
+        report.rows.prepend(QStringLiteral("资料 SHA-256 ")+materialDigest);
+        report.rows.prepend(QStringLiteral("程序集 SHA-256 ")+digests.first());
+        auto result=projectPage(entry,request,report.rows,report.partial,server.window());
+        // Keep the qualification visible even on filtered or later pages.
+        result.page["summary"]=result.page.value("summary").toString()+" · "+report.conclusion;
+        return result;
+    }
     if (retained) {
         const auto source=evidence.value("normalized_result").toObject();
         const auto result=server.project(id,source,digests.first(),request);

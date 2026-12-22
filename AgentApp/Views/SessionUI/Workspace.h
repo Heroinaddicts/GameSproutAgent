@@ -12,6 +12,7 @@ class IProjectModule;
 class IModelSettings;
 class ISessionModule;
 class IToolRunModule;
+class QAction;
 class QComboBox;
 class QCheckBox;
 class QDialog;
@@ -82,7 +83,10 @@ private:
     QLabel *brand_ = nullptr, *connection_ = nullptr, *title_ = nullptr, *usage_ = nullptr, *status_ = nullptr;
     QLineEdit* search_ = nullptr;
     QTreeWidget* tree_ = nullptr;
-    QPushButton *renameThread_ = nullptr, *deleteThread_ = nullptr;
+    QAction *renameThread_ = nullptr, *deleteThread_ = nullptr;
+    QAction *rename_ = nullptr, *remove_ = nullptr, *create_ = nullptr;
+    QAction *archive_ = nullptr, *fork_ = nullptr, *compactThread_ = nullptr;
+    QString menuTarget_;
     QWidget *activityPanel_ = nullptr, *sidebar_ = nullptr;
     QPushButton* toggleSidebar_ = nullptr;
     bool narrow_ = false, restoreNavigation_ = false;
@@ -90,7 +94,7 @@ private:
     QTextBrowser* activities_ = nullptr;
     QString activityId_, activityText_;
     int runningAgents_ = 0, waitingAgents_ = 0;
-    QPushButton *rename_ = nullptr, *remove_ = nullptr, *create_ = nullptr, *chooseModel_ = nullptr, *reconnect_ = nullptr;
+    QPushButton* reconnect_ = nullptr;
     QPushButton *earlier_ = nullptr, *latest_ = nullptr, *stop_ = nullptr, *send_ = nullptr, *rea_ = nullptr;
     QPushButton *steer_ = nullptr, *recover_ = nullptr, *removeQueued_ = nullptr;
     QCheckBox* plan_ = nullptr;

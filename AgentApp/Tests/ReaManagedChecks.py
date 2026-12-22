@@ -4,7 +4,7 @@ import struct
 from ReaInspection import sample
 
 
-def api_sample(*, updated=False, oversized=False, alias_count=0):
+def api_sample(*, updated=False, oversized=False, alias_count=0, interop=False):
     strings, blobs = bytearray(b"\0"), bytearray(b"\0")
 
     def name(value):
@@ -45,6 +45,12 @@ def api_sample(*, updated=False, oversized=False, alias_count=0):
         40: [struct.pack("<IIHH", 0, 1, name("Demo.Images"), 0)],
         41: [struct.pack("<HH", 3, 2), struct.pack("<HH", 5, 4)],
     }
+    if interop:
+        # A single ECMA-335 ImplMap declaration. There is no executable method body.
+        rows[6][0] = struct.pack("<I5H", 0, 0x80, 0x2096, name("OmittedSum"), blob(b"\0\0\x08"), 1)
+        rows[26] = [struct.pack("<H", name("OmittedNative.dylib"))]
+        rows[28] = [struct.pack("<4H", 0x201, 3, name("OmittedSum"), 1)]
+        rows = dict(sorted(rows.items()))
     if alias_count:
         # Two extern aliases can name different System.Uri types. REA's
         # nominal signature intentionally omits which assembly supplies them.

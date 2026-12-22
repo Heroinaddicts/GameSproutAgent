@@ -173,13 +173,19 @@ def configure_runtime(root, env, suite, agent):
     elif sys.platform == "darwin" or repo not in agent.resolve().parents:
         env["AGENTAPP_REA_ROOT"] = str(runtime)
     # Otherwise test the installed launcher's runtime/rea discovery.
+    return runtime
 
 
 def prepare(root, env, suite, agent):
-    configure_runtime(root, env, suite, agent)
+    runtime = configure_runtime(root, env, suite, agent)
     (root / "p/Service").mkdir(parents=True)
     (root / "q").mkdir()
     (root / "p" / SAMPLE).write_bytes(sample())
+    if suite == "managed-project":
+        return  # The caller has already copied the three explicit inputs into p/.
+    if suite == "managed":
+        ReaOfficial.managed.prepare(root, runtime, agent)
+        return
     if suite in ("official", "collections"):
         ReaOfficial.prepare(root)
         return
@@ -205,7 +211,7 @@ def prepare(root, env, suite, agent):
 
 
 def inspection_views():
-    return LOCAL_VIEWS | ReaOfficial.cases().keys()
+    return LOCAL_VIEWS | ReaOfficial.views()
 
 
 def exercise(root, suite, tools, tool_result):
@@ -241,6 +247,11 @@ def exercise(root, suite, tools, tool_result):
 
     if suite == "official":
         ReaOfficial.exercise(root, inspect, reject)
+        return
+    if suite == "managed":
+        assert all(key in fields["other"]["description"] for key in
+                   (*ReaOfficial.managed.VIEWS, "native_observations", "decompiler", "methods", "UTF-8", "4 MiB"))
+        ReaOfficial.managed.exercise(root, inspect, reject)
         return
     if suite == "collections":
         import ReaEngineeringOfficial
@@ -389,7 +400,10 @@ def exercise(root, suite, tools, tool_result):
     assert (root / "p" / MANAGED).read_bytes() == managed_sample()
 
 
-def verify(suite, completed):
+def verify(suite, completed, root):
+    if suite == "managed":
+        ReaOfficial.managed.verify(completed, root)
+        return
     if suite == "collections":
         import ReaEngineeringOfficial
         ReaEngineeringOfficial.verify(completed)
