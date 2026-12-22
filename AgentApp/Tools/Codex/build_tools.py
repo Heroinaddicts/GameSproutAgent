@@ -14,12 +14,17 @@ def configure(parser):
     for name in _OPTIONS:
         kind = "directory" if name == "cargo-home" else "executable"
         parser.add_argument("--" + name, type=Path, help=f"absolute {name} {kind} path")
+    parser.add_argument("--visual-studio", dest="visualstudio", type=Path,
+                        help="absolute Visual Studio installation directory for Windows source builds")
+    parser.add_argument("--windows-sdk-version", dest="sdk_version", help="Windows SDK version (10.x.y.z)")
 
 
 def _invalid(name, path, reason):
     option = "AGENTAPP_CODEX_" + name.upper().replace("-", "_")
     if name == "cmake":
         option = "the CMake generator executable"
+    elif name == "visual-studio":
+        option = "CMAKE_GENERATOR_INSTANCE"
     detail = str(path).encode("ascii", "backslashreplace").decode("ascii")
     raise ValueError(f"{name}: {reason}: {detail}. Set --{name} or {option} to an absolute path.")
 
@@ -40,6 +45,16 @@ def setup(args, root):
             _paths[name] = base / "cargo"
         elif name not in ("git", "cmake"):
             _paths[name] = base / "toolchain" / "bin" / (name + (".exe" if os.name == "nt" else ""))
+    vs = getattr(args, "visualstudio", None)
+    if vs is not None:
+        if not Path(vs).is_absolute():
+            _invalid("visual-studio", vs, "expected an absolute path")
+        _paths["visual-studio"] = Path(vs)
+    sdk = getattr(args, "sdk_version", None)
+    if sdk is not None:
+        if not re.fullmatch(r"10\.[0-9]+\.[0-9]+\.[0-9]+", sdk):
+            raise ValueError("--windows-sdk-version must be 10.x.y.z (CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)")
+        _paths["sdk-version"] = sdk
 
 
 def _machine_directory(key, name):
@@ -105,8 +120,11 @@ def _environment(git_path):
 
 def git(folder, *args):
     program = _executable("git")
+    # Git for Windows normally checks out text as CRLF. Apply Git's own
+    # normalization without reading system settings or filtering status rows.
+    normalization = ["-c", "core.autocrlf=true"] if os.name == "nt" else []
     command = [str(program), "--no-optional-locks", "-c", "core.fsmonitor=false",
-               "-c", "core.hooksPath=" + os.devnull, "-C", str(folder), *args]
+               "-c", "core.hooksPath=" + os.devnull, *normalization, "-C", str(folder), *args]
     return subprocess.check_output(command, env=_environment(program), encoding="utf-8",
                                    stderr=subprocess.PIPE).strip()
 
@@ -133,6 +151,29 @@ def _cargo_temp(home):
     return str(path)
 
 
+def windows_compiler(vs, host, arch):
+    version = vs / "VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"
+    if not version.is_file():
+        return None
+    number = version.read_text(encoding="utf-8-sig").strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", number):
+        return None
+    toolset = vs / "VC/Tools/MSVC" / number
+    compiler = toolset / "bin" / ("Host" + host) / arch
+    files = (compiler / "cl.exe", compiler / "link.exe", toolset / "include/vector",
+             toolset / "lib" / arch / "msvcrt.lib")
+    return compiler if all(p.is_file() for p in files) else None
+
+
+def windows_sdk(kit, version, host, arch):
+    if not re.fullmatch(r"10\.[0-9]+\.[0-9]+\.[0-9]+", version):
+        return None
+    lib = kit / "Lib" / version
+    files = (lib / "um" / arch / "kernel32.lib", lib / "ucrt" / arch / "ucrt.lib",
+             kit / "Include" / version / "um/Windows.h", kit / "bin" / version / host / "rc.exe")
+    return lib if all(p.is_file() for p in files) else None
+
+
 def _windows_sdk(target, env, paths):
     """Use installed MSVC/SDK tools even outside a Developer Command Prompt."""
     import sysconfig
@@ -146,43 +187,62 @@ def _windows_sdk(target, env, paths):
             if re.fullmatch(r"llvm-\d+\.\d+\.\d+", p.parent.name) and (p / "clang-cl.exe").is_file()]
     if llvm:
         paths.append(max(llvm, key=lambda p: tuple(map(int, p.parent.name[5:].split(".")))))
-    includes, libs = [], []
+    selected = _paths.get("visual-studio")
+    candidates = [selected] if selected else []
+    if "cmake" in _paths:
+        cmake = _executable("cmake")
+        env["CMAKE"] = str(cmake)
+        paths.insert(0, cmake.parent)
     for key, base in zip(("ProgramFiles", "ProgramFiles(x86)"), _program_files()):
         if not base:
             continue
         env[key] = str(base)
-        paths.extend([base / "CMake/bin", base / "LLVM/bin"])
-        if libs:
+        if "cmake" not in _paths:
+            paths.append(base / "CMake/bin")
+        paths.append(base / "LLVM/bin")
+        if not selected:
+            versions = base.glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")
+            candidates.extend(v.parents[3] for v in sorted(versions, reverse=True))
+    sdk = _paths.get("sdk-version")
+    for vs in candidates:
+        compiler = windows_compiler(vs, host, arch)
+        if not compiler:
             continue
-        versions = base.glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")
-        for version in sorted(versions, reverse=True):
-            vs = version.parents[3]
-            tools = vs / "VC/Tools/MSVC" / version.read_text(encoding="utf-8-sig").strip()
-            compiler = tools / "bin" / ("Host" + host) / arch
-            if not (compiler / "cl.exe").is_file():
-                continue
-            cmake = vs / "Common7/IDE/CommonExtensions/Microsoft/CMake"
-            paths.extend([compiler, compiler.parent / host, cmake / "Ninja", cmake / "CMake/bin",
-                          vs / "VC/Tools/Llvm" / host / "bin"])
-            includes.append(tools / "include")
-            libs.append(tools / "lib" / arch)
-            env.update(VCINSTALLDIR=str(vs / "VC") + "\\", VCToolsInstallDir=str(tools) + "\\")
-            break
+        tools = compiler.parents[2]
+        bundled = vs / "Common7/IDE/CommonExtensions/Microsoft/CMake"
+        paths.extend([compiler, compiler.parent / host, bundled / "Ninja", vs / "VC/Tools/Llvm" / host / "bin"])
+        if "cmake" not in _paths:
+            paths.append(bundled / "CMake/bin")
+        env.update(VCINSTALLDIR=str(vs / "VC") + "\\", VCToolsInstallDir=str(tools) + "\\")
+        if selected and target:
+            env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(compiler / "link.exe")
+        break
+    else:
+        if selected:
+            _invalid("visual-studio", selected, f"missing MSVC tools for {host} -> {arch}")
+        if sdk:
+            raise ValueError("No MSVC toolset for the selected Windows SDK. Set --visual-studio.")
+        return
     kit = _machine_directory(r"SOFTWARE\Microsoft\Windows Kits\Installed Roots", "KitsRoot10")
-    if kit and libs:
-        for lib in sorted((kit / "Lib").glob("10.*"), reverse=True):
-            if not (lib / "um" / arch / "kernel32.lib").is_file() or not (lib / "ucrt" / arch).is_dir():
+    if kit:
+        for version in ([sdk] if sdk else sorted((p.name for p in (kit / "Lib").glob("10.*")), reverse=True)):
+            lib = windows_sdk(kit, version, host, arch)
+            if not lib:
                 continue
             paths.append(kit / "bin" / lib.name / host)
+            includes = [tools / "include"]
             includes.extend(kit / "Include" / lib.name / part for part in ("ucrt", "shared", "um", "winrt"))
+            libs = [tools / "lib" / arch]
             libs.extend(lib / part / arch for part in ("ucrt", "um"))
             env.update(WindowsSdkDir=str(kit) + "\\", WindowsSDKVersion=lib.name + "\\",
                        UniversalCRTSdkDir=str(kit) + "\\", UCRTVersion=lib.name,
                        INCLUDE=os.pathsep.join(map(str, includes)), LIB=os.pathsep.join(map(str, libs)))
-            break
+            return
+    if sdk or selected:
+        raise ValueError(f"Missing Windows SDK {sdk or 'tools'} for {host} -> {arch}. Check --windows-sdk-version.")
 
 
-def cargo_command(workspace, sha, target, config, release):
+def cargo_command(workspace, sha, target, config, release, *, offline=False):
     # deploy.py validates the selected profile/config and passes --target to build.
     # Metadata and compilation must use exactly the same tools and environment.
     cargo, rustc = _executable("cargo"), _executable("rustc")
@@ -208,6 +268,11 @@ def cargo_command(workspace, sha, target, config, release):
             paths.append(cmake.parent)
     env["PATH"] = os.pathsep.join([env["PATH"], *dict.fromkeys(str(p) for p in paths if p.is_dir())])
     command = [str(cargo)]
+    if offline:
+        # Applies to both metadata and build. Cover nested Cargo invocations
+        # as well. This does not sandbox third-party build scripts.
+        command.append("--offline")
+        env["CARGO_NET_OFFLINE"] = "true"
     if config is not None:
         command.extend(["--config", str(Path(config).resolve(strict=True))])
     return command, env

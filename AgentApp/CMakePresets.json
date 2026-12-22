@@ -7,6 +7,28 @@
   },
   "configurePresets": [
     {
+      "name": "windows-vs",
+      "hidden": true,
+      "generator": "Visual Studio 18 2026",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "BUILD_TESTING": true,
+        "AGENTAPP_CODEX_OFFLINE": true
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "displayName": "Windows ARM64 · Visual Studio 2026",
+      "inherits": "windows-vs",
+      "architecture": "ARM64"
+    },
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64 · Visual Studio 2026",
+      "inherits": "windows-vs",
+      "architecture": "x64"
+    },
+    {
       "name": "ninja-debug",
       "displayName": "Ninja Debug",
       "description": "Ninja 自动并行，编译并发上限由工程按本机核心数配置。",
@@ -31,6 +53,16 @@
   ],
   "buildPresets": [
     {
+      "name": "windows-arm64-release",
+      "configurePreset": "windows-arm64",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64",
+      "configuration": "Release"
+    },
+    {
       "name": "ninja-debug",
       "configurePreset": "ninja-debug"
     },
@@ -40,6 +72,20 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "windows-arm64-release",
+      "configurePreset": "windows-arm64",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
     {
       "name": "ninja-debug",
       "configurePreset": "ninja-debug",

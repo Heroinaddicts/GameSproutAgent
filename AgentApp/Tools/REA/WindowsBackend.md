@@ -1,6 +1,6 @@
 # Windows 本地工程后端
 
-使用 [windows_backend.py](windows_backend.py) 单独安装配套工具。安装位置固定为仓库根下的 `runtime/rea-windows`。原有的 `runtime/rea` 保持独立。安装和校验只读取分发包或文件字节，不启动 Node、Java、Ghidra 或待检查程序。
+使用 [windows_backend.py](windows_backend.py) 单独安装配套工具。默认目录为仓库根下的 `runtime/rea-windows`，可用 `--root` 指定隔离的绝对目录。与 `runtime/rea` 分开。Windows ARM64 与 x64 均使用官方 x64 后端，须传入目标宿主的 `--arch`。安装和校验只读取分发包或文件字节，不启动 Node、Java、Ghidra 或待检查程序。
 
 ## 离线安装
 
@@ -14,19 +14,21 @@
 
 ```powershell
 $python = 'C:/Program Files/Python315/python.exe'
-$packages = 'D:/LocalAgent/build-tools/m23-backend'
+$packages = (Join-Path $PWD 'build-tools/rea-windows')
+$arch = 'arm64'
 $installer = 'AgentApp/Tools/REA/windows_backend.py'
-& $python -I -B -S $installer --packages $packages --install
-& $python -I -B -S $installer --verify
+& $python -I -B -S $installer --arch $arch --packages $packages --check-packages
+& $python -I -B -S $installer --arch $arch --packages $packages --install
+& $python -I -B -S $installer --arch $arch --verify
 ```
 
 安装器固定三个官方下载地址及 SHA-256。仅显式运行以下命令时才会联网获取缓存中缺失的文件。已有文件校验失败会报错并保留原件。此命令本身不会安装。
 
 ```powershell
-& $python -I -B -S $installer --packages $packages --fetch
+& $python -I -B -S $installer --arch $arch --packages $packages --fetch
 ```
 
-两个 ZIP 只去掉最外层版本目录。包内子目录、空目录和许可证全部保留，包括 `jdk/legal/` 和 `ghidra/LICENSE`。Node 使用官方单文件分发。安装器在目标同卷的临时目录解压，核验完整后一次重命名发布。如果安装位置已有文件或目录，安装器拒绝替换。再次检查时使用 `--verify`，需要同时核对三份原包可再传 `--packages`。
+两个 ZIP 只去掉最外层版本目录。包内子目录、空目录和许可证全部保留，包括 `jdk/legal/` 和 `ghidra/LICENSE`。Node 使用官方单文件分发。也可用 `--from-runtime <绝对目录>` 代替 `--packages`，导入经过核验的整个后端。安装器在目标同卷的临时目录准备，核验完整后一次重命名发布。已有安装仅校验复用，异常不覆盖。再次检查时使用 `--verify`，需要同时核对三份原包可再传 `--packages`。
 
 ## 运行前校验
 

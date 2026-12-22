@@ -45,6 +45,7 @@ set(AGENTAPP_CODEX_CARGO "" CACHE FILEPATH "Absolute Cargo executable for Codex 
 set(AGENTAPP_CODEX_RUSTC "" CACHE FILEPATH "Absolute rustc executable for Codex Release builds")
 set(AGENTAPP_CODEX_CARGO_HOME "" CACHE PATH "Absolute Cargo home for Codex Release builds")
 set(AGENTAPP_CODEX_RELEASE_PACKAGE "" CACHE PATH "Absolute directory of a complete Release codex-runtime package")
+option(AGENTAPP_CODEX_OFFLINE "Prohibit Cargo network access for Release preparation" ${WIN32})
 set(codex_options)
 foreach(option IN LISTS codex_paths)
     string(TOLOWER "${option}" key)
@@ -77,8 +78,8 @@ endif()
 agent_codex_verify_args(verify_args "${codex_arch}" "${AGENTAPP_CODEX_GIT}")
 set(AGENTAPP_CODEX_VERIFY_ARGS "${verify_args}" PARENT_SCOPE)
 
-# Use an offline, architecture-specific package cache. A machine without
-# the optional SDKs still builds the host and reports missing dependencies.
+# A Windows solution must include every bundled tool and its verification
+# targets. Fetching archives is a separate, explicit preparation step.
 if(WIN32)
     string(TOLOWER "${codex_arch}" engineering_arch)
     if(engineering_arch MATCHES "^(amd64|x86_64)$")
@@ -93,18 +94,22 @@ if(WIN32)
         set(engineering_packages "${AGENTAPP_ENGINEERING_PACKAGES}")
     endif()
     cmake_path(NORMAL_PATH engineering_packages)
-    if(IS_DIRECTORY "${engineering_packages}")
-        add_custom_target(AgentAppEngineeringTools
-            COMMAND "${Python3_EXECUTABLE}" -I -B "${agentapp_root}/Tools/Toolchains/deploy.py"
-                --app "$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
-                --arch "${engineering_arch}" --packages "${engineering_packages}"
-            COMMENT "Verifying and staging offline engineering tools"
-            VERBATIM)
-        set_property(TARGET AgentAppEngineeringTools PROPERTY FOLDER CMake)
-        add_dependencies(AgentApp AgentAppEngineeringTools)
-    else()
-        message(STATUS "Optional engineering tools not staged (no package cache at ${engineering_packages})")
+    if(NOT IS_DIRECTORY "${engineering_packages}")
+        message(FATAL_ERROR "Missing Windows engineering packages at ${engineering_packages}. Use Setup.ps1 -Mode Check or specify AGENTAPP_ENGINEERING_PACKAGES.")
     endif()
+    set(engineering_flags)
+    if(engineering_arch STREQUAL "arm64")
+        list(APPEND engineering_flags --with-llvm)
+    endif()
+    add_custom_target(AgentAppEngineeringTools
+        COMMAND "${Python3_EXECUTABLE}" -I -S -B "${agentapp_root}/Tools/Toolchains/deploy.py"
+            --app "$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
+            --arch "${engineering_arch}" --packages "${engineering_packages}" ${engineering_flags}
+            --stamp "${CMAKE_CURRENT_BINARY_DIR}/engineering/$<CONFIG>/installed.json"
+        COMMENT "Verifying and staging offline engineering tools"
+        VERBATIM)
+    set_property(TARGET AgentAppEngineeringTools PROPERTY FOLDER CMake)
+    add_dependencies(AgentApp AgentAppEngineeringTools)
 endif()
 
 # Check the installed runtime even when AgentApp needs no relink. Under CMP0112
@@ -115,6 +120,9 @@ add_custom_target(AgentAppCodexRelease
         "-Dpython=${Python3_EXECUTABLE}"
         "-Dapp=$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
         "-Darch=${codex_arch}"
+        "-Dvisual_studio=${CMAKE_GENERATOR_INSTANCE}"
+        "-Dwindows_sdk_version=${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}"
+        "-Doffline=${AGENTAPP_CODEX_OFFLINE}"
         "-Dstamp=${codex_manifest_dir}/CodexManifest.h"
         ${codex_options}
         -P "${agentapp_root}/CMake/EnsureCodexRelease.cmake"

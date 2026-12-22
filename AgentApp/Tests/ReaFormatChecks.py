@@ -75,8 +75,6 @@ def check_rea_formats(inspect):
     pe = resource_sample()
     section, = rows(pe, "sections")
     assert ".rsrc" in section and "offset=0x200" in section and "512 bytes" in section, section
-    resource, = rows(pe, "pe_resources")
-    assert all(token in resource for token in ("type=#10", "name=#42", "lang=#1033", "8 bytes")), resource
     elf = elf_sample()
     assert rows(elf, "elf_notes") == ["GNU Build ID 12345678"]
     names, note, bss = rows(elf, "sections")
@@ -98,14 +96,14 @@ def check_rea_formats(inspect):
     assert page["items"] == files[:1] and page["next_offset"] == 1 and page["truncated"], page
     assert rows(archive, "archive", query="NoTeS/", limit=1, offset=1) == files[1:2]
 
-    for view in ("sections", "pe_resources", "elf_notes", "archive", "wasm"):
+    for view in ("sections", "elf_notes", "archive", "wasm"):
         result = inspect(b"plain text", view)
         assert result.get("ok") is False and result.get("code") == "UNSUPPORTED_FORMAT", result
-    for view, malformed in (("pe_resources", pe[:-1]), ("elf_notes", elf[:-1]),
+    for view, malformed in (("elf_notes", elf[:-1]),
                             ("wasm", wasm[:-1]), ("wasm", wasm_header + b"\x01\x80"),
                             ("archive", archive[:-1])):
         result = inspect(malformed, view)
         assert result.get("ok") is False and result.get("code") == "PARSE_FAILED", (view, result)
     result = inspect(wasm_header + b"\0\1\0" * 4097, "wasm")
     assert result.get("ok") is False and result.get("code") == "PARSE_LIMIT", result
-    print("Verified PE, ELF and Mach-O sections, PE resources, GNU build IDs, Wasm and ZIP directories")
+    print("Verified PE, ELF and Mach-O sections, GNU build IDs, Wasm and ZIP directories")

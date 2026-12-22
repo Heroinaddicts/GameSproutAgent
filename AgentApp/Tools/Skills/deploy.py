@@ -14,7 +14,7 @@ MANIFEST = "manifest.json"
 SKILLS = {
     "asset-engineering": ("asset.py", "platforms.py"),
     "cpp-engineering": ("cpp.py",),
-    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py",
+    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py", "ReaRuntime.def",
                            "evidence.py", "multi.py", "batch.py", "rea_mcp.py", "rea_mcp.mjs"),
     "web-engineering": ("web.py", "rea_web.py"),
 }
@@ -51,7 +51,7 @@ def inventory(root, *, source=False, installed_stamp=None):
         if not source and {path.name for path in folder.iterdir()} != names:
             raise ValueError(f"Unexpected or missing skill resources: {folder}")
         if source and folder.name == "scripts":
-            actual = {path.name for path in folder.iterdir() if path.suffix in (".py", ".mjs")}
+            actual = {path.name for path in folder.iterdir() if path.suffix in (".py", ".mjs", ".def")}
             if actual != names:
                 raise ValueError(f"Unexpected or missing skill scripts: {sorted(actual ^ names)}")
 

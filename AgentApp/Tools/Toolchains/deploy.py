@@ -1,7 +1,7 @@
 """Install or verify the pinned Windows engineering tools. Only --fetch uses the network."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -139,16 +139,14 @@ def inputs(args):
     for package in packages(args.arch):
         yield (package[0].rsplit("/", 1)[-1], *package)
     yield CHROMIUM_ARCHIVE, CHROMIUM_URL, CHROMIUM_SHA256, CHROMIUM_ROOT, "chromium", ()
-    llvm = args.with_llvm or (not args.fetch and args.arch == "arm64"
-                              and os.path.lexists(args.packages / LLVM_ARCHIVE))
+    llvm = args.with_llvm or (args.arch == "arm64" and os.path.lexists(args.packages / LLVM_ARCHIVE))
     if llvm:
         yield LLVM_ARCHIVE, LLVM_URL, LLVM_SHA256, LLVM_ROOT, "llvm", ()
     for folder, name, remote, sha in LICENSES:
         if folder == "llvm" and not llvm:
             continue
         local = f"{folder}-{name}"
-        if args.fetch or (folder == "llvm" and args.with_llvm) or os.path.lexists(args.packages / local):
-            yield local, "https://raw.githubusercontent.com/" + remote, sha, None, folder, (name,)
+        yield local, "https://raw.githubusercontent.com/" + remote, sha, None, folder, (name,)
 
 
 def direct(path, *, directory=False):
@@ -158,6 +156,14 @@ def direct(path, *, directory=False):
             or path.resolve(strict=True) != path):
         raise ValueError(f"Expected a direct, unlinked path: {path}")
     return info
+
+
+def prepare_directory(path):
+    # Check ancestors before creating anything inside a redirected tree.
+    for folder in (*reversed(path.parents), path):
+        if not os.path.lexists(folder):
+            folder.mkdir(exist_ok=True)
+        direct(folder, directory=True)
 
 
 def digest(stream, output=None):
@@ -363,17 +369,29 @@ def unpack_llvm(stream, accept):
         raise ValueError("Expected both Clang drivers and the complete LLVM 23 resource headers")
 
 
+@contextmanager
+def checked_archive(path, expected):
+    info = direct(path)
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
+            raise ValueError(f"Unexpected package or SHA-256: {path}")
+        stream.seek(0)
+        yield stream
+        after = direct(path)
+        if not os.path.samestat(info, after) or after.st_mtime_ns != info.st_mtime_ns:
+            raise ValueError(f"Package changed during verification: {path}")
+
+
 def collect(args, accept=None):
+    errors = []
     for local, url, expected, root, folder, names in inputs(args):
         path = args.packages / local
-        if args.fetch and not os.path.lexists(path):
-            fetch(path, url, expected)
-        info = direct(path)
-        with path.open("rb") as stream:
-            if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
-                raise ValueError(f"Unexpected package or SHA-256: {path}")
-            if not args.fetch:
-                stream.seek(0)
+        try:
+            if args.fetch and not os.path.lexists(path):
+                fetch(path, url, expected)
+            with checked_archive(path, expected) as stream:
+                if accept is None:
+                    continue
                 if path.name == LLVM_ARCHIVE:
                     unpack_llvm(stream, accept)
                 elif path.name == CHROMIUM_ARCHIVE:
@@ -386,63 +404,182 @@ def collect(args, accept=None):
                     unpack_ilspy(stream, accept)
                 else:
                     unpack(stream, path.suffix == ".zip", root, folder, names, accept)
-            after = direct(path)
-            if not os.path.samestat(info, after) or after.st_mtime_ns != info.st_mtime_ns:
-                raise ValueError(f"Package changed during verification: {path}")
+        except (OSError, ValueError) as error:
+            if accept is not None:
+                raise
+            errors.append(f"{local}: {error}")
+    if errors:
+        raise ValueError("Missing or invalid offline inputs:\n  " + "\n  ".join(errors))
 
 
-def verify(root, files):
-    directories = {parent for key in files for parent in (root / key).parents if root in parent.parents}
-    for directory in [root, *directories]:
+def inventory(root):
+    """Visit disk names only. No file path is ever taken from a saved record."""
+    files = {}
+
+    def visit(directory):
         direct(directory, directory=True)
-        for path in directory.iterdir():
-            if path not in directories and path.relative_to(root).as_posix() not in files:
-                raise ValueError(f"Unexpected toolchain entry: {path}")
-    for key, expected in files.items():
-        path = root / key
-        info = direct(path)
-        with path.open("rb") as stream:
-            if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
-                raise ValueError(f"Modified engineering tool: {path}")
-    verify_chromium(root / "chromium")
+        names = list(directory.iterdir())
+        if not names:
+            raise ValueError(f"Empty deployed directory: {directory}")
+        for path in names:
+            if stat.S_ISDIR(path.lstat().st_mode):
+                visit(path)
+            else:
+                info = direct(path)
+                with path.open("rb") as source:
+                    if not os.path.samestat(info, os.fstat(source.fileno())):
+                        raise ValueError(f"Replaced engineering tool: {path}")
+                    files[path.relative_to(root).as_posix()] = digest(source)
+                after = direct(path)
+                if not os.path.samestat(info, after) or after.st_mtime_ns != info.st_mtime_ns:
+                    raise ValueError(f"Modified engineering tool: {path}")
+    visit(root)
+    return files
+
+
+def record(root, arch, files):
+    return json.dumps(dict(version=1, arch=arch, root=str(root), files=files),
+                      sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def read_record(path):
+    if path and os.path.lexists(path):
+        direct(path)
+        return path.read_bytes()
+
+
+def publish_record(path, data, prior):
+    if not path or prior == data:
+        return
+    prepare_directory(path.parent)
+    out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    pending = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if read_record(path) != prior:
+            raise ValueError("Engineering build record changed during installation")
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+@contextmanager
+def exclusive(path):
+    # Do not enumerate, interrupt or signal processes. Win32 denies this open
+    # for a loaded executable image or a file in active use. Never write it.
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0xC0000000, 0, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ValueError(f"Cannot replace an active or protected installation: {path} "
+                         f"(Windows {ctypes.get_last_error()})")
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def materialize(args, stage=None):
+    files = {}
+
+    def accept(key, source):
+        if key in files:
+            raise ValueError(f"Duplicate engineering tool: {key}")
+        if stage is None:
+            files[key] = digest(source)
+            return
+        path = stage / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            files[key] = digest(source, out)
+
+    collect(args, accept)
+    return files
+
+
+def replace_tree(args, root, stage, old, files, stamp, prior):
+    with ExitStack() as guard:
+        for app in (args.app, root.parent / "AgentAppTestHost.exe"):
+            if os.path.lexists(app):
+                direct(app)
+                guard.enter_context(exclusive(app))
+        backup = None
+        if old is not None:
+            if inventory(root) != old:
+                raise ValueError("Engineering tools changed during staging")
+            for key in old:
+                with exclusive(root / key):
+                    pass
+            # The backup is never owned by a TemporaryDirectory cleanup.
+            parent = stamp.parent if stamp else root.parent
+            prepare_directory(parent)
+            backup = Path(tempfile.mkdtemp(prefix="previous-engineering-", dir=parent))
+            try:
+                (backup / "installed.json").write_bytes(record(root, args.arch, old))
+                root.rename(backup / root.name)
+            except BaseException:
+                (backup / "installed.json").unlink(missing_ok=True)
+                backup.rmdir()
+                raise
+        try:
+            stage.rename(root)
+            try:
+                publish_record(stamp, record(root, args.arch, files), prior)
+            except BaseException:
+                root.rename(stage)
+                raise
+        except BaseException:
+            if backup:
+                (backup / root.name).rename(root)
+                (backup / "installed.json").unlink()
+                backup.rmdir()
+            raise
+        if backup:
+            print("Preserved previous engineering installation:", backup)
 
 
 def deploy(args, root):
-    # A build may add a new component. Never populate holes in an existing
-    # component, replace its contents or write anything during verification.
-    files = {}
-    with ExitStack() as rollback:
-        if not args.verify and not os.path.lexists(root):
-            root.mkdir()
-            rollback.callback(root.rmdir)
-        direct(root, directory=True)
-        existing = {entry.name for entry in root.iterdir()}
-        creating = set()
-
-        def accept(key, stream):
-            component = key.split("/", 1)[0]
-            if args.verify or component in existing:
-                files[key] = digest(stream)
-                return
-            if component not in creating:
-                (root / component).mkdir()
-                rollback.callback((root / component).rmdir)
-                creating.add(component)
-            directory = root
-            for part in key.split("/")[:-1]:
-                directory /= part
-                if not os.path.lexists(directory):
-                    directory.mkdir()
-                    rollback.callback(directory.rmdir)
-                direct(directory, directory=True)
-            path = root / key
-            with path.open("xb") as out:
-                rollback.callback(path.unlink)
-                files[key] = digest(stream, out)
-
-        collect(args, accept)
-        verify(root, files)
-        rollback.pop_all()
+    stamp = args.stamp
+    prior = read_record(stamp)
+    old = inventory(root) if os.path.lexists(root) else None
+    if prior is not None and (old is None or prior != record(root, args.arch, old)):
+        raise ValueError("Installed engineering tree differs from its build record; left untouched")
+    if args.verify and (old is None or (stamp and prior is None)):
+        raise ValueError("Missing engineering tools or build record")
+    expected = None
+    if old is not None:
+        expected = materialize(args)
+        if expected == old:
+            verify_chromium(root / "chromium")
+            publish_record(stamp, record(root, args.arch, expected), prior)
+            return
+        if args.verify:
+            raise ValueError("Installed engineering tools do not match the pinned packages")
+        components = {key.split("/", 1)[0] for key in old}
+        if not components.issubset({key.split("/", 1)[0] for key in expected}):
+            raise ValueError("Refusing to drop an installed component; check the selected packages")
+        # Without an independent previous build record only complete components
+        # provable against this very set of pins can be retained.
+        if prior is None and old != {k: v for k, v in expected.items() if k.split("/", 1)[0] in components}:
+            raise ValueError("Cannot authenticate the previous tool installation; use a fresh build directory")
+    with tempfile.TemporaryDirectory(prefix=".engineering-", dir=root.parent) as scratch:
+        stage = Path(scratch) / root.name
+        files = materialize(args, stage)
+        if (expected is not None and expected != files) or inventory(stage) != files:
+            raise ValueError("Engineering package contents changed during staging")
+        verify_chromium(stage / "chromium")
+        replace_tree(args, root, stage, old, files, stamp, prior)
 
 
 def main():
@@ -450,28 +587,37 @@ def main():
     parser.add_argument("--packages", required=True, type=Path)
     parser.add_argument("--arch", required=True, type=str.lower, choices=FFMPEG)
     parser.add_argument("--app", type=Path, help="Absolute launcher path (may be pre-link)")
+    parser.add_argument("--stamp", type=Path, help="Build-owned absolute record path outside EngineeringTools")
     parser.add_argument("--with-llvm", action="store_true", help="Fetch or require ARM64 LLVM and its license")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify", action="store_true", help="Read-only comparison against the pinned packages")
+    mode.add_argument("--check-packages", action="store_true", help="Verify all pinned offline archives without installation")
     mode.add_argument("--fetch", action="store_true", help="Only fill missing cache files, without deploying")
     args = parser.parse_args()
     if args.with_llvm and args.arch != "arm64":
         parser.error("--with-llvm is only available for arm64")
-    if not args.fetch and not args.app:
+    if (args.fetch or args.check_packages) and (args.app or args.stamp):
+        parser.error("cache preparation and checking do not take --app or --stamp")
+    if not (args.fetch or args.check_packages or args.app):
         parser.error("--app is required for deployment and verification")
-    for path in (args.packages, args.app):
+    for path in (args.packages, args.app, args.stamp):
         if path and (not path.is_absolute() or ".." in path.parts):
             parser.error("Only absolute paths without traversal are accepted")
     if args.fetch:
-        args.packages.mkdir(parents=True, exist_ok=True)
-    direct(args.packages, directory=True)
-    if args.fetch:
+        prepare_directory(args.packages)
+    if os.path.lexists(args.packages) or not args.check_packages:
+        direct(args.packages, directory=True)
+    if args.fetch or args.check_packages:
         collect(args)
         print("Verified engineering packages:", args.packages)
         return
     root = args.app.parent / "EngineeringTools"
+    if (args.packages.is_relative_to(root) or root.is_relative_to(args.packages)
+            or (args.stamp and (args.stamp.is_relative_to(root) or args.stamp == args.app
+                                or args.stamp.is_relative_to(args.packages)))):
+        parser.error("keep the cache, installation and build record separate")
     if not args.verify:
-        root.parent.mkdir(parents=True, exist_ok=True)
+        prepare_directory(root.parent)
     direct(root.parent, directory=True)
     deploy(args, root)
     print("Verified engineering tools:", root)

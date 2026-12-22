@@ -411,13 +411,11 @@ def main():
     args = arguments()
     _, package = dotnet.rea_runtime()
     # The official Windows worker controls are x64, including on ARM64.
-    node = package.parents[2] / "rea-windows/node.exe"
+    node = package.parents[2] / backend.PINS["BackendPath"] / backend.PINS["WindowsNode"]
     if node.is_relative_to(Path.cwd()):
         raise Refused("Use the private Windows runtime outside the project")
     backend.check_directory(node.parent)
-    with backend.checked_file(node) as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != dotnet.NODE_HASHES["amd64"]:
-            raise Refused("Restore the verified Windows Node runtime")
+    backend.check_node(node, "x64")
     with tempfile.TemporaryDirectory(dir=temporary_parent(node), prefix="web-rea-") as folder:
         task = Analysis(node, package, Path(folder))
         record = analyze(task, args)

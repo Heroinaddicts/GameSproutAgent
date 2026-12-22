@@ -43,6 +43,12 @@ void Workspace::buildConversation() {
     usage_->setWordWrap(true);
     auto* context = new QHBoxLayout;
     context->addWidget(usage_,1);
+    reviewer_ = label("sessionReviewer");
+    context->addWidget(reviewer_);
+    reroute_ = label("sessionModelReroute");
+    reroute_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    reroute_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    context->addWidget(reroute_,2);
     mcpStatus_ = label("reaMcpStatus");
     context->addWidget(mcpStatus_,0,Qt::AlignRight);
     layout->addLayout(context);
@@ -61,6 +67,9 @@ void Workspace::buildConversation() {
     queueActions->addWidget(label("muted",QStringLiteral("待发送")));
     queue_ = choices("queuedMessages",QStringLiteral("Codex 排队消息"));
     queueActions->addWidget(queue_,1);
+    editQueued_ = button("manageQueuedButton",QStringLiteral("管理"));
+    editQueued_->setToolTip(QStringLiteral("编辑选中的待发消息或调整顺序"));
+    queueActions->addWidget(editQueued_);
     steer_ = button("steerQueuedButton",QStringLiteral("引导"));
     queueActions->addWidget(steer_);
     startQueued_ = button("startQueuedButton",QStringLiteral("启动待发"));
@@ -139,6 +148,7 @@ void Workspace::buildConversation() {
         render();
     });
     connect(queue_,&QComboBox::currentIndexChanged,this,&Workspace::updateQueueActions);
+    connect(editQueued_,&QPushButton::clicked,this,&Workspace::editQueued);
     connect(startQueued_,&QPushButton::pressed,this,[this] {
         queuedThread_ = threadId_;
         queuedHead_ = queue_->itemData(0).toString();
@@ -211,6 +221,8 @@ void Workspace::updateInputActions() {
 
 void Workspace::updateQueueActions() {
     const int index = queue_->currentIndex();
+    editQueued_->setEnabled(index >= 0 && index < queued_.size() && !projectPending_ &&
+        (queued_.at(index).toObject().value("canEdit").toBool() || (canReorder_ && queued_.size() > 1)));
     const bool restorable = index >= 0 && index < queued_.size() &&
         queued_.at(index).toObject().value("canSteer").toBool();
     queue_->setToolTip(queue_->currentData(Qt::ToolTipRole).toString());

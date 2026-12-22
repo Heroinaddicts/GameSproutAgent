@@ -75,7 +75,7 @@ def jar(name, expected, files):
 
 
 def windows_backend(runtime):
-    tools = runtime / "rea-windows"
+    tools = runtime / backend.PINS["BackendPath"]
     if tools.is_relative_to(dotnet.ROOT) or dotnet.ROOT.is_relative_to(tools):
         raise Unsupported("The Windows backend must be outside the project")
     return tools
@@ -86,10 +86,8 @@ def sqlite_node(runtime):
     # REA 7.1 ships that addon only for x64, including on an ARM64 desktop.
     tools = windows_backend(runtime)
     backend.check_directory(tools)
-    executable = tools / "node.exe"
-    with backend.checked_file(executable) as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != dotnet.NODE_HASHES["amd64"]:
-            raise ValueError
+    executable = tools / backend.PINS["WindowsNode"]
+    backend.check_node(executable, "x64")
     return executable
 
 
@@ -285,7 +283,7 @@ def run():
                 raise Unsupported("Use an ordinary project-relative input without links, up to 32 MiB") from exc
             raise ValueError from exc
         if action == "probe":
-            return dict(ok=True, rea="7.1.0", apktool=result["version"],
+            return dict(ok=True, rea=backend.PINS["Version"], apktool=result["version"],
                         supported=[key for key in OPERATIONS if key not in UNAVAILABLE],
                         unavailable=UNAVAILABLE)
         return dict(ok=True, operation=OPERATIONS[action], **result)

@@ -12,57 +12,75 @@ QString scope(const AgentProject& project, const QString& thread) {
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(owner).toJson(QJsonDocument::Compact),
                                                         QCryptographicHash::Sha256).toHex());
 }
+QString recoveryPath(const QString& directory, const QString& thread) {
+    const auto key = QCryptographicHash::hash(thread.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QDir(directory).filePath(QStringLiteral("input-recovery-%1.json").arg(QString::fromLatin1(key)));
 }
 
-// A single unresolved submission or steer per thread. The only consumers are the
-// user's recovery dialog and native receipts. No record can initiate an RPC.
-void SessionModule::LoadRecoveries() {
-    recoveryPath_ = QDir(projects_->DataDirectory()).filePath("steer-recovery.json");
+bool readRecord(const QString& path, const QString& thread, QJsonObject& record) {
+    const QFileInfo file(path);
+    if (ProjectFileAccess::isLink(file)) return false;
+    if (!file.exists()) return true;
     QJsonObject data;
     QString error;
-    recoveriesReadable_ = !ProjectFileAccess::isLink(QFileInfo(recoveryPath_))
-        && AgentApp::StateFile::Load(recoveryPath_, data, error)
-        && (data.isEmpty() || data["items"].isObject());
-    invalidRecoveries_.clear();
-    const auto items = data.value("items").toObject();
-    for (auto it = items.begin(); recoveriesReadable_ && it != items.end(); ++it) {
-        const auto row = it.value().toObject();
-        if (it.key().isEmpty()) { recoveriesReadable_ = false; break; }
-        const auto digest = row["scope"].toString().toLatin1();
-        const bool valid = !QUuid(row["id"].toString()).isNull() && !row["clientUserMessageId"].toString().isEmpty()
-            && digest.size() == 64 && QByteArray::fromHex(digest).toHex() == digest
-            && !QueuedInput(row).input.isEmpty()
-            && (row["state"] == "submission"
-                ? !row.contains("turnId") && !row.contains("queuedSubmissionId")
-                : !row["turnId"].toString().isEmpty() && (row["state"] == "direct"
-                    ? !row.contains("queuedSubmissionId") : !row["queuedSubmissionId"].toString().isEmpty()
-                        && (row["state"] == "unknown" || row["state"] == "withdrawn")));
-        if (!valid) invalidRecoveries_.insert(it.key());
+    if (!file.isFile() || !AgentApp::StateFile::Load(path, data, error) || data["threadId"] != thread)
+        return false;
+    record = data["record"].toObject();
+    return !record.isEmpty();
+}
+}
+
+// Load only the original input awaiting a native receipt. A corrupt file
+// must never affect a different thread or be replaced by its next write.
+void SessionModule::LoadRecovery(const QString& id) {
+    if (id.isEmpty() || loadedRecoveries_.contains(id)) return;
+    loadedRecoveries_.insert(id);
+    QJsonObject row;
+    if (!readRecord(recoveryPath(projects_->DataDirectory(), id), id, row)) {
+        invalidRecoveries_.insert(id);
+        return;
     }
-    // Keep invalid values verbatim in the object when saving unrelated
-    // threads. Never project, confirm, dismiss or replace these records.
-    if (recoveriesReadable_) recoveries_ = items;
-    else recoveryWarning_ = QStringLiteral("输入恢复文件无法核对，已保留原件，所有会话暂停发送和引导。");
+    if (row.isEmpty()) return;
+    const auto digest = row["scope"].toString().toLatin1();
+    const bool valid = !QUuid(row["id"].toString()).isNull() && !row["clientUserMessageId"].toString().isEmpty()
+        && digest.size() == 64 && QByteArray::fromHex(digest).toHex() == digest
+        && !QueuedInput(row).input.isEmpty()
+        && (row["state"] == "submission"
+            ? !row.contains("turnId") && !row.contains("queuedSubmissionId")
+            : !row["turnId"].toString().isEmpty() && (row["state"] == "direct"
+                ? !row.contains("queuedSubmissionId") : !row["queuedSubmissionId"].toString().isEmpty()
+                    && (row["state"] == "unknown" || row["state"] == "withdrawn")));
+    if (valid) recoveries_.insert(id, row);
+    else invalidRecoveries_.insert(id);
 }
 
 bool SessionModule::StoreRecovery(const QString& thread, const QJsonObject& record) {
-    if (!recoveriesReadable_ || invalidRecoveries_.contains(thread)) return false;
-    auto next = recoveries_;
-    if (record.isEmpty()) next.remove(thread);
-    else next.insert(thread, record);
+    recoveryWarningThread_ = thread;
+    const auto path = recoveryPath(projects_->DataDirectory(), thread);
+    QJsonObject original;
+    if (invalidRecoveries_.contains(thread) || !readRecord(path, thread, original)
+        || original != recoveries_.value(thread).toObject()) {
+        invalidRecoveries_.insert(thread);
+        recoveryWarning_ = QStringLiteral("本会话的恢复记录已变化或损坏，已保留原件，请重新核对。");
+        return false;
+    }
     QString error;
-    if (ProjectFileAccess::isLink(QFileInfo(recoveryPath_))
-        || !AgentApp::StateFile::Save(recoveryPath_, {{"items", next}}, error)) {
+    const bool saved = record.isEmpty() ? original.isEmpty() || QFile::remove(path)
+        : AgentApp::StateFile::Save(path, {{"threadId", thread}, {"record", record}}, error);
+    if (!saved) {
         recoveryWarning_ = QStringLiteral("无法保存输入恢复记录，请检查数据目录。");
         return false;
     }
-    recoveries_ = std::move(next);
-    if (record.isEmpty()) acceptedSteers_.remove(thread);
+    if (record.isEmpty()) {
+        recoveries_.remove(thread);
+        acceptedSteers_.remove(thread);
+    } else recoveries_.insert(thread, record);
     recoveryWarning_.clear();
     return true;
 }
 
 bool SessionModule::PrepareRecovery(const Steering& op) {
+    LoadRecovery(op.thread);
     if (recoveries_.contains(op.thread)) {
         recoveryWarning_ = QStringLiteral("请先核对上一条输入的结果。");
         return false;
@@ -84,12 +102,15 @@ QJsonObject SessionModule::RecoveryFor(const QString& thread) const {
 }
 
 bool SessionModule::SteerConfirming() const {
-    if (!acceptedSteers_.contains(current_)) return false;
     const auto row = RecoveryFor(current_);
     if (row.isEmpty()) return false;
     const auto thread = threads_.value(current_);
-    return opening_ || (thread.status == "active"
-        && (thread.activeTurn.isEmpty() || row["turnId"] == thread.activeTurn));
+    // On cold open, let the native item and queue pages resolve the receipt
+    // before offering the same text for manual recovery.
+    if (opening_ || (!loaded_ && paging_) || (thread.queueLoading
+        && (row["state"] == "unknown" || row["state"] == "submission"))) return true;
+    return acceptedSteers_.contains(current_) && thread.status == "active"
+        && (thread.activeTurn.isEmpty() || row["turnId"] == thread.activeTurn);
 }
 
 QJsonObject SessionModule::SteerRecovery() const {
@@ -135,7 +156,10 @@ void SessionModule::CheckSteerQueue(const QString& thread, const QList<QueuedInp
 void SessionModule::CheckSteerReceipt(const QString& thread, const QString& turn, const QJsonObject& item) {
     if (!recoveries_.contains(thread) || item["type"] != "userMessage" || item["id"].toString().isEmpty()) return;
     const auto row = RecoveryFor(thread);
-    if (row.isEmpty() || turn.isEmpty() || (row["state"] != "submission" && row["turnId"] != turn)
+    // While withdrawal is unknown, the kernel may already have dequeued
+    // this exact input into a subsequent native turn.
+    if (row.isEmpty() || turn.isEmpty()
+        || ((row["state"] == "direct" || row["state"] == "withdrawn") && row["turnId"] != turn)
         || row["clientUserMessageId"] != item["clientId"]) return;
     // Codex may materialize an empty text_elements array in its item view.
     // QueuedInput accepts only a losslessly representable text + skills item.

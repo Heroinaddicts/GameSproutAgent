@@ -49,6 +49,16 @@ def serve():
     removal_checks = 0
     removing = False
     reads = 0
+    search_roots = ["returning"] + [f"root-{i}" for i in range(1, 65)] if stage == "search-batches" else []
+    checking = stage in ("receipts", "receipts-cold")
+    read_file = root / "peer-receipt.json"
+    receipt = json.loads(read_file.read_bytes()) if stage == "receipts-cold" else None
+
+    def save_receipt(revision, position=None):
+        nonlocal receipt
+        receipt = dict(revision=revision, firstUnread=position)
+        read_file.write_text(json.dumps(receipt), encoding="utf-8")
+        return receipt
 
     def send(**fields):
         print(json.dumps(fields), flush=True)
@@ -83,7 +93,8 @@ def serve():
                 assert removing and params["includeTurns"] is False, "Read mapped history outside removal preflight"
         if method == "project/delete":
             removing = False
-        if method.startswith("project/") or method in ("thread/read", "thread/resume", "thread/delete",
+        if method.startswith("project/") or method in ("thread/read", "thread/readState/update",
+                                                        "thread/searchOccurrences", "thread/resume", "thread/delete",
                                                         "thread/archive", "thread/unarchive", "thread/start", "turn/start",
                                                         "thread/queue/add"):
             with (root / "project-rpcs").open("a", encoding="ascii") as log:
@@ -200,7 +211,8 @@ def serve():
                     path=str(first / "not-displayed"), message="private fixture detail")])])
         elif method == "thread/list":
             if "ancestorThreadId" in params:
-                assert params["ancestorThreadId"] in ("returning", "empty")
+                assert params["ancestorThreadId"] in (search_roots or (
+                    ("returning", "unavailable", "moving") if checking else ("returning", "empty")))
                 result = dict(data=[], nextCursor=None)
             elif params.get("archived") and "includedThreadIds" in params:
                 batch = params["includedThreadIds"]
@@ -231,13 +243,71 @@ def serve():
                 pid = params["projectId"]
                 returning = stage in ("reopen", "history") and pid == project_id(root, first)
                 result = dict(data=[thread("returning", first)] if returning else [], nextCursor=None)
+                if search_roots:
+                    assert pid == project_id(root, first) and Path(params["cwd"]) == first
+                    result["data"] = [thread(key, first) for key in search_roots]
+                if checking:
+                    assert pid == project_id(root, first) and Path(params["cwd"]) == first
+                    result["data"] = [thread(key, first) for key in ("returning", "unavailable", "moving")]
+                    result["data"].append(dict(thread("outsider", first), projectId="other"))
+                    result["readStates"] = None if stage == "receipts-cold" else {
+                        "returning": dict(revision="index", firstUnread=None),
+                        "moving": dict(revision="list-only", firstUnread=dict(type="threadStart")),
+                        "outsider": dict(revision="outside", firstUnread=None)}
+        elif method == "thread/readState/update":
+            assert stage == "receipts" and receipt
+            previous = receipt["revision"]
+            assert params == dict(threadId="returning", expectedRevision=previous,
+                                  operation=dict(type="unread" if previous == "e" else "read"))
+            if previous == "a":
+                result = dict(readState=save_receipt("b"))
+                send(method="thread/readState/changed", params=dict(threadId="returning",
+                     readState=save_receipt("c", dict(type="turn", turnId="newer"))))
+            elif previous == "c":
+                save_receipt("d", dict(type="threadStart"))
+                send(id=req["id"], error=dict(code=-32600, message="Synthetic conflict",
+                     data=dict(reason="readStateConflict", readState=receipt)))
+                continue
+            elif previous == "d":
+                result = dict(readState=save_receipt("e"))
+            else:
+                assert previous == "e"
+                result = dict(readState=save_receipt("f", dict(type="threadStart")))
+        elif method == "thread/searchOccurrences" and search_roots:
+            key = params["threadId"]
+            assert key in search_roots and params["searchTerm"] == "Batch" and params["limit"] == 20
+            cursor = params.get("cursor")
+            assert not cursor or (key == "returning" and cursor in ("20", "40", "60", "80", "100"))
+            start = int(cursor or 0)
+            total = 101 if key == "returning" else int(key == search_roots[-1])
+            end = min(start + 20, total)
+            result = dict(data=[dict(turnId=key, itemId=str(i), snippet=f"Batch {i}",
+                                     snippetMatchRange=dict(start=0, end=5), turnCursor=key)
+                                for i in range(start, end)], nextCursor=str(end) if end < total else None)
+        elif method == "thread/searchOccurrences":
+            assert stage == "receipts" and params["threadId"] in ("returning", "unavailable")
+            assert params["searchTerm"] == "Needle" and params["limit"] == 20
+            result = dict(data=[], nextCursor=None)
+            if params["threadId"] == "returning":
+                cursor = params.get("cursor")
+                assert cursor in (None, "second")
+                number = "2" if cursor else "1"
+                result = dict(data=[dict(turnId="turn-" + number, itemId="item-" + number,
+                                         snippet="Needle " + number, snippetMatchRange=dict(start=0, end=6),
+                                         turnCursor="turn-cursor-" + number)], nextCursor=None if cursor else "second")
         elif method == "thread/read":
             key = params["threadId"]
             assert params.get("includeTurns") is False
             if key == "stale":
                 send(id=req["id"], error=dict(code=-32602, message="Unknown ID"))
                 continue
-            if key in ("changed", "past-changed"):
+            if key in search_roots:
+                row = thread(key, first)
+            elif checking and key in ("moving", "unavailable"):
+                row = thread(key, first)
+                if key == "moving":
+                    row["projectId"] = "other"
+            elif key in ("changed", "past-changed"):
                 # Assignment was changed after the initial unassigned listing.
                 row = dict(thread(key, first), projectId="new-owner")
             elif key in ("returning", "past"):
@@ -246,6 +316,13 @@ def serve():
                 assert key in ("empty", "archived", "foreign", "other", "child", "temporary"), key
                 row = empty(key)
             result = dict(thread=row)
+            if checking and key == "returning":
+                if not receipt:
+                    send(method="thread/readState/changed", params=dict(threadId=key,
+                         readState=save_receipt("a", dict(type="turn", turnId="seen"))))
+                    result["readState"] = dict(revision="late", firstUnread=None)
+                else:
+                    result["readState"] = receipt
         elif method == "thread/resume":
             assert params["threadId"] == "returning" and project_id(root, first)
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
@@ -255,7 +332,8 @@ def serve():
                 limit=12, sortDirection="desc", itemsView="notLoaded")
             result = dict(thread=thread("returning", first), model=params["model"], modelProvider=PROVIDER,
                           initialTurnsPage=dict(data=[], nextCursor=None, backwardsCursor=None),
-                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy=params["approvalPolicy"])
+                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy=params["approvalPolicy"],
+                          approvalsReviewer="user")
             if stage == "history":
                 result["initialTurnsPage"]["data"] = [dict(id="turn", status="inProgress", items=[]),
                                                        dict(id="past", status="completed", items=[])]
@@ -416,6 +494,33 @@ def check(args, root, base):
     assert reads.count("archived") == 1 and reads.count("past") == reads.count("past-changed") == 2
     assert saved["selected"][new_id] == "returning" and "returning" in saved["readOnly"]
     launch("history")
+    launch("search-batches")
+    launch("receipts")
+
+    def recovery_file(key):
+        return profile / ("input-recovery-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    # One structurally valid receipt belongs to a different project scope.
+    # An unrelated damaged file must not affect the selected root.
+    mismatched = dict(version=1, threadId="moving", record=dict(
+        id="9fdb04bf-98ba-45ac-806b-5cc4351fda3b", clientUserMessageId="pending", scope="0" * 64,
+        state="submission", input=[dict(type="text", text="not for this project")]))
+    originals = {"moving": json.dumps(mismatched).encode(), "unavailable": b"{"}
+    for key, original in originals.items():
+        recovery_file(key).write_bytes(original)
+    launch("receipts-cold")
+    assert all(recovery_file(key).read_bytes() == original for key, original in originals.items())
+    audit = [json.loads(line) for line in (root / "project-rpcs").read_text(encoding="ascii").splitlines()]
+    searched = [tid for stage, method, tid, *_ in audit
+                if stage == "search-batches" and method == "thread/searchOccurrences"]
+    assert searched == ["returning"] * 6 + [f"root-{i}" for i in range(1, 65)]
+    actions = [(method, tid) for stage, method, tid, *_ in audit if stage.startswith("receipts")]
+    assert actions.count(("thread/readState/update", "returning")) == 4
+    assert actions.count(("thread/resume", "returning")) == 2
+    assert sorted(tid for method, tid in actions if method == "thread/searchOccurrences") == [
+        "returning", "returning", "unavailable"]
+    assert not any(method in ("thread/start", "turn/start", "thread/queue/add", "thread/archive", "thread/delete")
+                   for method, _ in actions)
 
 
 if __name__ == "__main__" and len(sys.argv) == 1:

@@ -65,10 +65,98 @@ bool SessionModule::HistoryCurrent(const std::shared_ptr<HistoryRequest>& op) {
 
 void SessionModule::FinishHistory(const std::shared_ptr<HistoryRequest>& op, QJsonObject result, QString error) {
     if (history_ != op) return;
+    if (op->action == "thread/readState/update" && threads_.contains(op->value))
+        threads_[op->value].readPending = 0;
     auto done = std::move(op->done);
     history_.reset();
     done(std::move(result), std::move(error));
     Notify();
+}
+
+void SessionModule::SearchBody(const std::shared_ptr<HistoryRequest>& op) {
+    // searchOccurrences accepts only a thread ID. Check each candidate against
+    // the active project first; a global search could expose unrelated text.
+    if (!HistoryCurrent(op)) return;
+    const auto changed = QStringLiteral("项目会话已变化，请重新搜索。");
+    if (op->generation != listing_ || rootUnavailable_) return FinishHistory(op, {}, changed);
+    if (op->candidates.isEmpty() || op->pages >= 64 || op->rows.size() >= 100) {
+        if (!CheckRoot()) return FinishHistory(op, {}, changed);
+        for (const auto& value : std::as_const(op->rows)) {
+            const auto id = value.toObject()["id"].toString();
+            if (!threads_.value(id).projectRoot || archived_.contains(id) || removed_.contains(id))
+                return FinishHistory(op, {}, changed);
+        }
+        QJsonObject page{{"data", op->rows}, {"partial", op->partial || !op->candidates.isEmpty()},
+                         {"nextCursor", QJsonValue::Null}};
+        if (!op->candidates.isEmpty()) {
+            // Keep the native cursor scoped to its thread. Callers cannot
+            // supply a thread ID or an arbitrary native offset.
+            op->continuation = QString::number(++nextToken_);
+            page["nextCursor"] = op->continuation;
+            op->rows = {};
+            nextSearch_ = op;
+        }
+        return FinishHistory(op, page, {});
+    }
+    const auto id = op->candidates.first();
+    if (!threads_.value(id).projectRoot || archived_.contains(id) || removed_.contains(id))
+        return FinishHistory(op, {}, changed);
+    if (!op->ids.contains(id)) {
+        Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
+            [this, op, id](const QJsonObject& result, const QString& error) {
+                if (!HistoryCurrent(op)) return;
+                const auto row = result["thread"].toObject();
+                if (!error.isEmpty() || row["id"] != id || row["ephemeral"] != false || !ProjectRootThread(row)) {
+                    ++op->pages;
+                    op->partial = true;
+                    op->bodyCursor.clear();
+                    op->cursors.clear();
+                    op->candidates.removeFirst();
+                } else op->ids.insert(id);
+                SearchBody(op);
+            });
+        return;
+    }
+    const int limit = qMin(20, 100 - int(op->rows.size()));
+    QJsonObject params{{"threadId", id}, {"searchTerm", op->value}, {"limit", limit}};
+    if (!op->bodyCursor.isEmpty()) params["cursor"] = op->bodyCursor;
+    ++op->pages;
+    Request("thread/searchOccurrences", params, [this, op, id, limit, changed](const QJsonObject& result, const QString& error) {
+        if (!HistoryCurrent(op)) return;
+        const auto it = threads_.constFind(id);
+        if (op->generation != listing_ || it == threads_.cend() || !it->projectRoot
+            || removed_.contains(id) || archived_.contains(id)) return FinishHistory(op, {}, changed);
+        const auto data = result["data"].toArray();
+        if (!error.isEmpty() || !result["data"].isArray() || data.size() > limit) op->partial = true;
+        else {
+            for (const auto& value : data) {
+                const auto match = value.toObject();
+                const auto snippet = match["snippet"].toString();
+                if (snippet.isEmpty() || match["turnId"].toString().isEmpty() || match["itemId"].toString().isEmpty()
+                    || (match.contains("threadId") && match["threadId"] != id)) {
+                    op->partial = true;
+                    continue;
+                }
+                if (snippet.size() > 512) op->partial = true;
+                op->rows.append(QJsonObject{{"id", id}, {"title", it->title(id)}, {"snippet", snippet.left(512)},
+                                            {"turnId", match["turnId"]}, {"itemId", match["itemId"]}});
+            }
+            const auto cursor = result["nextCursor"];
+            if (!cursor.isNull()) {
+                const auto token = cursor.toString();
+                if (!token.isEmpty() && !op->cursors.contains(token)) {
+                    op->cursors.insert(token);
+                    op->bodyCursor = token;
+                    return SearchBody(op);
+                }
+                op->partial = true;
+            }
+        }
+        op->bodyCursor.clear();
+        op->cursors.clear();
+        op->candidates.removeFirst();
+        SearchBody(op);
+    });
 }
 
 void SessionModule::ListHistory(const std::shared_ptr<HistoryRequest>& op, QString cursor) {

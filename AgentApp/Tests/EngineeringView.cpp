@@ -247,7 +247,7 @@ class EngineeringView final : public AgentApp::IAgentView {
                 waiting_ = true;
                 const auto path = QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("project");
                 return adapter_->Request("thread/start", {{"_projectId",project_},{"_profileId","fixture"},
-                    {"cwd",path},{"sandbox","read-only"},{"approvalPolicy","on-request"}},
+                    {"cwd",path},{"sandbox","read-only"},{"approvalPolicy","on-request"},{"approvalsReviewer","user"}},
                     [this](QJsonObject result,QString error) {
                         if (!error.isEmpty()) return fail(error);
                         thread_ = result["thread"].toObject()["id"].toString();

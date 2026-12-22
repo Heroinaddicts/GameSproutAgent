@@ -191,19 +191,21 @@ def check_artifact(binary, item, profile):
         raise ValueError(f"Invalid {profile} Cargo artifact for {name}")
 
 
-def build(target_dir, profile, target, sha, config):
+def build(target_dir, profile, target, sha, config, *, offline=False):
     workspace = ROOT / "codex_source" / "codex-rs"
     if profile == "release":
         check_build_options(workspace, config)
-    cargo, env = build_tools.cargo_command(workspace, sha, target, config, profile == "release")
+    cargo, env = build_tools.cargo_command(workspace, sha, target, config, profile == "release", offline=offline)
 
     def run(*args):
         try:
             return subprocess.check_output([*cargo, *args], cwd=workspace, env=env,
                                            encoding="utf-8", stderr=subprocess.PIPE)
         except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+            hint = ("Pre-fetch locked Rust dependencies for the selected target in AGENTAPP_CODEX_CARGO_HOME. "
+                    if offline else "")
             raise ValueError(f"cargo {args[0]} failed (tool={cargo[0]}, workspace={workspace}). "
-                             f"Check AGENTAPP_CODEX_CARGO and AGENTAPP_CODEX_RUSTC. {failure_detail(exc)}") from exc
+                             f"Check AGENTAPP_CODEX_CARGO and AGENTAPP_CODEX_RUSTC. {hint}{failure_detail(exc)}") from exc
 
     owners = cargo_owners(json.loads(run("metadata", "--locked", "--no-deps", "--format-version=1"),
                                     object_pairs_hook=unique_object), workspace)
@@ -468,6 +470,8 @@ def main():
     parser.add_argument("--source-sha", help="expected commit, mandatory for raw Debug executables")
     parser.add_argument("--profile", help="Cargo profile (default: release for --build)")
     parser.add_argument("--cargo-config", type=Path, help="local Cargo source configuration file")
+    parser.add_argument("--offline", action="store_true",
+                        help="use only pre-fetched Cargo dependencies. Does not restrict network access by build.rs")
     parser.add_argument("--release-package", type=Path, metavar="DIR",
                         help="absolute path to a complete Release codex-runtime for --ensure-release")
     parser.add_argument("--stamp", type=Path, help="absolute manifest header path for --ensure-release")
@@ -548,7 +552,8 @@ def main():
     else:
         if target_dir.resolve().is_relative_to(runtime):
             parser.error("The Cargo target directory must be outside the installed codex-runtime")
-        sources, info = build(target_dir, args.profile or "release", args.target, sha, args.cargo_config)
+        sources, info = build(target_dir, args.profile or "release", args.target, sha, args.cargo_config,
+                              offline=args.offline)
         data = manifest(sources, sha, info)
     if not data or not matches(data, sha, release, args.target, args.profile):
         requested = "AGENTAPP_CODEX_RELEASE_PACKAGE" if args.release_package else "runtime"

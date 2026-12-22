@@ -130,7 +130,7 @@ inline Result response(const QJsonObject& body,const QString& path,const QJsonOb
         || summary.isEmpty() || summary.size()>512) return invalid();
     for (const auto& item : items) if (!item.isString() || item.toString().size()>240) return invalid();
     QJsonObject result{{"path",path},{"view",view},{"engine","REA"},
-                       {"summary",QStringLiteral("rea-agents 7.1.0 · ")+summary},
+                       {"summary",QStringLiteral("rea-agents %1 · ").arg(ReaRuntime::Pins::Version)+summary},
                        {"effective_limit",limit},{"items",items},{"truncated",body["truncated"]}};
     const auto offset = request["offset"].toInt();
     result["offset"] = offset;
@@ -196,8 +196,8 @@ inline Result catalog(const ReaRuntime::Runtime& engine, const QString& view, co
         const auto row=entry.id+" · "+entry.group+" · "+entry.label+" · "+entry.description;
         if (row.contains(filter,Qt::CaseInsensitive)) rows.append(row);
     }
-    auto summary = QStringLiteral("REA 7.1.0 · 本地视图 %1 项 · 官方工具 %2 项 / %3 组 · 可直接预览 %4 项 · 匹配 %5 项")
-        .arg(ReaViews::all().size()).arg(tools.size()).arg(groups.size()).arg(previews).arg(rows.size());
+    auto summary = QStringLiteral("REA %1 · 本地视图 %2 项 · 官方工具 %3 项 / %4 组 · 可直接预览 %5 项 · 匹配 %6 项")
+        .arg(ReaRuntime::Pins::Version).arg(ReaViews::all().size()).arg(tools.size()).arg(groups.size()).arg(previews).arg(rows.size());
     if (hidden) summary+=QStringLiteral(" · 已隐藏 %1 项平台不支持的工具").arg(hidden);
     QJsonArray items,callable;
     QJsonObject capabilities;
@@ -242,7 +242,7 @@ inline Result catalog(const ReaRuntime::Runtime& engine, const QString& view, co
         {"offset",offset},{"items",items},{"truncated",next<rows.size()},{"total",rows.size()},
         {"official_tools",tools.size()},{"official_groups",groups.size()},{"available_views",ReaViews::all().size()},
         {"callable_tools",previews},{"platform_hidden",hidden},{"capabilities",capabilities},
-        {"requires",QJsonArray{"bundled Node.js","rea-agents 7.1.0"}}};
+        {"requires",QJsonArray{"bundled Node.js",QStringLiteral("rea-agents %1").arg(ReaRuntime::Pins::Version)}}};
     if (inventory) result["callable"]=callable;
     if (next<rows.size()) result["next_offset"]=next;
     return receipt(true,result);
@@ -256,7 +256,7 @@ inline QString workerScript(const QString& view) {
     else if (view=="packages") module="rea_packages.mjs";
     else if (view=="assembly" || view=="types" || view=="references" || view=="fields" ||
              view=="resources" || view=="compare") module="rea_managed.mjs";
-    else if (view=="sections" || view=="pe_resources" || view=="elf_notes" || view=="wasm" ||
+    else if (view=="sections" || view=="elf_notes" || view=="wasm" ||
              view=="archive") module="rea_formats.mjs";
     const auto read = [](const QString& name) {
         QFile script(":/gamesprout/rea/"+name);
@@ -378,7 +378,7 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
     const int offset = args["offset"].toInt();
     const auto engine = ReaRuntime::runtime(root.resolved,ToolProcess::hostSettings().reaRoot);
     const auto unavailable = [] {
-        return failure("REA_UNAVAILABLE",QStringLiteral("找不到配套的 Node 和 rea-agents 7.1.0，请检查应用运行包。"));
+        return failure("REA_UNAVAILABLE",QStringLiteral("请核验配套 Node 和 rea-agents %1 的安装内容。").arg(ReaRuntime::Pins::Version));
     };
     if (view=="catalog" || view=="inventory") {
         if (engine.node.isEmpty()) return unavailable();

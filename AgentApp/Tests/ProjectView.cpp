@@ -24,6 +24,7 @@ class ProjectView final : public AgentApp::IAgentView {
     ISessionModule* sessions_ = nullptr;
     ICodexAdapterModule* adapter_ = nullptr;
     QString stage_, first_, second_, originalId_, secondId_, failure_;
+    QString searchCursor_;
     const QString name_ = QStringLiteral("保留在列表中的工程");
     int step_ = 0, changes_ = 0;
     quint64 subscribed_ = 0;
@@ -127,6 +128,102 @@ class ProjectView final : public AgentApp::IAgentView {
         std::fprintf(stdout, "PROJECT_OK %s\n", qPrintable(stage_));
         std::fflush(stdout);
         QCoreApplication::quit();
+    }
+
+    void searchBatches() {
+        const auto state = sessions_->Snapshot();
+        if (!state["canSend"].toBool() || state["threads"].toArray().size() != 65
+            || !state["canRemoveProject"].toBool()) return;
+        if (step_ == 5) return finish();
+        const bool reject = step_ == 1 || step_ == 4;
+        QJsonObject params{{"searchTerm", step_ == 1 ? "Different" : "Batch"}};
+        if (step_) params["cursor"] = searchCursor_;
+        sessions_->NativeAction("thread/searchOccurrences", params,
+            [this, reject, next = done(!reject)](QJsonObject result, QString error) {
+                if (reject || !error.isEmpty()) return next(error);
+                const auto rows = result["data"].toArray();
+                const auto cursor = result["nextCursor"].toString();
+                const bool last = step_ == 3;
+                if (cursor.isEmpty() != last || result["partial"].toBool() == last
+                    || rows.size() != (step_ == 0 ? 100 : 1)
+                    || rows.first().toObject()["id"] != (last ? "root-64" : "returning")
+                    || rows.first().toObject()["itemId"] != (step_ == 2 ? "100" : "0")
+                    || (!last && cursor == searchCursor_))
+                    return next(QStringLiteral("正文续查未正确跨越原生页或第 64 个会话。"));
+                if (!last) searchCursor_ = cursor;
+                next({});
+            });
+    }
+
+    void receipts() {
+        const auto state = sessions_->Snapshot();
+        if (!state["canSend"].toBool()) return;
+        QJsonObject root, moving, unavailable;
+        const auto threads = state["threads"].toArray();
+        for (const auto& entry : threads) {
+            const auto row = entry.toObject();
+            if (row["id"] == "returning") root = row;
+            else if (row["id"] == "moving") moving = row;
+            else if (row["id"] == "unavailable") unavailable = row;
+        }
+        if (!root["canArchive"].toBool()) return;
+        require(threads.size() == 3 && state["threadId"] == "returning" && root["canSetRead"].toBool()
+                && !unavailable.isEmpty() && !unavailable["canSetRead"].toBool()
+                && unavailable["readRevision"].toString().isEmpty(), "Read-state scope or availability");
+        const auto revision = root["readRevision"].toString();
+        if (stage_ == "receipts-cold") {
+            require(revision == "f" && root["unread"].toBool() && !moving["canSetRead"].toBool(),
+                    "Cold restoration must use thread/read and respect null readStates");
+            require(root["canDelete"].toBool() && !state["canRemoveProject"].toBool()
+                    && !moving["canDelete"].toBool(true) && !moving["canArchive"].toBool(true)
+                    && !unavailable["canDelete"].toBool(true) && !unavailable["canArchive"].toBool(true),
+                    "A damaged or mismatched input record lost protection or affected another conversation");
+            if (step_ == 0 || step_ == 1) {
+                const auto id = step_ ? QStringLiteral("moving") : QStringLiteral("unavailable");
+                sessions_->DeleteThread(id);
+                return sessions_->HistoryAction("archive", id,
+                    [next = done(false)](QJsonObject, QString error) { next(error); });
+            }
+            return finish();
+        }
+        const auto mark = [this](QString id, QString version, QString type, bool success) {
+            sessions_->NativeAction("thread/readState/update",
+                {{"threadId", id}, {"operation", QJsonObject{{"type", type}}}, {"expectedRevision", version}},
+                [next = done(success)](QJsonObject, QString error) { next(error); });
+        };
+        switch (step_) {
+        case 0:
+            require(revision == "a" && root["unread"].toBool() && moving["readRevision"] == "list-only"
+                    && moving["unread"].toBool(), "Late metadata overwrote notification or ignored list");
+            return mark("returning", "late", "read", false);
+        case 1: return mark("outsider", "outside", "read", false);
+        case 2: return mark("returning", "a", "read", true);
+        case 3:
+            require(revision == "c" && root["unread"].toBool(), "Late update overwrote newer attention");
+            return mark("returning", "c", "read", false);
+        case 4:
+            require(revision == "d" && root["unread"].toBool(), "Conflict retried or not refreshed");
+            return mark("returning", "d", "read", true);
+        case 5:
+            require(revision == "e" && !root["unread"].toBool(), "Read receipt ignored");
+            return mark("returning", "e", "unread", true);
+        case 6:
+            require(revision == "f" && root["unread"].toBool(), "Unread receipt ignored");
+            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle"}, {"threadId", "outsider"}},
+                [next = done(false)](QJsonObject, QString error) { next(error); });
+        case 7:
+            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle"}},
+                [next = done()](QJsonObject result, QString error) {
+                    const auto rows = result["data"].toArray();
+                    if (!result["partial"].toBool() || rows.size() != 2 || rows.first().toObject()["id"] != "returning"
+                        || rows.first().toObject()["snippet"] != "Needle 1" || rows.last().toObject()["itemId"] != "item-2"
+                        || rows.last().toObject()["turnId"] != "turn-2" || rows.last().toObject()["snippet"] != "Needle 2")
+                        return next(QStringLiteral("正文归属、分页或不完整标记有误。"));
+                    next(error);
+                });
+        case 8: return finish();
+        default: throw std::runtime_error("Unexpected read-state step");
+        }
     }
 
     void fresh() {
@@ -244,6 +341,8 @@ class ProjectView final : public AgentApp::IAgentView {
         QString error;
         AgentProject checked;
         if (stage_ == "fresh") return fresh();
+        if (stage_ == "search-batches") return searchBatches();
+        if (stage_ == "receipts" || stage_ == "receipts-cold") return receipts();
         if (stage_ == "reopen" || stage_ == "mapped-reopen") return reopen();
         if (stage_ == "history") {
             const auto state = sessions_->Snapshot();

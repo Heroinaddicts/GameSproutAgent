@@ -114,10 +114,6 @@ def need(tool, name):
 
 ASSEMBLY_LIMIT = 32 * 1024 * 1024
 DOCUMENT_LIMIT = 4 * 1024 * 1024
-# Match Tools/REA/install.py. No global Node, project-local package, or npm.
-NODE_HASHES = {"arm64": "172e320db179ce416fc012b96b9917dacfb442beb081de57c4deaed7b5a24644",
-               "amd64": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6"}
-REA_TREE = "3b03b875d4cd9879ed6f76426ab97099353ea4f4bcf4fa66776a993776a26386"
 
 
 class PreparationError(ValueError):
@@ -135,43 +131,16 @@ def standalone(path, info=None):
 
 def rea_runtime():
     launcher = Path(__file__).resolve().parents[3]
-    root = next((p / "runtime/rea" for p in (launcher, *launcher.parents)
-                 if not (p / "runtime/rea").is_relative_to(ROOT) and (p / "runtime/rea").is_dir()), None)
-    if root is None:
-        raise PreparationError("Missing the private REA 7.1 runtime. Deploy AgentApp's verified REA package")
-    node, package = root / "node.exe", root / "node_modules/rea-agents"
-    if (root.drive.startswith("\\") or root.resolve() != root or ROOT.is_relative_to(root)
-            or package.resolve() != package):
-        raise PreparationError("Use a separate local REA package outside the project")
-    tree = hashlib.sha256()
-
-    def visit(folder):
-        for path in sorted(folder.iterdir(), key=lambda p: p.name):
-            info = path.lstat()
-            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise PreparationError("Linked REA package entry")
-            if stat.S_ISDIR(info.st_mode):
-                visit(path)
-            else:
-                standalone(path, info)
-                with path.open("rb") as stream:
-                    tree.update(path.relative_to(package).as_posix().encode() + b"\0")
-                    # Most packaged JS modules are much smaller than the default digest buffer.
-                    digest = hashlib.sha256()
-                    for block in iter(lambda: stream.read(32 * 1024), b""):
-                        digest.update(block)
-                    tree.update(digest.digest())
-
     try:
-        standalone(node)
-        with node.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        visit(package)
-    except OSError:
-        raise PreparationError("Incomplete REA runtime. Restore the verified Node and REA 7.1 package") from None
-    if digest != NODE_HASHES.get(HOST) or tree.hexdigest() != REA_TREE:
-        raise PreparationError("Unexpected REA or Node digest. Restore the verified AgentApp runtime")
-    return node, package
+        backend = rebuild_skill("backend")
+        relative = backend.PINS["RuntimePath"]
+        root = next((p / relative for p in (launcher, *launcher.parents)
+                     if not (p / relative).is_relative_to(ROOT) and (p / relative).is_dir()), None)
+        if root is None or ROOT.is_relative_to(root) or root.resolve(strict=True) != root:
+            raise PreparationError("Use a separate local REA package outside the project")
+        return backend.verify_runtime(root, {"amd64": "x64", "arm64": "arm64"}[HOST])
+    except (OSError, ValueError, KeyError):
+        raise PreparationError("Restore the verified Node and REA runtime outside the project") from None
 
 
 def data_path(value, suffixes, *, new=False):

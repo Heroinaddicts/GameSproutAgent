@@ -95,7 +95,8 @@ def thread(method, params):
     require(sandbox in policies)
     with (root / "provider-audit.jsonl").open("a", encoding="ascii") as audit:
         print(json.dumps([phase, method, label, provider]), file=audit)
-    return {"model": params["model"], "modelProvider": provider,
+    return {"model": params["model"], "modelProvider": provider, "cwd": params["cwd"],
+            "approvalsReviewer": "user",
             "sandbox": policies[sandbox], "approvalPolicy": params.get("approvalPolicy", "on-request"),
             "thread": {"id": thread_id, "modelProvider": provider, "cwd": params["cwd"], "projectId": project,
                        "status": {"type": "idle"}, "turns": []}}

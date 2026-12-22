@@ -64,7 +64,7 @@ class ReaView final : public AgentApp::IAgentView {
         const auto project = step_ == Unknown ? QStringLiteral("unregistered") : id_;
         const auto path = step_ == Outside ? QStringLiteral("../q/outside.bin") : QStringLiteral("Service/sample data.bin");
         const auto step = step_;
-        tools_->InspectLocal(project, {{"view","exports"},{"path",path}}, cancelled,
+        tools_->InspectLocal(project, {{"view","inspect_native_exports"},{"path",path},{"query","ExampleExport"}}, cancelled,
             [this,next,step,expected](bool ok, const QString& text) {
                 if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ || step_ != step)
                     return fail("unexpected preview completion");
@@ -72,7 +72,7 @@ class ReaView final : public AgentApp::IAgentView {
                 const auto result = document.object();
                 if (ok != expected.isEmpty() || result.value("ok") != ok ||
                     (!ok && result.value("code") != expected) ||
-                    (ok && result.value("items").toArray() != QJsonArray{"ExampleExport"}))
+                    (ok && result.value("items").toArray() != QJsonArray{QStringLiteral("导出 ExampleExport")}))
                     return fail(text.left(300));
                 if (step == Manual) {
                     const auto bytes = document.toJson(QJsonDocument::Compact);
@@ -90,7 +90,7 @@ class ReaView final : public AgentApp::IAgentView {
     void cancelNative() {
         pending_ = true;
         auto cancelled = std::make_shared<std::atomic_bool>(false);
-        tools_->InspectNative(id_, {{"view","exports"},{"path","Service/sample data.bin"}}, cancelled,
+        tools_->InspectNative(id_, {{"view","inspect_native_exports"},{"path","Service/sample data.bin"}}, cancelled,
             [this](QJsonObject result) {
                 const auto error = QJsonDocument::fromJson(result["errorMessage"].toString().toUtf8()).object();
                 if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ ||

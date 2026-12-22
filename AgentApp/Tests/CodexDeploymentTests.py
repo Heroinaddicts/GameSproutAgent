@@ -296,6 +296,21 @@ class CodexDeployment(unittest.TestCase):
                 self.invoke("--verify", reject=True)
                 self.invoke("--from-dir", self.runtime, "--source-sha", self.sha, app=donor, reject=True)
 
+    def test_offline_release_locks_metadata_and_compilation(self):
+        ensure = ("--ensure-release", self.target, "--stamp", self.stamp, "--offline")
+        with patch.dict(os.environ, CARGO_NET_OFFLINE="false"):
+            self.invoke(*ensure)
+            self.invoke(*ensure)
+        cargo = [(args, env) for args, env in self.tool_calls if Path(args[0]) == self.cargo]
+        self.assertEqual(len(cargo), 2)
+        for (args, env), step in zip(cargo, ("metadata", "build")):
+            self.assertIn(step, args)
+            self.assertIn("--locked", args)
+            self.assertIn("--offline", args)
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertIn("--release", cargo[1][0])
+        self.invoke("--verify")
+
     def test_release_override_and_compiler_inputs(self):
         self.invoke("--build", self.target)
         wrong = self.root / CLI

@@ -74,14 +74,32 @@ void verifyBinding(const QString& cwd) {
     const auto approval = NativePermissions::approval(mode);
     QJsonObject policy{{"type","workspaceWrite"},{"networkAccess",false},{"writableRoots",QJsonArray{cwd}},
                        {"excludeTmpdirEnvVar",true},{"excludeSlashTmp",true}};
-    const QJsonObject settings{{"cwd",cwd},{"sandboxPolicy",policy},{"approvalPolicy",approval}};
+    const QJsonObject settings{{"cwd",cwd},{"sandboxPolicy",policy},{"approvalPolicy",approval},
+                               {"approvalsReviewer","user"}};
     require(NativePermissions::nativePermission(settings,cwd) == mode &&
             NativePermissions::nativePermission(settings,cwd + "/other").isEmpty() &&
             NativePermissions::effective(policy,"never",cwd).isEmpty(), "Workspace scope or approval mismatch");
     QJsonObject result{{"thread",QJsonObject{{"status",QJsonObject{{"type","idle"}}}}},
-                       {"approvalPolicy",approval},{"sandbox",policy}};
-    require(!NativePermissions::canRestrict(mode,result) && NativePermissions::canRestrict("read-only",result),
+                       {"cwd",cwd},{"approvalsReviewer","user"},{"approvalPolicy",approval},{"sandbox",policy}};
+    require(NativePermissions::effectivePermission(result,cwd) == mode &&
+            !NativePermissions::canRestrict(mode,result) && NativePermissions::canRestrict("read-only",result),
             "Reapplying the workspace would loosen native temporary-directory restrictions");
+    auto automatic = settings;
+    automatic["approvalsReviewer"] = "auto_review";
+    result["approvalsReviewer"] = "auto_review";
+    require(NativePermissions::nativePermission(automatic,cwd) == mode &&
+            NativePermissions::effectivePermission(result,cwd) == mode &&
+            NativePermissions::nativePermission(automatic,cwd + "/other").isEmpty() &&
+            !NativePermissions::canRestrict(mode,result) && NativePermissions::canRestrict("read-only",result),
+            "Automatic review changed workspace boundaries");
+    for (const auto& reviewer : {QJsonValue(QJsonValue::Undefined), QJsonValue("unknown")}) {
+        auto changed = settings;
+        changed.insert("approvalsReviewer",reviewer);
+        result.insert("approvalsReviewer",reviewer);
+        require(NativePermissions::nativePermission(changed,cwd).isEmpty() &&
+                NativePermissions::effectivePermission(result,cwd).isEmpty() &&
+                !NativePermissions::canRestrict("read-only",result), "Unknown reviewer was accepted");
+    }
     policy["writableRoots"] = QJsonArray{cwd,cwd + "-other"};
     require(NativePermissions::effective(policy,approval,cwd).isEmpty(), "Extra writable root was lost");
     policy["writableRoots"] = QJsonArray{};

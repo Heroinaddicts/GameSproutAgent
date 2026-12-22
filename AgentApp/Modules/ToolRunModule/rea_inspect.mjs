@@ -151,30 +151,7 @@ async function inspect() {
             }
             start = end + 1;
         }
-    } else {
-        if (format !== "pe" && format !== "elf") return { ok: false, code: "UNSUPPORTED_FORMAT" };
-        let report;
-        if (view === "exports") {
-            const { parseNativeExports } = await import("./dist/domain/native/nativeExportParser.js");
-            report = parseNativeExports(data, artifact, { rows: 65536, textBytes: 4194304, structureBytes: 8388608 });
-            for (const row of report.exports) if (!add(row.name ?? (row.ordinal != null ? "#" + row.ordinal : ""))) break;
-        } else if (view === "imports" && format === "pe") {
-            const { parsePeImportsFromHandle } = await import("./dist/native/pe/PeImportParser.js");
-            report = await parsePeImportsFromHandle(bufferByteSource(data), artifact,
-                { max_dlls: 4096, max_functions: 65536, max_text_bytes: 4194304 }, new AbortController().signal);
-            libraries: for (const dll of [...report.imports, ...report.delay_imports]) {
-                if (!dll.functions.length && !add(dll.name)) break;
-                for (const fn of dll.functions)
-                    if (!add((dll.name ?? "?") + "!" + (fn.name ?? "#" + fn.ordinal))) break libraries;
-            }
-        } else if (view === "imports") {
-            const { parseElfDependenciesFromHandle } = await import("./dist/native/elf/ElfDependencyParser.js");
-            report = await parseElfDependenciesFromHandle(bufferByteSource(data), artifact,
-                { max_needed: 4096, max_versions: 16384, max_imports: 65536 }, async () => {});
-            for (const row of [...report.needed, ...report.imports]) if (!add(row.name)) break;
-        } else throw Error();
-        if (report.coverage?.status === "partial") truncated = true;
-    }
+    } else throw Error();
     return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"), items, directions, truncated, next_offset: next };
 }
 

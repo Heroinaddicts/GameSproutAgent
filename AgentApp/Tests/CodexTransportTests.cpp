@@ -1,5 +1,6 @@
 #include "../Modules/CodexAdapterModule/CodexTransport.h"
 #include "../Modules/Shared/NativeErrors.h"
+#include "../Modules/Shared/NativePermissions.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -12,6 +13,33 @@
 #include <cstdio>
 
 namespace {
+bool nativePermissions() {
+    using namespace NativePermissions;
+    const auto cwd = QDir::currentPath();
+    const auto mode = QStringLiteral("read-only");
+    if (profilePermission(":read-only") != mode || profilePermission(":workspace") != "workspace-write" ||
+        profilePermission(":danger-full-access") != "danger-full-access" ||
+        !profilePermission("custom").isEmpty() || !profilePermission("workspace-write").isEmpty()) return false;
+    QJsonObject observed{{"cwd",cwd},{"sandbox",sandbox(mode)},{"sandboxPolicy",sandbox(mode)},
+                         {"approvalPolicy",approval(mode)},{"thread",QJsonObject{{"status",QJsonObject{{"type","idle"}}}}}};
+    if (!effectivePermission(observed,cwd).isEmpty() || !nativePermission(observed,cwd).isEmpty()) return false;
+    for (const auto* reviewer : {"unknown",""}) {
+        observed["approvalsReviewer"] = reviewer;
+        if (!effectivePermission(observed,cwd).isEmpty() || !nativePermission(observed,cwd).isEmpty() ||
+            canRestrict(mode,observed)) return false;
+    }
+    for (const auto* reviewer : {"user","auto_review"}) {
+        observed["approvalsReviewer"] = reviewer;
+        if (effectivePermission(observed,cwd) != mode || nativePermission(observed,cwd) != mode) return false;
+        auto full = observed;
+        full["sandbox"] = sandbox("danger-full-access");
+        full["approvalPolicy"] = "never";
+        if (effectivePermission(full,cwd) != "danger-full-access") return false;
+    }
+    observed["approvalPolicy"] = "never";
+    return effectivePermission(observed,cwd).isEmpty() && nativePermission(observed,cwd).isEmpty();
+}
+
 constexpr int Count = 4096;
 
 bool nativeErrors() {
@@ -77,6 +105,10 @@ int main(int argc,char** argv) {
         std::fflush(stdout);
         QThread::sleep(30);
         return 0;
+    }
+    if (!nativePermissions()) {
+        std::fputs("Unexpected effective permissions or approval reviewer.\n",stderr);
+        return 7;
     }
     if (!nativeErrors()) {
         std::fputs("Unexpected native RPC error classification or unsafe diagnostic.\n",stderr);

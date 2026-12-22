@@ -258,6 +258,7 @@ def resume(server, root, thread, turns, pending):
     del initial["threadId"]
     params = dict(settings(root), threadId=thread, excludeTurns=True, initialTurnsPage=initial)
     response = server.request("thread/resume", params)
+    assert response["approvalsReviewer"] == "user", "resume reviewer"
     assert response["modelProvider"] == "gamesprout" and response["model"] == MODEL, "unexpected model route"
     restored = response["thread"]
     assert restored["id"] == thread and restored["turns"] == [], "resume hydration"
@@ -331,7 +332,9 @@ def check(exe, root, peer):
         unavailable(server, root, str(uuid.uuid4()))
         lost = server.request("thread/start", dict(settings(root), historyMode="paginated"))["thread"]["id"]
         check_queue(server, lost)
-        fresh = server.request("thread/start", dict(settings(root), historyMode="paginated"))["thread"]
+        response = server.request("thread/start", dict(settings(root), historyMode="paginated"))
+        assert response["approvalsReviewer"] == "user", "new thread reviewer"
+        fresh = response["thread"]
         thread = fresh["id"]
         assert thread and thread != lost and fresh["turns"] == [], "fresh thread"
         unavailable(server, root, thread, loaded=True)

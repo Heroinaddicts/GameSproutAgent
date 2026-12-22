@@ -3,11 +3,21 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 
 
-# Computed from the three pinned upstream distributions, not an installed manifest.
-TREE_SHA256 = "b1192ea29b5c0cb112a5eea6ebb28c608a0eb3609e440979023e2e03e9b7bda8"
+def _pins():
+    # Same compile-time declaration as Shared/ReaRuntime.h. It is part of the
+    # authenticated skill package, never read from the target runtime.
+    result = {}
+    with checked_file(Path(__file__).with_name("ReaRuntime.def")) as file:
+        for line in file.read().decode("ascii").splitlines():
+            fields = re.fullmatch(r'REA_PIN\(([A-Za-z0-9]+), "([A-Za-z0-9./+=_-]+)"\)', line)
+            if not fields or fields[1] in result:
+                raise ValueError("Invalid REA package declaration")
+            result[fields[1]] = fields[2]
+    return result
 
 
 def _entry(path):
@@ -41,6 +51,51 @@ def checked_file(path: Path):
         if (not os.path.samestat(before, after) or before.st_size != after.st_size
                 or before.st_mtime_ns != after.st_mtime_ns):
             raise ValueError(f"File changed while reading: {path}")
+
+
+PINS = _pins()
+TREE_SHA256 = PINS["BackendSha256"]
+NODE_SHA256 = {"arm64": PINS["NodeArm64"], "x64": PINS["NodeX64"]}
+
+
+def check_node(executable, arch):
+    with checked_file(executable) as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != NODE_SHA256[arch]:
+            raise ValueError(f"Unexpected Node executable for {arch}: {executable}")
+
+
+def check_package(package):
+    """Hash the complete pinned npm file tree, including bundled dependencies."""
+    check_directory(package)
+    tree = hashlib.sha256()
+
+    def visit(folder):
+        before = _entry(folder)
+        for path in sorted(folder.iterdir(), key=lambda p: p.name):
+            if stat.S_ISDIR(_entry(path).st_mode):
+                visit(path)
+            else:
+                with checked_file(path) as stream:
+                    tree.update(path.relative_to(package).as_posix().encode() + b"\0")
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(32 * 1024), b""):
+                        digest.update(block)
+                    tree.update(digest.digest())
+        after = _entry(folder)
+        if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+            raise ValueError(f"Package changed while verifying: {folder}")
+
+    visit(package)
+    if tree.hexdigest() != PINS["TreeSha256"]:
+        raise ValueError(f"Unexpected REA package contents: {package}")
+
+
+def verify_runtime(root: Path, arch: str):
+    check_directory(root)
+    node, package = root / PINS["WindowsNode"], root / PINS["PackagePath"]
+    check_node(node, arch)
+    check_package(package)
+    return node, package
 
 
 def _fingerprint(root):

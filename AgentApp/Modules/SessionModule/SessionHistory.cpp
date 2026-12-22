@@ -23,6 +23,19 @@ QString parentId(const QJsonObject& native) {
     const auto parent = native["parentThreadId"].toString();
     return parent.isEmpty() ? spawn["parent_thread_id"].toString() : parent;
 }
+
+// Revisions are opaque. Order pending snapshots by request and live receipts
+// by arrival so that an older request cannot undo a newer notification.
+void readReceipt(auto& thread, quint64 stamp, const QJsonObject& state) {
+    if (thread.readStamp >= stamp) return;
+    thread.readStamp = stamp;
+    const auto position = state["firstUnread"];
+    const auto unread = position.toObject();
+    const bool valid = thread.projectRoot && !thread.child && !state["revision"].toString().isEmpty()
+        && (position.isNull() || unread["type"] == "threadStart"
+            || (unread["type"] == "turn" && !unread["turnId"].toString().isEmpty()));
+    thread.readState = valid ? state : QJsonObject{};
+}
 } // namespace
 
 bool SessionModule::ProjectRootThread(const QJsonObject& native) const {
@@ -33,12 +46,111 @@ bool SessionModule::ProjectRootThread(const QJsonObject& native) const {
         && !native["ephemeral"].toBool();
 }
 
+void SessionModule::ReadStateChanged(const QString& id, const QJsonObject& state) {
+    auto it = threads_.find(id);
+    if (it == threads_.end() || !it->projectRoot || it->child || removed_.contains(id)
+        || archived_.contains(id) || rootUnavailable_ || project_.id != projects_->ActiveProjectId()) return;
+    readReceipt(*it, ++nextToken_, state);
+    Notify();
+}
+
+bool SessionModule::CanSetRead(const QString& id) const {
+    const auto it = threads_.constFind(id);
+    return it != threads_.cend() && it->projectRoot && !it->child && !it->readPending
+        && !it->readState.isEmpty() && !history_ && !listingPending_ && !rootUnavailable_
+        && !removed_.contains(id) && !archived_.contains(id) && !deleting_.contains(id)
+        && adapter_ && adapter_->Ready() && projects_->ProjectsReady()
+        && !project_.id.isEmpty() && project_.id == projects_->ActiveProjectId();
+}
+
+void SessionModule::HistoryNativeAction(const QString& action, QJsonObject params, Reply done) {
+    if (!done) return;
+    if (action == "thread/searchOccurrences") {
+        const auto term = params.value("searchTerm").toString().trimmed();
+        const auto cursor = params.value("cursor").toString();
+        if (params.size() != (cursor.isEmpty() ? 1 : 2) || term.isEmpty() || !CanHistory("search", {}, {})
+            || !treeVerified_ || listingPending_ || !CheckRoot())
+            return done({}, QStringLiteral("请核对当前项目会话列表和搜索内容。"));
+        std::shared_ptr<HistoryRequest> op;
+        if (!cursor.isEmpty()) {
+            if (!nextSearch_ || nextSearch_->continuation != cursor || nextSearch_->value != term
+                || nextSearch_->project != project_.id || nextSearch_->generation != listing_)
+                return done({}, QStringLiteral("搜索内容或会话列表已变化，请重新搜索。"));
+            op = std::move(nextSearch_);
+            op->ids.clear(); // Reconfirm the first thread even mid-cursor.
+            op->rows = {};
+            op->pages = 0;
+        } else {
+            nextSearch_.reset();
+            op = std::make_shared<HistoryRequest>();
+            op->action = action;
+            op->project = project_.id;
+            op->generation = listing_;
+            op->value = term;
+            for (const auto& id : std::as_const(order_)) {
+                const auto it = threads_.constFind(id);
+                if (it != threads_.cend() && it->projectRoot && !it->child && !it->fresh
+                    && !removed_.contains(id) && !archived_.contains(id) && !deleting_.contains(id))
+                    op->candidates.append(id);
+            }
+        }
+        op->done = std::move(done);
+        history_ = op;
+        SearchBody(op);
+        return Notify();
+    }
+
+    const auto id = params.value("threadId").toString();
+    const auto operation = params.value("operation").toObject();
+    const auto expected = params.value("expectedRevision").toString();
+    if (action != "thread/readState/update" || params.size() != 3 || operation.size() != 1
+        || (operation["type"] != "read" && operation["type"] != "unread")
+        || expected.isEmpty() || !CanSetRead(id) || threads_.value(id).readState["revision"] != expected
+        || !CheckRoot()) return done({}, QStringLiteral("阅读状态已变化或不可用，请核对后重新操作。"));
+    auto op = std::make_shared<HistoryRequest>();
+    op->action = action;
+    op->project = project_.id;
+    op->value = id;
+    op->done = std::move(done);
+    history_ = op;
+    const auto stamp = ++nextToken_;
+    threads_[id].readPending = stamp;
+    Request(action, std::move(params), [this, op, id, stamp](const QJsonObject& result, const QString& error) {
+        if (!HistoryCurrent(op)) return;
+        auto it = threads_.find(id);
+        if (it == threads_.end() || it->readPending != stamp || !it->projectRoot || rootUnavailable_)
+            return FinishHistory(op, {}, QStringLiteral("会话归属已变化，请重新核对。"));
+        it->readPending = 0;
+        if (error.isEmpty()) {
+            readReceipt(*it, stamp, result["readState"].toObject());
+            if (!it->readState.isEmpty())
+                return FinishHistory(op, {{"readState", it->readState}}, {});
+        }
+        // A conflict requires a new user action. Re-read metadata once; never
+        // resume a thread or issue another update to resolve the conflict.
+        const auto refresh = ++nextToken_;
+        Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
+            [this, op, id, refresh](const QJsonObject& response, const QString& failure) {
+                if (!HistoryCurrent(op)) return;
+                auto current = threads_.find(id);
+                const auto row = response["thread"].toObject();
+                if (current != threads_.end() && current->projectRoot) {
+                    const bool valid = failure.isEmpty() && row["id"] == id && ProjectRootThread(row);
+                    readReceipt(*current, refresh, valid ? response["readState"].toObject() : QJsonObject{});
+                }
+                FinishHistory(op, {}, QStringLiteral("阅读状态更新未确认，请核对原生状态后重新操作。"));
+            });
+    });
+    Notify();
+}
+
 void SessionModule::Refresh() {
     RefreshListing(true);
 }
 
 void SessionModule::RefreshListing(bool force) {
     const auto projectId = projects_->ActiveProjectId();
+    nextSearch_.reset();
     ++listing_;
     ++skillsRequest_;
     listingPending_ = true;
@@ -96,6 +208,9 @@ void SessionModule::RefreshListing(bool force) {
 
 void SessionModule::ListSkills(bool force) {
     if (rootUnavailable_ || project_.id.isEmpty() || !adapter_->Ready()) return;
+    // A write or change notification can revoke a previous selection before
+    // the replacement catalog arrives. Input must not use that stale skill.
+    if (force) skills_ = {};
     const auto generation = ++skillsRequest_;
     Request("skills/list", {{"cwds", QJsonArray{project_.path}}, {"forceReload", force}},
         [this, generation](const QJsonObject& result, const QString& error) {
@@ -179,6 +294,8 @@ bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool de
     thread.child = thread.child || !thread.parent.isEmpty() || source.contains("subAgent")
         || native["source"] == "subAgent" || native["source"] == "subAgentThreadSpawn";
     thread.projectRoot = !thread.child && ProjectRootThread(native);
+    if (thread.projectRoot) LoadRecovery(id);
+    else thread.readState = {};
     if (native["canAcceptDirectInput"].isBool()) thread.direct = !thread.child && native["canAcceptDirectInput"].toBool();
     if (!thread.nameUpdated && native["name"].isString()) thread.name = native["name"].toString().trimmed();
     const auto preview = native["preview"].toString().simplified().left(100);
@@ -197,18 +314,23 @@ void SessionModule::ListThreads(QString cursor, QStringList ids, QSet<QString> s
                        {"sourceKinds", QJsonArray{"vscode", "appServer", "subAgent", "subAgentThreadSpawn"}},
                        {"sortKey", "updated_at"}};
     if (!cursor.isEmpty()) params.insert("cursor", cursor);
-    Request("thread/list", params, [this, generation = listing_, ids = std::move(ids), seen = std::move(seen)]
+    Request("thread/list", params, [this, generation = listing_, stamp = ++nextToken_, ids = std::move(ids), seen = std::move(seen)]
             (const QJsonObject& result, const QString& error) mutable {
         if (generation != listing_) return;
         if (!error.isEmpty()) return Fail(error);
         if (!result["data"].isArray()) return Fail(QStringLiteral("无法读取原生会话列表。"));
+        const auto receipts = result["readStates"].toObject();
         for (const auto& value : result["data"].toArray()) {
             const auto thread = value.toObject();
             if (thread["id"].toString().isEmpty() || thread["cwd"].toString().isEmpty()) {
                 listingError_ = QStringLiteral("部分原生会话的项目归属无法核对，请刷新会话。");
                 continue;
             }
-            if (UpdateThread(thread, true)) ids.append(thread["id"].toString());
+            if (UpdateThread(thread, true)) {
+                const auto id = thread["id"].toString();
+                ids.append(id);
+                readReceipt(threads_[id], stamp, receipts[id].toObject());
+            }
         }
         const auto nextValue = result["nextCursor"];
         if (!nextValue.isNull() && !nextValue.isUndefined()) {
@@ -323,13 +445,14 @@ void SessionModule::FilterArchived(const std::shared_ptr<Listing>& listing) {
 
 void SessionModule::ReadNamedEmpty(const std::shared_ptr<Listing>& listing, const QString& id) {
     Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
-        [this, listing, id](const QJsonObject& result, const QString& error) {
+        [this, listing, id, stamp = ++nextToken_](const QJsonObject& result, const QString& error) {
             if (listing->generation != listing_) return;
             const auto thread = result["thread"].toObject();
             if (error.isEmpty() && namedEmpty_.contains(id) && ProjectRootThread(thread) && thread["id"] == id
                 && !thread["ephemeral"].toBool(true) && thread["historyMode"] == "paginated"
                 && !thread["name"].toString().trimmed().isEmpty() && thread["preview"] == ""
                 && !deleting_.contains(id) && UpdateThread(thread, true)) {
+                readReceipt(threads_[id], stamp, result["readState"].toObject());
                 listing->verifiedEmpty.insert(id);
                 listing->listed.insert(id);
                 unverifiedRoots_.insert(id);
@@ -444,13 +567,14 @@ void SessionModule::SelectThread(const QString& threadId) {
     if (threads_.value(threadId).fresh && live_.contains(threadId)) return OpenSelection();
     opening_ = true;
     Request("thread/read", {{"threadId", threadId}, {"includeTurns", false}},
-        [this, view = view_](const QJsonObject& result, const QString& error) {
+        [this, view = view_, stamp = ++nextToken_](const QJsonObject& result, const QString& error) {
             if (view != view_) return;
             opening_ = false;
             if (!error.isEmpty()) return Fail(error);
             const auto thread = result["thread"].toObject();
             if (thread["id"] != current_ || !UpdateThread(thread))
                 return Fail(QStringLiteral("原生会话与当前项目不匹配。"));
+            readReceipt(threads_[current_], stamp, result["readState"].toObject());
             OpenSelection();
         });
     Notify();

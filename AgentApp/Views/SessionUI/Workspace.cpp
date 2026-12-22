@@ -149,6 +149,7 @@ void Workspace::detach() {
     projectSubscription_ = sessionSubscription_ = modelSubscription_ = 0;
     if (preview_) preview_->reject();
     if (historyDialog_) historyDialog_->reject();
+    if (sessionDialog_) sessionDialog_->reject();
 }
 
 void Workspace::schedule() {
@@ -211,6 +212,8 @@ void Workspace::render() {
     }
     const auto thread = aligned ? state.value("threadId").toString() : QString{};
     const bool switched = projectId_ != project || threadId_ != thread;
+    if (sessionDialog_ && (switched || unavailable || !state.value("ready").toBool()))
+        sessionDialog_->reject();
     if (switched) {
         if (preview_) preview_->reject();
         if (historyDialog_ && projectId_ != project) historyDialog_->reject();
@@ -240,7 +243,7 @@ void Workspace::render() {
         if (row.value("id") == thread) selected = row;
         if (changed || row == threads_.at(i)) continue;
         const auto old = threads_.at(i).toObject();
-        for (const auto* key : {"id","parentThreadId","title","isSubAgent","status","operationPending","canAcceptDirectInput"})
+        for (const auto* key : {"id","parentThreadId","title","isSubAgent","status","operationPending","canAcceptDirectInput","unread"})
             if (old.value(key) != row.value(key)) { changed = true; break; }
     }
     threads_ = threads;
@@ -284,14 +287,30 @@ void Workspace::render() {
     }
     mcpStatus_->setVisible(hasThread);
     updateActivities(selected,busy,ready);
-    const bool available = !unavailable && navigate && ready && hasThread && !subAgent_ && !selected.value("operationPending").toBool();
-    renameThread_->setEnabled(available && selected.value("canRename").toBool());
-    deleteThread_->setEnabled(available && selected.value("canDelete").toBool());
-    deleteThread_->setToolTip(deleteThread_->isEnabled() ? QStringLiteral("删除当前会话…")
+    auto target = selected;
+    if (threadPopup_) {
+        target = {};
+        for (const auto& value : threads) {
+            const auto row = value.toObject();
+            if (row.value("id") == menuTarget_ && menuProject_ == project &&
+                row.value("title").toString().simplified() == menuTitle_) { target = row; break; }
+        }
+    }
+    const bool available = !unavailable && navigate && ready && !target.isEmpty() &&
+        !target.value("isSubAgent").toBool() && !target.value("operationPending").toBool();
+    renameThread_->setEnabled(available && target.value("canRename").toBool());
+    deleteThread_->setEnabled(available && target.value("canDelete").toBool());
+    deleteThread_->setToolTip(deleteThread_->isEnabled() ? QStringLiteral("删除所选会话…")
         : QStringLiteral("请先处理在途任务或审批，再选择可删除的会话。"));
-    archive_->setEnabled(available && selected.value("canArchive").toBool());
-    fork_->setEnabled(available && selected.value("canFork").toBool());
-    compactThread_->setEnabled(available && selected.value("canCompact").toBool());
+    archive_->setEnabled(available && target.value("canArchive").toBool());
+    fork_->setEnabled(available && target.value("canFork").toBool());
+    compactThread_->setEnabled(available && target.value("canCompact").toBool());
+    markRead_->setEnabled(available && target.value("canSetRead").toBool() &&
+        target.value("readRevision") == menuReadRevision_ && !menuReadRevision_.isEmpty() &&
+        target.value("unread").toBool() == menuUnread_);
+    terminals_->setEnabled(available && target.value("id") == thread);
+    terminals_->setToolTip(terminals_->isEnabled() ? QStringLiteral("查看当前会话的后台终端") :
+                                                    QStringLiteral("请先打开此会话。"));
     const auto messages = aligned ? state.value("messages").toArray() : QJsonArray{};
     const auto error = state.value("error").toString();
     const auto profile = state.value("profileId").toString();
@@ -306,6 +325,10 @@ void Workspace::render() {
     const bool showPermission = aligned && !unavailable && ready && projectReady && !project.isEmpty() &&
         !subAgent_ && !checkingPermission && (!hasThread || state.value("permissionConfirmed").toBool());
     mode_ = showPermission ? state.value("permission").toString() : QString{};
+    const auto reviewer = state.value("approvalsReviewer").toString();
+    reviewer_->setVisible(hasThread && showPermission && mode_ != "danger-full-access");
+    reviewer_->setText(reviewer == "user" ? QStringLiteral("由你审批") :
+                       reviewer == "auto_review" ? QStringLiteral("自动审核") : QStringLiteral("审核人未确认"));
     {
         const QSignalBlocker lock(permission_);
         const auto placeholder = subAgent_ ? QStringLiteral("仅供查看") :
@@ -341,6 +364,14 @@ void Workspace::render() {
     latest_->setVisible(!history_->Following());
     usage_->setText(aligned ? usageText(state.value("usage").toObject()) : QString{});
     usage_->setVisible(!usage_->text().isEmpty());
+    const auto reroute = state.value("modelReroute").toObject();
+    const auto actual = reroute.value("toModel").toString();
+    const bool routed = hasThread && reroute.value("threadId") == thread && !actual.isEmpty() &&
+        (!busy || reroute.value("turnId") == state.value("activeTurnId"));
+    reroute_->setVisible(routed);
+    reroute_->setText(routed ? QStringLiteral("实际模型 · ") + actual : QString{});
+    reroute_->setToolTip(routed ? QStringLiteral("Codex 已调整该回合使用的模型\n%1 → %2")
+        .arg(reroute.value("fromModel").toString(),actual).toHtmlEscaped() : QString{});
 
     connection_->setText(ready ? QStringLiteral("●  Codex 已连接") : QStringLiteral("○  Codex 未连接"));
     AgentModelProfile resolved;
@@ -353,6 +384,8 @@ void Workspace::render() {
     rename_->setEnabled(projectActions);
     searchHistory_->setEnabled(projectActions && state.value("canSearch").toBool());
     archivedThreads_->setEnabled(projectActions && state.value("canListArchived").toBool());
+    manageSkills_->setEnabled(projectActions && ready);
+    permissions_->setEnabled(projectActions && ready);
     remove_->setEnabled(canRemoveProject(state));
     remove_->setToolTip(!project.isEmpty() && !remove_->isEnabled()
         ? QStringLiteral("请等会话列表和 Agent 状态核对完毕，并先处理进行中的任务或审批。")
@@ -378,6 +411,7 @@ void Workspace::render() {
     steerTurn_ = editable && busy && showPermission && !submitting &&
                  recover_->isHidden() && state.value("canSteerNow").toBool()
         ? state.value("activeTurnId").toString() : QString{};
+    canReorder_ = hasThread && state.value("canReorderQueued").toBool();
     updateQueueActions();
     const bool startable = editable && showPermission && !submitting && state.value("canStartQueued").toBool();
     startQueued_->setVisible(startable);

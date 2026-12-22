@@ -93,6 +93,10 @@ class Service:
         self.process.stdin.write(data + b"\n")
         self.process.stdin.flush()
         reply = self._receive()
+        if reply.get("retainedError") == "limit":
+            raise Refused("REA output limit or unavailable retained delivery. Use a smaller input (8 MiB Evidence cap)")
+        if reply.get("retainedError") == "invalid":
+            raise Refused("REA could not authenticate the retained result or its page coverage")
         if reply.get("isError") or not isinstance(reply.get("structuredContent"), dict):
             raise Refused("REA rejected the request. Check the static input and backend requirements")
         return reply["structuredContent"]

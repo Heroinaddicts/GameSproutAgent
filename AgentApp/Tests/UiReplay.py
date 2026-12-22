@@ -1,4 +1,5 @@
 """Exercise the real Qt controls with an isolated App Server test peer."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -24,6 +25,10 @@ def setup(root):
     (root / "project" / "SKILL.md").write_text("Offline fixture\n", encoding="utf-8")
 
 
+def recovery(root, thread="primary"):
+    return root / "profile" / ("input-recovery-" + hashlib.sha256(thread.encode()).hexdigest() + ".json")
+
+
 def main():
     args = arguments()
     with tempfile.TemporaryDirectory(prefix="workbench-", dir=args.scratch) as tmp:
@@ -43,11 +48,15 @@ def main():
         if not (root / "revoked").is_file():
             raise AssertionError("Missing native permission revocation after reconnect")
         for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue", "thinking",
-                      "access", "resume-access", "guide-start", "guide-failed", "steer-receipt", "immediate", "output"):
+                      "access", "resume-access", "guide-start", "guide-failed", "steer-receipt", "immediate", "output",
+                      "catalog-late", "stale-order", "noncurrent", "select-parent"):
             if not (root / (guard + "-released")).is_file():
                 raise AssertionError(f"Missing UI guard for pending {guard}")
         if not (root / "initial-page").exists() or not (root / "output-requested").exists():
             raise AssertionError("Missing native resume page or deferred tool output")
+        for operation in ("read-marked","queue-edited","body-found","disable-skill","enable-skill",
+                          "terminal-ended","terminals-cleaned"):
+            assert (root / operation).is_file(), f"Missing native operation: {operation}"
         if not (root / "deleted").is_file() or not (root / "project" / "SKILL.md").is_file():
             raise AssertionError("Expected one confirmed native deletion and preservation of project files")
         if json.loads((root / "peer-projects.json").read_bytes()):
@@ -66,7 +75,7 @@ def main():
         evidence.mkdir(exist_ok=True)
         for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
                      "activities.png", "activities-narrow.png", "thinking-narrow.png", "immediate-narrow.png",
-                     "inventory.png"):
+                     "inventory.png","skills.png","profiles.png","terminals.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")
@@ -88,18 +97,22 @@ def main():
             if recorded:
                 (root / "direct-recorded").touch()
             launch(args, root, b"ui-replay-submission")
-            assert json.loads((root / "profile/steer-recovery.json").read_bytes())["items"] == {}
+            assert not recovery(root).exists()
     with tempfile.TemporaryDirectory(prefix="recover-", dir=args.scratch) as tmp:
         root = Path(tmp).resolve()
         setup(root)
         (root / "unknown-delete").touch()
         launch(args, root, b"ui-replay-pending")
-        store = root / "profile/steer-recovery.json"
-        pending = json.loads(store.read_bytes())["items"]
-        assert set(pending) == {"primary"} and pending["primary"]["state"] == "unknown"
+        store = recovery(root)
+        pending = json.loads(store.read_bytes())
+        assert pending["version"] == 1 and pending["threadId"] == "primary" and pending["record"]["state"] == "unknown"
         (root / "cold-recovery").touch()
         launch(args, root, b"ui-replay-restored")
-        assert json.loads(store.read_bytes())["items"] == {}
+        assert not store.exists()
+        (root / "damaged-record").touch()
+        store.write_bytes(b"{")
+        launch(args, root, b"ui-replay-damaged")
+        assert store.read_bytes() == b"{", "corrupt recovery overwritten"
     for recorded, edited in ((True, False), (True, True), (False, False)):
         with tempfile.TemporaryDirectory(prefix="reconnect-", dir=args.scratch) as tmp:
             root = Path(tmp).resolve()
@@ -110,7 +123,7 @@ def main():
             if edited:
                 (root / "direct-edited").touch()
             launch(args, root, b"ui-replay-reconnected")
-            assert json.loads((root / "profile/steer-recovery.json").read_bytes())["items"] == {}
+            assert not recovery(root).exists()
 
 
 if __name__ == "__main__":

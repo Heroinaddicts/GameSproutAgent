@@ -1,4 +1,5 @@
 """Isolated stdio peer. Only the peer knows the saved native turns and their contents."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,11 +42,22 @@ def notify(method, **params):
     write(method=method, params=params)
 
 
+def recovery_path(owner):
+    key = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+    return ROOT / "profile" / f"input-recovery-{key}.json"
+
+
+def recovery(owner):
+    data = json.loads(recovery_path(owner).read_bytes())
+    assert data["version"] == 1 and data["threadId"] == owner
+    return data["record"]
+
+
 def submission(params, key):
     assert set(params) == {"threadId", "clientUserMessageId", "input"}
     client = params["clientUserMessageId"]
     assert uuid.UUID(client).version == 4
-    record = json.loads((ROOT / "profile/steer-recovery.json").read_bytes())["items"][params["threadId"]]
+    record = recovery(params["threadId"])
     assert record["state"] == "submission" and record["input"] == params["input"]
     assert record["clientUserMessageId"] == client and not {"turnId", "queuedSubmissionId"} & record.keys()
     return dict(id=key, clientUserMessageId=client, input=params["input"])
@@ -60,12 +72,12 @@ def consume(rpc, params, key):
            item=dict(items(key)[0], content=entry["input"], clientId=entry["clientUserMessageId"]))
 
 
-def settings_updated(owner, approval, policy, plan, model="fixture-model"):
+def settings_updated(owner, approval, policy, plan, model="fixture-model", *, reviewer="user"):
     if policy.get("type") == "workspaceWrite":
         policy = {**sandbox("workspace-write"), **policy}
     notify("thread/settings/updated", threadId=owner, threadSettings=dict(
         cwd=str(CWD), disabledPluginIds=[], environments=None, approvalPolicy=approval,
-        approvalsReviewer="user", sandboxPolicy=policy, activePermissionProfile=None,
+        approvalsReviewer=reviewer, sandboxPolicy=policy, activePermissionProfile=None,
         model=model, modelProvider=thread(owner)["modelProvider"], serviceTier=None,
         effort=None, summary=None, collaborationMode=plan, multiAgentMode="explicitRequestOnly",
         personality=None))
@@ -240,12 +252,12 @@ def navigation():
             assert params["config"]["model_providers"][provider]["base_url"] == "http://127.0.0.1:9/other"
             created = dict(thread("new-thread"), modelProvider=provider)
             result = dict(thread=created, model=params["model"], modelProvider=provider,
-                          sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
+                          approvalsReviewer="user", sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
         elif method == "thread/resume":
             assert owner == PARENT and params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
             assert "projectId" not in params and params["modelProvider"] == entry(owner)["modelProvider"]
             result = dict(thread=entry(owner), model=params["model"], modelProvider=params["modelProvider"],
-                          sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
+                          approvalsReviewer="user", sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
         elif method == "thread/turns/list":
             if owner == PARENT:
                 visits += 1
@@ -356,7 +368,7 @@ def history():
             if owner == fork:
                 assert params["sandbox"] == "read-only"
             result = dict(thread=entry(owner), model=params["model"], modelProvider=params["modelProvider"],
-                          sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"], cwd=str(CWD))
+                          approvalsReviewer="user", sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"], cwd=str(CWD))
             if method == "thread/fork":
                 write(id=rpc, result=result)
                 notify("thread/started", thread=entry(fork))
@@ -429,7 +441,7 @@ def switching():
             assert params["modelProvider"] == thread(key)["modelProvider"] and params["model"] == "fixture-model"
             access[key] = mode
             result = dict(thread=dict(thread(key), name=None, path=None, preview=""), model=params["model"],
-                          modelProvider=params["modelProvider"], sandbox=sandbox(mode), approvalPolicy="on-request")
+                          modelProvider=params["modelProvider"], approvalsReviewer="user", sandbox=sandbox(mode), approvalPolicy="on-request")
         elif method == "thread/queue/list":
             assert owner in pending and not params.get("cursor")
             if owner == second and interrupted and late_steer is not None:
@@ -546,7 +558,7 @@ def transfer_check(phase):
             assert params["initialTurnsPage"] == dict(limit=12, sortDirection="desc", itemsView="notLoaded")
             initial = dict(data=[turn("guide", "inProgress" if pending else "completed")], nextCursor=None)
             result = dict(thread=thread(PARENT), model=params["model"], modelProvider=params["modelProvider"],
-                          sandbox=sandbox("read-only"), approvalPolicy="on-request", initialTurnsPage=initial)
+                          approvalsReviewer="user", sandbox=sandbox("read-only"), approvalPolicy="on-request", initialTurnsPage=initial)
         elif method == "thread/queue/add":
             assert phase == "transfer-submit"
             entry = submission(params, "submitted")
@@ -560,9 +572,9 @@ def transfer_check(phase):
             # identity with a changed skill constitutes delivery.
             rows = [dict(id="other", type="userMessage", clientId="different", content=parts),
                     dict(id="edited", type="userMessage", clientId="original", content=parts[:1])]
-            if phase in ("transfer-receipt", "transfer-direct-receipt", "transfer-submit-receipt"):
+            if phase in ("transfer-receipt", "transfer-direct-receipt", "transfer-submit-receipt", "transfer-scope"):
                 client = "original"
-                if phase == "transfer-submit-receipt":
+                if phase in ("transfer-submit-receipt", "transfer-scope"):
                     client = (ROOT / "last-submit-id").read_text(encoding="ascii")
                 if phase == "transfer-direct-receipt":
                     client = (ROOT / "last-direct-id").read_text(encoding="ascii")
@@ -585,7 +597,7 @@ def transfer_check(phase):
             if index in (0, 3):
                 content.append(parts[1])
             assert params == dict(threadId=PARENT, expectedTurnId="guide", clientUserMessageId=client, input=content)
-            record = json.loads((ROOT / "profile/steer-recovery.json").read_bytes())["items"][PARENT]
+            record = recovery(PARENT)
             assert record["state"] == "direct" and "queuedSubmissionId" not in record
             assert record["turnId"] == "guide" and record["input"] == content and record["clientUserMessageId"] == client
             audit(phase, action=method, state=index)
@@ -604,7 +616,7 @@ def transfer_check(phase):
                 notify("item/completed", **event)
             else:
                 (ROOT / "last-direct-id").write_text(client, encoding="ascii")
-                (ROOT / "direct-crash.json").write_bytes((ROOT / "profile/steer-recovery.json").read_bytes())
+                (ROOT / "direct-crash.json").write_bytes(recovery_path(PARENT).read_bytes())
                 (ROOT / "phase").write_text("transfer-direct-receipt", encoding="ascii")
                 notify("item/completed", **dict(event, threadId=CHILD))
                 notify("item/completed", **dict(event, turnId="different-turn"))
@@ -620,17 +632,21 @@ def transfer_check(phase):
             elif not params.get("cursor"):
                 page += 1
                 head = dict(id="different", clientUserMessageId="unrelated", input=parts)
+                if phase == "transfer-changed":
+                    image = "first.png" if page < 3 else "replacement.png"
+                    head["input"] = [dict(type="text", text="same"), dict(type="localImage", path=str(CWD / image))]
+                    head["responsesapiClientMetadata"] = {"source": "first" if page < 4 else "changed"}
                 result = dict(data=[head], manualStart=False, nextCursor="second")
             else:
                 assert params["cursor"] == "second"
                 row = entry
-                if phase == "transfer-changed" and page == 2:
+                if phase == "transfer-changed" and page >= 2:
                     row = dict(entry, input=[dict(type="text", text="revised")])
                 audit(phase, action="snapshot", page=page)
                 result = dict(data=[row], manualStart=False, nextCursor=None)
         elif method in ("thread/queue/delete", "turn/steer"):
             assert phase in ("transfer-delete", "transfer-steer", "transfer-accepted", "transfer-ended") and page == 2
-            record = json.loads((ROOT / "profile/steer-recovery.json").read_bytes())["items"][PARENT]
+            record = recovery(PARENT)
             assert record["input"] == parts and record["clientUserMessageId"] == "original"
             assert record["queuedSubmissionId"] == "picked" and record["turnId"] == "guide"
             audit(phase, action=method, state=record["state"])
@@ -689,11 +705,14 @@ def access_check(phase):
             result = dict(data=[])
         elif method == "thread/list":
             if "ancestorThreadId" in params:
-                assert params["ancestorThreadId"] == PARENT
+                assert params["ancestorThreadId"] in ([PARENT, "elsewhere"] if phase == "access-stop" else [PARENT])
                 result = dict(data=[], nextCursor=None)
             else:
                 assert params["projectId"] == project_id(ROOT, CWD)
-                result = dict(data=[thread(PARENT, False)], nextCursor=None)
+                rows = [thread(PARENT, False)]
+                if phase == "access-stop":
+                    rows.append(thread("elsewhere", False))
+                result = dict(data=rows, nextCursor=None)
         elif method == "thread/read":
             assert owner == PARENT and params["includeTurns"] is False
             result = dict(thread=thread(owner, probing))
@@ -701,10 +720,10 @@ def access_check(phase):
             assert phase == "access-no-event" and params == dict(threadId=PARENT, excludeTurns=True)
             audit(phase, action="verify", permission="read-only")
             result = dict(thread=thread(owner), model="fixture-model", modelProvider=thread(owner)["modelProvider"],
-                          cwd=str(CWD), sandbox=sandbox("read-only"), approvalPolicy="on-request",
+                          cwd=str(CWD), approvalsReviewer="user", sandbox=sandbox("read-only"), approvalPolicy="on-request",
                           collaborationMode=dict(mode="default"))
         elif method == "thread/resume":
-            assert phase != "access-stop-unverified"
+            assert phase != "access-stop-unverified" and "approvalsReviewer" not in params
             if stopped:
                 assert not resumed and queue
             resumed = True
@@ -713,6 +732,7 @@ def access_check(phase):
             assert params["approvalPolicy"] == ("never" if full else "on-request")
             audit(phase, action=method, permission=params["sandbox"])
             result = dict(thread=thread(owner), model=params["model"], modelProvider=params["modelProvider"],
+                          approvalsReviewer="auto_review" if phase == "access-cold" else "user",
                           sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
         elif method == "thread/turns/list":
             assert owner == PARENT
@@ -760,6 +780,19 @@ def access_check(phase):
             audit(phase, action=method, permission="danger-full-access")
             consume(rpc, params, "cold")
             notify("turn/completed", threadId=owner, turn=turn("cold", "completed"))
+            continue
+        elif method == "thread/settings/update" and phase == "access-reviewer":
+            assert params == dict(threadId=PARENT, approvalPolicy="never", sandboxPolicy=sandbox("danger-full-access"))
+            audit(phase, action=method, permission="danger-full-access")
+            write(id=rpc, result={})
+            settings_updated(owner, "never", params["sandboxPolicy"], dict(mode="default"), reviewer="unknown")
+            continue
+        elif method == "thread/settings/update" and phase == "access-plan":
+            assert owner == PARENT and params["collaborationMode"]["mode"] == "plan"
+            audit(phase, action=method, permission="read-only")
+            write(id=rpc, result={})
+            settings_updated(owner, "on-request", sandbox("read-only"),
+                             dict(params["collaborationMode"], mode="default"))
             continue
         elif method == "thread/settings/update":
             assert owner == PARENT and phase in ("access-cold", "access-downgrade", "access-rejected", "access-dropped", "access-no-event")
@@ -952,17 +985,19 @@ def serve():
             if awaiting:
                 native["status"] = active
             result = dict(thread=native, model=params["model"], modelProvider=provider,
-                          sandbox=sandbox(effective), approvalPolicy=approval)
+                          approvalsReviewer="user", sandbox=sandbox(effective), approvalPolicy=approval)
             if method == "thread/resume":
                 assert params["initialTurnsPage"] == dict(limit=12, sortDirection="desc", itemsView="notLoaded")
                 result["initialTurnsPage"] = dict(data=[turn("t3", "failed") if count == 3 else
                     turn("t1", "inProgress" if awaiting else "completed")], nextCursor="older" if count == 3 else None)
+            assert "approvalsReviewer" not in params
             write(id=rpc, result=result)
             if method == "thread/start":
                 notify("thread/started", thread=thread(PARENT))
         elif method == "thread/settings/update":
             assert owner == PARENT
             previous = (plan, policy, approval)
+            assert "approvalsReviewer" not in params
             if "collaborationMode" in params:
                 assert set(params) == {"threadId", "collaborationMode"}
                 plan = params["collaborationMode"]
@@ -982,7 +1017,7 @@ def serve():
                 audit("policy", permission=required)
             write(id=rpc, result={})
             if previous != (plan, policy, approval):
-                settings_updated(owner, approval, policy, plan)
+                settings_updated(owner, approval, policy, plan, reviewer="auto_review" if count == 2 else "user")
         elif method == "turn/steer":
             assert count == 2 and deleted and deleted["id"] in ("chosen", "reject", "uncertain")
             assert params == dict(threadId=PARENT, expectedTurnId="t2", input=deleted["input"],
@@ -1002,6 +1037,24 @@ def serve():
             assert owner == PARENT and not params.get("cursor")
             audit("queue-snapshot", entries=[row["id"] for row in queue])
             write(id=rpc, result=dict(data=queue, manualStart=False, nextCursor=None))
+        elif method == "thread/queue/update":
+            assert set(params) == {"threadId", "queuedSubmissionId", "input"} and owner == PARENT
+            assert params["queuedSubmissionId"] == "chosen"
+            selected = next(row for row in queue if row["id"] == "chosen")
+            updated = "  amended  " if selected["input"][0]["text"] == "adjust-t2" else "adjust-t2"
+            assert params["input"] == [dict(selected["input"][0], text=updated), *selected["input"][1:]]
+            assert selected["input"][1]["type"] == "skill"
+            selected["input"] = params["input"]
+            audit("queue-edit", text=updated, client=selected["clientUserMessageId"])
+            notify("thread/queue/changed", threadId=owner)
+            write(id=rpc, result=dict(queuedSubmission=selected))
+        elif method == "thread/queue/reorder":
+            assert params == dict(threadId=PARENT, queuedSubmissionIds=["chosen", "native-queued", "gone",
+                                                                        "reject", "uncertain", "attachment"])
+            queue[0], queue[1] = queue[1], queue[0]
+            assert [item["id"] for item in queue] == params["queuedSubmissionIds"]
+            write(id=rpc, result={})
+            notify("thread/queue/changed", threadId=owner)
         elif method == "thread/queue/add" and stopped:
             assert not queue and count == 2 and owner == PARENT and plan["mode"] == "plan"
             assert params["input"] == items("continued")[0]["content"]
@@ -1129,6 +1182,13 @@ def serve():
                 for request_id in (7, "7"):
                     write(id=request_id, method="item/commandExecution/requestApproval",
                           params=dict(threadId=owner, turnId=key, itemId="tool", command="fixture operation"))
+            elif count == 2:
+                for status in ("inProgress", "completed", "inProgress"):
+                    notify("turn/plan/updated", threadId=owner, turnId=key,
+                           plan=[dict(step="repeatable step", status=status)])
+                for turn_id in (key, "t1"):
+                    notify("model/rerouted", threadId=owner, turnId=turn_id, fromModel="fixture-model",
+                           toModel="alternate" if turn_id == key else "stale", reason="highRiskCyberActivity")
             elif count == 3:
                 write(id="abandoned", method="item/fileChange/requestApproval",
                       params=dict(threadId=owner, turnId=key, itemId="stale"))

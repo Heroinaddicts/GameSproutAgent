@@ -18,18 +18,20 @@
 ## 准备可复验的构建
 
 1. [技能部署程序](../Skills/deploy.py)随适配模块构建运行。技能脚本以其中的 `SKILLS` 为准，包含 .NET 批量核对、共享 REA 客户端、平台包与 Web 检查脚本。源目录下缺少或多出脚本时部署失败。应用旁的 `AgentSkills/manifest.json` 记录各文件摘要，清单摘要写入构建目录下的 `AgentSkillsManifest.h`。增加脚本后，构建程序先按已安装清单和原构建摘要核对现有文件，再整体替换技能目录。无需写入用户主目录。
-2. 在受控机器上使用[工程包部署程序](deploy.py)准备离线缓存。仅显式执行 `--fetch` 会取回缺失的包。缓存也可以由已核实的本机文件提供。下面是 Windows ARM64 完整工具包示例，含可选的 LLVM 23.1.7，解包需带 `compression.zstd` 的 Python 3.14 或更高版本。
+2. 在受控机器上使用[工程包部署程序](deploy.py)准备离线缓存。仅显式执行 `--fetch` 会取回缺失的包。缓存也可以由已核实的本机文件提供。下面是 Windows ARM64 完整工具包示例，含 LLVM 23.1.7，解包需带 `compression.zstd` 的 Python 3.14 或更高版本。
 
    ```powershell
    $python = 'C:\Program Files\Python315\python.exe'
-   $packages = 'D:\LocalAgent\build-tools\agent-engineering\arm64'
-   & $python -I -B AgentApp/Tools/Toolchains/deploy.py --arch arm64 --packages $packages --fetch --with-llvm
+   $packages = Join-Path $PWD 'build-tools/agent-engineering/arm64'
+   & $python -I -S -B AgentApp/Tools/Toolchains/deploy.py --arch arm64 --packages $packages --fetch --with-llvm
+   if ($LASTEXITCODE) { throw "缓存准备失败" }
+   & $python -I -S -B AgentApp/Tools/Toolchains/deploy.py --arch arm64 --packages $packages --check-packages --with-llvm
    ```
 
-3. 按[配套运行包流程](../Codex/README.md)配置并构建。Visual Studio 与命令行共用 CMake 目标。默认缓存位于主仓 `build-tools/agent-engineering/<arch>`。也可在配置时用 `-DAGENTAPP_ENGINEERING_PACKAGES:STRING=<绝对缓存目录>` 明确指定缓存。新增缓存后重新配置 CMake。无缓存时基础客户端仍可构建，依赖随包工具的检查会报告缺项。
-4. CMake 通过 `AgentAppEngineeringTools` 把锁定内容部署到程序旁的 `EngineeringTools`。增量构建可安装新增组件。已有组件的文件缺失、被改动或混入额外内容时，部署停止并保留原文件。替换已有组件版本时使用新的构建目录，避免覆盖正在使用的文件。验收时检查 CTest 清单确实包含 `Agent.Tools.EngineeringSkills`、`Agent.Tools.DotNetCpp`、`Agent.Tools.AssetWeb` 和 `Agent.Execution.NativeEngineering`。
+3. 从仓库根目录按[Windows 统一入口](../../../README.md)准备、构建并验证。完整 Windows 构建需要所有锁定原件和许可证。Visual Studio 与命令行共用 `AgentAppEngineeringTools` 目标。默认原件目录为 `build-tools/agent-engineering/<arch>`，手动配置时可用 `-DAGENTAPP_ENGINEERING_PACKAGES:STRING=<绝对缓存目录>` 指定。构建阶段不会下载，`--fetch` 只补缺失的文件，已有文件摘要不符时会拒绝覆盖。
+4. 构建把工具安装到程序旁的 `EngineeringTools`。独立清单 `<构建目录>/Launcher/engineering/<配置>/installed.json` 由部署程序的 `--stamp` 参数生成，记录 `version=1`、`arch`、`root` 绝对目录以及 `files` 中每个相对路径的 SHA-256。已有清单时，部署前先比对旧安装的全部文件。未建记录的目录仅接受内容完整符合当前锁定原件的组件。无变化时复用原目录，不重写记录。新增组件或已登记组件升级时，在同卷独立目录生成完整新树，通过校验后检查文件占用，旧目录和原清单保存在清单旁的 `previous-engineering-*` 目录。发布失败会尝试恢复旧目录。发现污染、缺失或锁定时停止，不强行结束程序，不移除旧组件。异常现场应保留，使用新的隔离构建目录复测。
 
-完整缓存包括 FFmpeg 和 FFprobe、Khronos glTF Validator、DirectXTex、ILSpyCmd、NETStandard.Library 2.0.3、Microsoft.NETCore.Platforms 1.1.0 和下表中的组件。ARM64 可另配 LLVM 编译器及资源头文件。来源和固定摘要见 [deploy.py](deploy.py)。`EngineeringTools/nuget` 中的两个包只覆盖基础引用，其他项目依赖需从获准的本地源提供。
+完整缓存包括 FFmpeg 和 FFprobe、Khronos glTF Validator、DirectXTex、ILSpyCmd、NETStandard.Library 2.0.3、Microsoft.NETCore.Platforms 1.1.0 和下表中的组件。ARM64 另含 LLVM 编译器及资源头文件。来源和固定摘要见 [deploy.py](deploy.py)。`EngineeringTools/nuget` 中的两个包只覆盖基础引用，其他项目依赖需从获准的本地源提供。
 
 | 组件 | `EngineeringTools` 下的安装位置 | 核对内容 |
 | --- | --- | --- |
@@ -54,8 +56,9 @@ Windows ARM64 和 x64 均使用 [ILSpyCmd 11.3.0.10298](https://www.nuget.org/pa
 
 核对该目录时，按文件相对路径区分大小写升序排列，使用 `/` 分隔。依次将每个路径的 UTF-8 字节、一个零字节和文件 SHA-256 的 32 字节原始值送入同一 SHA-256 计算器，结果必须与 `ILSPY_TREE_SHA256` 相符。仅用于已获授权的普通托管库。生成的工程仍需单独核对引用、编译和验证。
 
-以下命令只核对安装结果。将 `$app` 指向实际构建目录中的可执行文件。x64 构建使用 `--arch x64` 并省略 ARM64 LLVM 选项。
+以下命令只核对安装结果。将 `$build` 设为实际构建目录的绝对路径，`$app` 指向其中的 Release 可执行文件。x64 构建使用 `--arch x64` 并省略 ARM64 LLVM 选项。
 
 ```powershell
-& $python -I -B AgentApp/Tools/Toolchains/deploy.py --arch arm64 --packages $packages --app $app --verify --with-llvm
+& $python -I -S -B AgentApp/Tools/Toolchains/deploy.py --arch arm64 --packages $packages --app $app --verify --with-llvm `
+    --stamp (Join-Path $build 'Launcher/engineering/Release/installed.json')
 ```

@@ -139,9 +139,22 @@ set_tests_properties(Agent.Tools.EngineeringSkills PROPERTIES
 if(WIN32)
     # Full backend tree verification gets 120 s, with the original 30 s for the other checks.
     set_property(TEST Agent.Tools.EngineeringSkills PROPERTY TIMEOUT 150)
+    add_test(NAME Agent.Tests.WindowsReleaseContract COMMAND ${test_python}
+        "${CMAKE_CURRENT_SOURCE_DIR}/WindowsReleaseTests.py")
+    set_tests_properties(Agent.Tests.WindowsReleaseContract PROPERTIES TIMEOUT 30)
 endif()
 set_property(TEST Agent.Execution.NativeEngineering APPEND PROPERTY FIXTURES_REQUIRED agent_engineering_skills)
 if(WIN32 AND TARGET AgentAppEngineeringTools)
+    set(package_args)
+    if(AGENTAPP_ENGINEERING_PACKAGES)
+        list(APPEND package_args --packages "${AGENTAPP_ENGINEERING_PACKAGES}")
+    endif()
+    add_test(NAME Agent.Tests.EngineeringDeployment COMMAND ${test_python}
+        "${CMAKE_CURRENT_SOURCE_DIR}/EngineeringDeploymentTests.py" --app "$<TARGET_FILE:AgentApp>"
+        --stamp "${CMAKE_BINARY_DIR}/Launcher/engineering/$<CONFIG>/installed.json" ${package_args}
+        --scratch "${CMAKE_CURRENT_BINARY_DIR}/engineering-deployment/$<CONFIG>")
+    set_tests_properties(Agent.Tests.EngineeringDeployment PROPERTIES
+        LABELS "integration;engineering" RESOURCE_LOCK engineering PROCESSORS 2 TIMEOUT 300)
     foreach(suite IN ITEMS DotNetCpp AssetWeb)
         add_test(NAME Agent.Tools.${suite} COMMAND ${test_python}
             "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Toolchains/${suite}Smoke.py"

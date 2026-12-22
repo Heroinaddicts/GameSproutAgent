@@ -1,5 +1,6 @@
 """Read-only REA checks for the desktop's project dynamic tool, using only inert fixture bytes."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -17,7 +18,7 @@ MANAGED = "Service/Calculator.dll"
 NEWER = "Service/CalculatorV2.dll"
 TAILS = ("OldOnlySuffix", "NewOnlySuffix")
 EXTENDED = ("Service/LongBefore.dll","Service/LongAfter.dll")
-LOCAL_VIEWS = {"overview", "strings", "imports", "exports", "sections", "pe_resources", "elf_notes",
+LOCAL_VIEWS = {"overview", "strings", "sections", "elf_notes",
                "assembly", "types", "references", "fields", "resources", "il", "compare", "wasm", "archive",
                "packages", "catalog", "inventory"}
 EXTRA_CASES = {
@@ -25,7 +26,7 @@ EXTRA_CASES = {
     "references": ("Numbers.dll", "System · Version 4.0.0.0"),
     "fields": ("Numbers.dll", "Demo.Box::Title"),
     "resources": ("Numbers.dll", "Demo.Images"),
-    "pe_resources": ("Resources.exe", "name=#42"),
+    "inspect_pe_resources": ("Resources.exe", "名称 #42"),
     "elf_notes": ("Fixture.elf", "GNU Build ID 12345678"),
     "wasm": ("Demo.wasm", "Type"),
     "archive": ("Files.zip", "notes/Alpha.txt"),
@@ -194,6 +195,16 @@ def check_host_catalog(runtime):
         arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}
         installer["check_node"](node, arch[platform.machine().lower()])
         installer["check_package"](package)
+    manifest = json.loads((package / ".codex-plugin/plugin.json").read_bytes())
+    assert manifest["name"] == "rea" and manifest["version"] == "7.1.0"
+    assert manifest["skills"] == "./skills" and manifest["mcpServers"] == "./.codex-plugin/mcp.json"
+    skill, = (package / "skills").glob("*/SKILL.md")
+    assert skill.parent.name == "reverse-engineer-anything"
+    metadata = skill.read_text("utf-8").split("---", 2)[1].splitlines()
+    assert "name: reverse-engineer-anything" in metadata
+    assert '  version: "63"' in metadata and "  tool_count: 285" in metadata
+    upstream = json.loads((package / manifest["mcpServers"]).read_bytes())["mcpServers"]["rea"]
+    assert upstream["command"] == "node" and upstream["args"] == ["./scripts/plugin-mcp-launcher.mjs", "7.1.0"]
     generator = (app / "Modules/ToolRunModule/rea_hosts.mjs").read_text("utf-8")
     env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
     result = subprocess.run([node, "--permission", f"--allow-fs-read={package}", "--no-addons",
@@ -217,7 +228,9 @@ def prepare(root, env, suite, agent):
         return
     if suite in ("official", "collections"):
         if suite == "official":
+            import ReaDelivery
             check_host_catalog(runtime)
+            ReaDelivery.check(runtime, root)
         ReaOfficial.prepare(root)
         return
     (root / "p" / MANAGED).write_bytes(managed_sample())
@@ -331,6 +344,7 @@ def exercise(root, suite, tools, tool_result):
     if suite == "runtime":
         catalog = inspect("catalog", {"view":"catalog","limit":8})
         assert catalog["next_offset"] == 8 and catalog["official_tools"] == 285 and catalog["official_groups"] == 19, catalog
+        assert catalog["available_views"] == catalog["total"] == len(LOCAL_VIEWS) == 16
         more = inspect("catalog-more", {"view":"catalog","offset":8})
         assert not more["truncated"] and "next_offset" not in more
         assert {x.split(" · ")[0] for x in catalog["items"] + more["items"]} == LOCAL_VIEWS
@@ -413,7 +427,7 @@ def exercise(root, suite, tools, tool_result):
             assert result["ok"] is True and result["effective_limit"] == effective, result
             assert result["items"] == ROWS[:effective] and result["truncated"] is True, result
         for view, token in (("overview", hashlib.sha256(sample()).hexdigest()), ("strings", MARKER),
-                            ("imports","ExampleImport"), ("exports","ExampleExport")):
+                            ("inspect_pe_imports","fixture.dll!ExampleImport"), ("inspect_native_exports","ExampleExport")):
             args = {"path":SAMPLE}
             if view != "overview":
                 args["view"] = view
@@ -462,7 +476,7 @@ def verify(suite, completed, root):
     successful = completed.keys()
     expected = set()
     if suite == "runtime":
-        expected = {"rea-overview", "rea-strings", "rea-imports", "rea-exports", "rea-tail"}
+        expected = {"rea-overview", "rea-strings", "rea-inspect_pe_imports", "rea-inspect_native_exports", "rea-tail"}
         expected.update("rea-" + suffix for suffix in ("catalog","catalog-more","inventory","diff","diff-again",
                                                         "reverse","delta-0","delta-1","diff-fresh","non-il-page","types","sections","packages"))
         expected.update({"rea-diff-extended","rea-diff-tail-0","rea-diff-tail-1",

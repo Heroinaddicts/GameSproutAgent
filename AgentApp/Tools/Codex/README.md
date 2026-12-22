@@ -30,19 +30,21 @@ python="/usr/bin/python3"
 ## 正常更新
 
 1. 确认主仓 HEAD 中的 `codex_source` 指针已指向要交付的 GameSproutCodex 提交。拉取主仓后，先保存子模块中已有的本地工作，再按以下命令同步。维护私有分支和合并上游见 [GameSproutCodex 维护指南](../../../codex_source/GAMESPROUT.md)。
-2. 准备 Git 和 Python 3.9+。从源码构建时还需要仓库指定的 Rust 工具链与目标平台构建依赖。使用外部 Cargo 配置时需要 Python 3.11+ 解析 TOML。先退出正在使用待替换文件的宿主。正式宿主和部署脚本均忽略 `AGENTAPP_CODEX_EXE`。
-3. 确认 VS 实际打开的解决方案目录。下文使用 `AgentApp/build/AgentApp.slnx`，选择 Release 和 ARM64，命令行使用同一构建目录。每次先验证宿主旁的正式包，匹配时直接复用，无需 Cargo 和 rustc。
+2. 按[Windows 准备说明](../../../README.md)准备所选平台的 Git、CPython、VS、Windows SDK、Qt、Foundation 和工程包。使用源码构建时，核对 `codex_source/codex-rs/rust-toolchain.toml`，把真实工具链目录传给 `-RustToolchain`。使用预编译包时，`-ReleasePackage` 指向可信的完整 `codex-runtime`。选择独立目录，避免替换使用中的文件。正式宿主和部署脚本均忽略 `AGENTAPP_CODEX_EXE`。
+3. 确认 VS 实际打开的解决方案目录。下文使用默认 `AgentApp/build/AgentApp.slnx` 和 ARM64 Release，`$offline` 采用根目录说明中核实过的离线参数。增量构建先验证宿主旁的正式包，匹配时直接复用，无需再次调用 Cargo。下方更新子模块的操作可能需要访问远端，完全离线时使用已经配套检出的源码。
 
 ```powershell
-git submodule sync -- codex_source
-git submodule update --init -- codex_source
-git submodule status -- codex_source
-
-$dir = "AgentApp/build"
-cmake -S AgentApp -B $dir
-if ($LASTEXITCODE) { throw "配置失败" }
-cmake --build $dir --config Release
-if ($LASTEXITCODE) { throw "Release 构建失败" }
+$git = 'C:\Program Files\Git\cmd\git.exe'
+& $git submodule update --init --recursive
+if ($LASTEXITCODE) { throw '子模块更新失败' }
+& $git submodule status --recursive
+.\Setup.ps1 -Mode Check @offline
+if ($LASTEXITCODE) { throw '请区分来源缺损和已有安装需要更新' }
+.\Setup.ps1 -Mode Build @offline
+if ($LASTEXITCODE) { throw 'Release 构建失败' }
+$dir = (Resolve-Path -LiteralPath 'AgentApp/build').Path
+$cmake = 'C:\Program Files\CMake\bin\cmake.exe'
+$ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
 ```
 
 [构建目标](../../Launcher/CMakeLists.txt)把 `AgentAppCodexRelease` 设为宿主前置依赖。直接构建 `AgentApp`、增量构建、禁用 `BUILD_TESTING` 时仍会执行。单配置生成器在配置时指定 `-DCMAKE_BUILD_TYPE=Release`。自定义 `AGENTAPP_BIN_DIR` 时，检查使用实际输出目录。
@@ -57,6 +59,8 @@ VS 和命令行共用当前构建树的 CMake 缓存。Windows 默认使用已�
 
 | CMake 选项 | 部署参数 | 用途 |
 |---|---|---|
+| `AGENTAPP_CODEX_OFFLINE` | `--offline` | Windows 预设默认开启，Cargo 的 metadata 和 build 均禁用联网取依赖。仅在明确允许联网准备时使用根脚本的 `-Fetch`。 |
+| `CMAKE_COMMAND`、`CMAKE_GENERATOR_INSTANCE`、`CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION` | `--cmake`、`--visual-studio`、`--windows-sdk-version` | 使用当前解决方案的工具实例和 SDK 版本。 |
 | `Python3_EXECUTABLE` | 调用脚本的解释器 | Python 可执行文件 |
 | `AGENTAPP_CODEX_GIT` | `--git` | 核对主仓及子模块的 Git 程序 |
 | `AGENTAPP_CODEX_CARGO` | `--cargo` | 默认使用 `build-tools/rust/toolchain/bin/cargo.exe` |
@@ -68,12 +72,12 @@ VS 和命令行共用当前构建树的 CMake 缓存。Windows 默认使用已�
 若需要安装且未指定来源包，部署脚本从锁定的源码构建。也可以在首次链接前从可信构建树调入同一提交和架构的正式包。指定的来源包不符合要求时会报错并停止。下面是一次性调入的示例，完成后清空来源选项，避免下次升级仍然指向旧包。
 
 ```powershell
-$package = (Resolve-Path -LiteralPath "AgentApp/build/arm64/bin/Release/codex-runtime").Path
-cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH=$package"
+$package = (Resolve-Path -LiteralPath "D:/verified-release/codex-runtime").Path
+& $cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH=$package"
 if ($LASTEXITCODE) { throw "配置来源包失败" }
-cmake --build $dir --config Release
+& $cmake --build $dir --config Release
 if ($LASTEXITCODE) { throw "首次构建失败" }
-cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH="
+& $cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH="
 if ($LASTEXITCODE) { throw "清除来源设置失败" }
 ```
 
@@ -87,10 +91,10 @@ macOS 正式应用只使用 `Contents/Resources/codex-runtime`，平铺宿主与
 
 ## 验收
 
-按[验收边界](../../../Documents/AgentApp当前架构.md#验收边界)使用 `Release` 配置完成离线验收，核对计划、实际执行数、失败及跳过项。以下命令仅用于快速定位安装问题。
+先按[Windows 全量验收步骤](../../../README.md#打开解决方案和验收)核对注册清单和本次 JUnit，按[验收边界](../../../Documents/AgentApp当前架构.md#验收边界)使用 `Release` 配置完成离线验收，核对计划、实际执行数、失败及跳过项。以下命令仅用于快速定位安装问题。
 
 ```powershell
-ctest --test-dir $dir -C Release --no-tests=error --output-on-failure -R '^Agent\.(Tests\.(ReleaseRuntime|CodexDeployment)|Execution\.NativeHistoryContract)$'
+& $ctest --test-dir $dir -C Release --no-tests=error --output-on-failure -R '^Agent\.(Tests\.(ReleaseRuntime|CodexDeployment)|Execution\.NativeHistoryContract)$'
 if ($LASTEXITCODE) { throw "运行包专项验收失败" }
 ```
 
@@ -102,7 +106,7 @@ if ($LASTEXITCODE) { throw "运行包专项验收失败" }
 
 ```powershell
 $app = "$dir/bin/Release/AgentApp.exe"
-$plan = ctest --test-dir $dir -C Release -R '^Agent[.]Tests[.]ReleaseRuntime$' --show-only=json-v1 | Out-String | ConvertFrom-Json
+$plan = & $ctest --test-dir $dir -C Release -R '^Agent[.]Tests[.]ReleaseRuntime$' --show-only=json-v1 | Out-String | ConvertFrom-Json
 $check = $plan.tests | Where-Object name -eq 'Agent.Tests.ReleaseRuntime'
 if (!$check.command) { throw "未找到 Release 运行包校验命令" }
 $python = $check.command[0]
@@ -111,13 +115,13 @@ $python = $check.command[0]
 从已检出的锁定源码为现有宿主构建时使用 `--build`。也可加 `--target` 显式选择目标、加 `--cargo-config` 指定依赖源。脚本检查子模块状态，根据主仓锁定值向构建进程传入 `STABLE_GIT_COMMIT`，调用 `cargo build --locked --release`，读取 Cargo 的实际输出。单独部署 Debug 时明确指定 `--config Debug --profile dev-small`。
 
 ```powershell
-& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --build AgentApp/build/codex-release-target
+& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --offline --build (Join-Path $dir 'codex-release-target')
 ```
 
 调入预编译包时，将 `--from-dir` 指向可信构建机生成的完整 `codex-runtime`，包括原始 `manifest.json`。Release 不接受裸 Cargo 目录。手工填写 `--profile` 或 `--source-sha` 不能替代构建记录，也不能改变主仓锁定的版本。
 
 ```powershell
-& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --from-dir runtime/stage/codex-runtime
+& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --from-dir $package
 ```
 
 Windows 检查 `codex.exe`、`codex-code-mode-host.exe`、`codex-exec-server.exe`、`codex-command-runner.exe`、`codex-windows-sandbox-setup.exe`，其他平台检查 `codex`。清单记录来源提交、构建配置、目标、Cargo 成功状态、每个程序所属包、优化等级、调试断言、测试标志和 SHA-256。Release 要求所有程序都以优化等级 3 构建，关闭调试断言，且为非测试产物。脚本先在同卷暂存并校验，再替换运行包。整包摘要能发现文件和记录不一致，无法认证第三方构建者的身份。

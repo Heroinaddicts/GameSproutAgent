@@ -98,7 +98,7 @@ QJsonObject reaGuidanceServer(const QString& project) {
     const auto cwd = QDir::toNativeSeparators(engine.package);
     const QJsonArray args{"--permission",QStringLiteral("--allow-fs-read=") + cwd,
                           "--no-addons","--no-global-search-paths","--disallow-code-generation-from-strings",
-                          "--max-old-space-size=192",QDir::toNativeSeparators(package.filePath("scripts/rea.mjs")),"mcp"};
+                          "--max-old-space-size=192",QDir::toNativeSeparators(package.filePath(ReaRuntime::Pins::Script)),"mcp"};
     // Codex enforces enabled_tools on both model and direct MCP calls.
     return {{"command",QDir::toNativeSeparators(engine.node)},{"args",args},{"cwd",cwd},
             {"env",env},{"env_vars",QJsonArray{}},{"enabled",true},{"required",false},{"enabled_tools",guidanceTools}};
@@ -383,8 +383,7 @@ void CodexAdapterModule::CheckSettings(const QString& threadId, Reply reply) {
                 native["modelProvider"] != live->provider || result.value("modelProvider") != live->provider) {
                 failure = invalid;
             } else {
-                const auto permission = NativePermissions::effective(result.value("sandbox").toObject(),
-                                                                     result.value("approvalPolicy"),live->cwd);
+                const auto permission = NativePermissions::effectivePermission(result,live->cwd);
                 const auto model = result.value("model").toString();
                 if (permission.isEmpty() || model != (live->changing ? live->changing->model : live->model) ||
                     (live->changing && permission != live->changing->permission) ||
@@ -406,6 +405,8 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
     const auto reject = [&reply](const QString& reason) { if (reply) reply({},reason); };
     if (!ready_) return reject(error_.isEmpty() ? QStringLiteral("Codex 尚未连接。") : error_);
     const auto threadId = params.value("threadId").toString();
+    if (params.contains("approvalsReviewer") && params.value("approvalsReviewer") != "user")
+        return reject(QStringLiteral("客户端不能主动指定自动审核。"));
     if (method == "thread/resume" && !threadId.isEmpty() && params.size() == 2 &&
         params.value("excludeTurns") == QJsonValue(true))
         return CheckSettings(threadId,std::move(reply));
@@ -488,13 +489,12 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
                 else if (native["modelProvider"] != binding.provider || result.value("model") != binding.model ||
                          result.value("modelProvider") != binding.provider)
                     error = QStringLiteral("Codex 未确认所选模型与服务，请重新连接后再试。");
-                else if (NativePermissions::effective(result.value("sandbox").toObject(),result.value("approvalPolicy"),cwd)
-                         != binding.permission) {
+                else if (NativePermissions::effectivePermission(result,cwd) != binding.permission) {
                     if (resume && NativePermissions::canRestrict(binding.permission,result)) {
                         binding.pendingSandbox = binding.permission;
                         result.insert("_needsPermissionUpdate",true);
                     } else {
-                        error = QStringLiteral("Codex 返回的沙箱或审批策略与所选权限不一致，未启用该会话。");
+                        error = QStringLiteral("Codex 未确认所选沙箱、审批策略或审核人，未启用该会话。");
                     }
                 }
                 if (error.isEmpty()) {

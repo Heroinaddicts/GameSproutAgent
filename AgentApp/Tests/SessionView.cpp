@@ -89,11 +89,11 @@ class SessionView final : public AgentApp::IAgentView {
     int pendingSteers_ = 0;
     QHash<QString, QSet<QString>> confirmed_;
     QString invalidSteer_;
-    QString directRecoveryId_;
+    QString directRecoveryId_, entryFingerprint_;
     QElapsedTimer timer_;
     QDir root_;
     enum Stage { Setup, OpenOther, OpenMain, Created, Approvals, ApprovalAway, ApprovalBack, Complete, Child, Parent,
-                 Away, HotRefused, Back, Plan, SendPlan, Running, Queued, Multiple, Steered, AlreadyGone,
+                 Away, HotRefused, Back, Plan, SendPlan, Running, Queued, Multiple, Edited, Moved, RestoredEdit, Steered, AlreadyGone,
                  SteerRejected, Unconfirmed, AttachmentRefused, AttachmentRemoved, Removed, Stopped, HeldAfterStop, Continued, LeavePlan, FullAccess, ReadOnly,
                  Lost, SandboxRefused, ApprovalRefused, Restored, Earlier, Navigation, AgentSelected, Creating,
                  Returned, RenameFailed, Renamed, ActiveDescendant, DeleteFailed, Deleting, Deleted,
@@ -101,7 +101,7 @@ class SessionView final : public AgentApp::IAgentView {
                  ForeignRestoreRefused, Unarchived, Forked, BranchSelected, UnverifiedQueue, ColdWithdrawn, FirstDraft, SecondDraft,
                  DraftBack, Elevated, ActiveFull, HeldQueue, InterruptedFull, SwitchAway, RaceActive, RaceQueued, TurnChanged, RestrictionFailed,
                  Withdraw, Withdrawn, AccessReady, AccessAlias, AccessTurn, AccessWindow, AccessRejected,
-                 AccessLost, StopActive, StopHeld, StopEnded, StartedCold, TransferReady, TransferChanged, TransferAccepted, TransferEnded, TransferLost,
+                 AccessLost, StopActive, StopHeld, StopEnded, StartedCold, TransferReady, TransferChanged, FileReplaced, MetadataChanged, TransferAccepted, TransferEnded, TransferLost,
                  DirectEarly, DirectRejected, DirectLate, DirectReconnected, Finished } stage_ = Setup;
 
     void reviewRecovery(const QJsonObject& state, const QString& text, const QJsonArray& skills,
@@ -150,6 +150,18 @@ class SessionView final : public AgentApp::IAgentView {
                 || (uncertain && directRecoveryId_.isEmpty())
                 || error.contains("PRIVATE-FIXTURE-") || QThread::currentThread() != qApp->thread())
                 invalidSteer_ = "unexpected immediate steer callback";
+        });
+    }
+
+    void native(const QString& action, QJsonObject params, Stage next) {
+        stage_ = next;
+        historyPending_ = true;
+        sessions_->NativeAction(action, params, [this, next](QJsonObject result, QString error) {
+            require(historyPending_ && stage_ == next && QThread::currentThread() == qApp->thread(),
+                    "duplicate, off-thread or stale operation callback");
+            historyResult_ = result;
+            historyError_ = error;
+            historyPending_ = false;
         });
     }
 
@@ -276,7 +288,8 @@ class SessionView final : public AgentApp::IAgentView {
         require(projectError_.isEmpty(), qPrintable(projectError_));
         require(invalidSteer_.isEmpty(), qPrintable(invalidSteer_));
         if (openingProject_ || historyPending_ || (pendingSteers_ && stage_ != InterruptedFull)) return;
-        if (stage_ != ForeignRefused && stage_ != ActiveRefused && stage_ != ForeignRestoreRefused)
+        if (stage_ != ForeignRefused && stage_ != ActiveRefused && stage_ != ForeignRestoreRefused
+            && stage_ != FileReplaced && stage_ != MetadataChanged)
             require(historyError_.isEmpty(), qPrintable(historyError_));
         QString error;
         const auto primary = find(threads, "primary");
@@ -295,6 +308,16 @@ class SessionView final : public AgentApp::IAgentView {
                 sendInput("  keep exact text\n", queuedSkills_, true);
                 require(!sessions_->Snapshot()["canSend"].toBool(), "duplicate ordinary submission enabled");
                 break;
+            }
+            if (accessPhase_ == "transfer-scope") {
+                if (!state["queueReady"].toBool() || !state["permissionConfirmed"].toBool()
+                    || find(rows, "delivered", "guide").isEmpty()) return;
+                require(queue.isEmpty() && !state["error"].toString().isEmpty() && !state["canSend"].toBool()
+                        && !primary["canArchive"].toBool() && !primary["canDelete"].toBool()
+                        && !state["canRemoveProject"].toBool() && state["steerRecovery"].toObject().isEmpty(),
+                        "unmatched recovery was hidden, exposed or did not protect the root");
+                sessions_->Send("do not replace");
+                return finish();
             }
             if (accessPhase_ == "transfer-submit-queued") {
                 if (!writable) return;
@@ -378,10 +401,23 @@ class SessionView final : public AgentApp::IAgentView {
             finish();
             break;
         case TransferChanged:
+        case FileReplaced:
+        case MetadataChanged: {
             require(find(queue, "picked")["text"] == "revised" && queue.size() == 2
                     && state["steerRecovery"].toObject().isEmpty(), "changed queue item was withdrawn");
-            finish();
+            const auto head = queue.first().toObject();
+            const auto fingerprint = head["entryFingerprint"].toString();
+            require(head["id"] == "different" && head["text"] == "same" && !head["canEdit"].toBool()
+                    && fingerprint.size() == 64 && fingerprint != entryFingerprint_,
+                    "unrepresentable queue payload changed without a distinct identity");
+            if (stage_ != TransferChanged)
+                require(!historyError_.isEmpty(), "stale reorder reached the kernel");
+            if (stage_ == MetadataChanged) return finish();
+            entryFingerprint_ = fingerprint;
+            native("thread/queue/reorder", {{"threadId", "primary"}, {"queuedSubmissionIds",
+                   QJsonArray{"picked", "different"}}}, stage_ == FileReplaced ? MetadataChanged : FileReplaced);
             break;
+        }
         case TransferAccepted:
             require(state["steerConfirming"].toBool() && !state["canSteer"].toBool()
                     && state["steerRecovery"].toObject().isEmpty() && receipt == 0,
@@ -438,6 +474,8 @@ class SessionView final : public AgentApp::IAgentView {
             }
             if (!writable) return;
             if (accessPhase_ == "access-stop") {
+                require(!find(threads, "elsewhere").isEmpty() && !state["canRemoveProject"].toBool()
+                        && state["error"].toString().isEmpty(), "damage in another thread was ignored or leaked");
                 sendInput("input-halt");
                 stage_ = StopActive;
                 break;
@@ -458,7 +496,8 @@ class SessionView final : public AgentApp::IAgentView {
                 stage_ = ReadOnly;
             } else if (accessPhase_ == "access-cold") {
                 require(sawRestoring_ && !exposedDefault_, "default permission exposed while restoring selection");
-                require(state["permission"] == "danger-full-access", "lost full access on cold startup");
+                require(state["permission"] == "danger-full-access" && state["approvalsReviewer"] == "auto_review",
+                        "lost native reviewer or full access on cold startup");
                 auto renamed = settings_->ModelSettings();
                 renamed.profiles[0].name = "Alias only";
                 require(settings_->SaveModelSettings(renamed, error), qPrintable(error));
@@ -467,7 +506,14 @@ class SessionView final : public AgentApp::IAgentView {
                 stage_ = AccessAlias;
             } else {
                 require(state["permission"] == "read-only", "unverified grant enabled write access");
-                if (accessPhase_ != "access-rejected" && accessPhase_ != "access-dropped" && accessPhase_ != "access-no-event") return finish();
+                if (accessPhase_ == "access-plan") {
+                    require(!state["planMode"].toBool() && state["approvalsReviewer"] == "user",
+                            "unconfirmed collaboration mode or reviewer");
+                    sessions_->SetPlanMode(true);
+                    stage_ = AccessRejected;
+                    break;
+                }
+                if (accessPhase_ != "access-reviewer" && accessPhase_ != "access-rejected" && accessPhase_ != "access-dropped" && accessPhase_ != "access-no-event") return finish();
                 sessions_->SetPermission("danger-full-access");
                 require(sessions_->Snapshot()["permissionChanging"].toBool(), "missing pending permission change");
                 stage_ = accessPhase_ == "access-dropped" ? AccessLost : AccessRejected;
@@ -517,6 +563,9 @@ class SessionView final : public AgentApp::IAgentView {
                     && state["permission"] != "danger-full-access", "event granted a rejected setting");
             if (state["permissionPending"].toBool() || state["error"].toString().isEmpty()) return;
             require(!state["permissionChanging"].toBool(), "failed setting left navigation locked");
+            if (accessPhase_ == "access-reviewer")
+                require(state["approvalsReviewer"].toString().isEmpty(), "unknown reviewer presented as user");
+            if (accessPhase_ == "access-plan") require(!state["planMode"].toBool(), "wrong plan accepted");
             finish();
             break;
         case AccessWindow:
@@ -707,6 +756,13 @@ class SessionView final : public AgentApp::IAgentView {
             break;
         case Queued: {
             if (queue.isEmpty() || !activeQueue) return;
+            const auto reroute = state["modelReroute"].toObject();
+            require(reroute["threadId"] == "primary" && reroute["turnId"] == "t2"
+                    && reroute["fromModel"] == "fixture-model" && reroute["toModel"] == "alternate"
+                    && reroute["reason"] == "highRiskCyberActivity" && state["profileId"] == "chosen",
+                    "missing or stale native model reroute");
+            require(find(primary["activities"].toArray(), "plan:1")["detail"] == "repeatable step",
+                    "previous completed plan overrode a new in-progress snapshot");
             require(receipt == beforePlanInput_ + 2 && state["canRemoveQueued"].toBool(),
                     "queue receipt or removal permission missing");
             require(queue.size() == 1 && queue.first().toObject()["id"] == "native-queued"
@@ -726,6 +782,43 @@ class SessionView final : public AgentApp::IAgentView {
                     && selected["text"] == "adjust-t2" && selected["skills"].toArray() == queuedSkills_
                     && selected["canSteer"].toBool() && !find(queue, "attachment")["canSteer"].toBool(true),
                     "skill queue, unsupported input or client receipt changed");
+            require(state["canReorderQueued"].toBool() && selected["canEdit"].toBool()
+                    && !find(queue, "attachment")["canEdit"].toBool(true), "lossy queue edit enabled");
+            const auto reject = [this](const QString& action, QJsonObject input) {
+                bool refused = false;
+                sessions_->NativeAction(action, input, [&](QJsonObject, QString reason) { refused = !reason.isEmpty(); });
+                require(refused, "invalid native queue change reached the adapter");
+            };
+            reject("thread/queue/update", {{"threadId", "worker"}, {"queuedSubmissionId", "chosen"}, {"text", "foreign"}});
+            reject("thread/queue/update", {{"threadId", "primary"}, {"queuedSubmissionId", "attachment"}, {"text", "lost"}});
+            reject("thread/queue/reorder", {{"threadId", "primary"}, {"queuedSubmissionIds",
+                QJsonArray{"chosen", "chosen", "gone", "reject", "uncertain", "attachment"}}});
+            native("thread/queue/update", {{"threadId", "primary"}, {"queuedSubmissionId", "chosen"},
+                                           {"text", "  amended  "}}, Edited);
+            break;
+        }
+        case Edited:
+            if (!activeQueue) return;
+            require(queue.size() == 6 && queue[1].toObject()["text"] == "  amended  "
+                    && queue[1].toObject()["skills"].toArray() == queuedSkills_, "edited entry lost skills");
+            native("thread/queue/reorder", {{"threadId", "primary"}, {"queuedSubmissionIds",
+                QJsonArray{"chosen", "native-queued", "gone", "reject", "uncertain", "attachment"}}}, Moved);
+            break;
+        case Moved:
+            if (!activeQueue) return;
+            require(queue.size() == 6 && queue[0].toObject()["id"] == "chosen"
+                    && queue[0].toObject()["text"] == "  amended  "
+                    && queue[0].toObject()["skills"].toArray() == queuedSkills_
+                    && queue[1].toObject()["id"] == "native-queued", "reorder lost the native entry");
+            native("thread/queue/update", {{"threadId", "primary"}, {"queuedSubmissionId", "chosen"},
+                                           {"text", "adjust-t2"}}, RestoredEdit);
+            break;
+        case RestoredEdit: {
+            if (!activeQueue) return;
+            require(receipt == beforePlanInput_ + 3 && queue.size() == 6 && queue.first().toObject()["id"] == "chosen"
+                    && queue.first().toObject()["text"] == "adjust-t2"
+                    && queue.first().toObject()["skills"].toArray() == queuedSkills_,
+                    "queue mutation resubmitted input or changed its native identity");
             steer("chosen", true);
             steer("chosen", false); // Double click cannot transfer the same entry twice.
             stage_ = Steered;
@@ -817,6 +910,9 @@ class SessionView final : public AgentApp::IAgentView {
             break;
         case LeavePlan:
             if (!writable || state["planMode"].toBool(true)) return;
+            require(state["modelReroute"].toObject().isEmpty(), "reroute leaked into another turn");
+            require(state["approvalsReviewer"] == "auto_review" && state["permission"] == "workspace-write",
+                    "on-request native reviewer lost or changed access");
             sessions_->SetPermission("danger-full-access");
             require(sessions_->Snapshot()["permissionChanging"].toBool(), "grant did not guard navigation");
             sessions_->SelectThread("worker");
@@ -825,6 +921,7 @@ class SessionView final : public AgentApp::IAgentView {
             break;
         case FullAccess:
             if (!writable || state["permission"] != "danger-full-access") return;
+            require(state["approvalsReviewer"] == "auto_review", "never policy lost native reviewer");
             sendInput("input-t3");
             stage_ = Lost;
             break;

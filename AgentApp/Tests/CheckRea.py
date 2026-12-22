@@ -185,7 +185,7 @@ def inspect(root, suite, tools, messages, threads, progress):
         assert body["ok"] is result["success"], key if suite == "managed-project" else (key, body)
         return body
 
-    sample = dict(path=ReaInspection.SAMPLE, view="exports")
+    sample = dict(path=ReaInspection.SAMPLE, view="inspect_native_exports", query="ExampleExport")
     call("unbound", sample, True, thread="unbound")
     preview = json.loads((root / "preview.json").read_bytes())
     response = call("preview", sample, suite == "offline")
@@ -271,7 +271,7 @@ def serve(root):
                           status={"type": "idle"}, turns=[])
             result = dict(thread=thread, model=params["model"], modelProvider=params["modelProvider"],
                           sandbox={"type": "readOnly", "networkAccess": False},
-                          approvalPolicy=params["approvalPolicy"])
+                          approvalPolicy=params["approvalPolicy"], approvalsReviewer="user")
         elif method == "thread/queue/add":
             assert set(params) == {"threadId", "clientUserMessageId", "input"}
             assert not threads and params["threadId"] == THREAD and tools is not None

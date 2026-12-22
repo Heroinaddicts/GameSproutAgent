@@ -9,22 +9,23 @@
 | 选择视图 | 查看内容 |
 | --- | --- |
 | 概览、字符串 | 文件格式、大小、SHA-256、可打印 ASCII 字符串 |
-| 导入、导出、节表 | PE 与 ELF 的导入导出和节表。节表还支持 Mach-O，多架构文件显示选中的切片 |
-| PE 资源、ELF 注记 | PE 资源目录或 ELF 的 GNU Build ID |
+| 节表、ELF 注记 | PE、ELF、Mach-O 节表或 ELF 的 GNU Build ID。多架构文件显示选中的切片 |
 | 程序集、类型、引用、字段、托管资源 | .NET 元数据与清单声明。结果不展示资源内容 |
 | .NET IL | 按方法查看指令，不生成中间文件 |
 | 公开 API 对比 | 两个 .NET 程序集公开类型名和方法签名的增删，保留同名重载次数。忽略程序集归属、字段、泛型约束和方法体 |
 | WebAssembly、压缩包目录 | WASM v1 核心模块的节目录或 ZIP 中央目录，不解压项目文件 |
 | 包与编译信息 | NuGet 标识、版本及依赖，VSIX 标识、版本及目标平台，或 Go 编译版本与架构 |
-| 可用视图、官方目录 | 前者列出 19 个内置视图（含两个目录），后者覆盖 REA 7.1.0 的 285 项工具，区分本地预览、会话指南、工程技能、仅索引和平台限制 |
+| 可用视图、官方目录 | 前者列出 16 个内置视图（含两个目录），后者覆盖 REA 7.1.0 的 285 项工具、19 个分组，区分本地预览、会话指南、工程技能、仅索引和平台限制 |
 
 Agent 使用同一个 `rea_inspect` 工具。用 `{"view":"catalog"}` 查可用视图，用 `{"view":"inventory","query":"managed"}` 查官方索引。索引名称不能作为命令或插件入口。升级运行时须同步核对官方目录摘要、解析器接口和样例。
 
-19 个内置视图按同一份快照投影，保留各自的名称筛选、翻页和信息隐藏规则。
+在 **官方目录** 中查找 PE 导入表、ELF 依赖清单、导出表与 PE 资源清单。它们统一使用 REA 的证据和分页。可按名称检索导入库、导出名、修饰名或 Unicode 资源名，无名称时可显示原生序号。声明标签限 160 个 UTF-16 单元，只允许字母、数字、组合标记及有限标点（含 `?`、`@`）。不显示疑似密钥、路径或长串。资源清单只展示声明和长度。
+
+内置视图按同一份快照投影，保留各自的名称筛选、翻页和信息隐藏规则。
 
 | 用途 | 取数方式 |
 | --- | --- |
-| 概览、节表、导入、导出、PE 资源、ELF 注记 | 使用 REA 格式识别、节和目录读取器，保留序号、延迟导入及资源声明。ELF 注记只展示 GNU Build ID |
+| 概览、节表、ELF 注记 | 使用 REA 格式识别、节和目录读取器。ELF 注记只读取 GNU Build ID，不展开其余私有注记 |
 | 字符串 | 使用 REA 的可打印 ASCII 解码，过滤敏感行、长串并按字面匹配 |
 | 程序集、引用、托管资源 | 直接从 REA 的 inspectManagedArtifactBytes 投影，省去逐表重新读取。不展示资源数据 |
 | 类型、字段、IL、公开 API 对比 | 共用 REA 的声明、归属、嵌套和解析预算。保留字段可见性、嵌套类型与重载次数。IL 按所选方法读取，字符串字面量只显示令牌 |
@@ -37,6 +38,14 @@ Agent 使用同一个 `rea_inspect` 工具。用 `{"view":"catalog"}` 查可用�
 如果想请 Agent 解读，点击 **插入草稿**。这一步只会把文件路径和分析要求追加到输入框，不会自动发送。检查并编辑草稿后，**主动发送可能产生模型费用**。
 
 REA 只对当前项目内可读的普通文件做只读静态分析，不运行目标文件。单文件上限为 32 MiB，不支持链接、受限路径及项目外文件。
+
+## 官方技能适用范围
+
+配套 npm 包的 `.codex-plugin/plugin.json` 指向 `./skills` 和 `.codex-plugin/mcp.json`。本版只有 `reverse-engineer-anything` 一个技能，`SKILL.md` 声明元数据版本 63、工具数 285。该数字描述整个上游目录。技能负责向模型提供操作建议，实际执行仍须具备相应服务、工具链和授权。
+
+这份指南可用于理解获授权的现有构建产物和静态对比。普通源码架构阅读不需要启用它。其默认 MCP 启动项通过程序名 `node` 启动插件脚本，且整份技能覆盖了本地预览以外的工作流。AgentApp 不自动安装或启用整个插件，也不会自动把整份说明加入模型上下文。
+
+预览使用 `rea_inspect` 的只读项目快照。会话仅通过内核原生 MCP 注册三项指南。工程技能使用经过部署校验的专用工具链。原生技能启停只影响相应技能是否参与会话，不改变项目范围、自动下载依赖或授权额外后端。
 
 ## 官方工具
 
@@ -83,12 +92,12 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 | .NET | 程序集特性 | `inventory_managed_features` | 查看类型特性与覆盖范围 |
 | .NET | 程序集成员对比 | `compare_managed_members` | 比较两份成员清单，统计声明变化 |
 | 原生文件 | UniFFI 接口 | `inspect_uniffi_library` | 查看公开接口命名空间及声明数量 |
-| 原生文件 | PE 导入表 | `inspect_pe_imports` | 依赖的库和导入名 |
-| 原生文件 | 导出表 | `inspect_native_exports` | 查看已发布的 PE、ELF 导出名 |
+| 原生文件 | PE 导入表 | `inspect_pe_imports` | 依赖库、延迟导入、按名称或序号导入的声明 |
+| 原生文件 | 导出表 | `inspect_native_exports` | 查看已发布的 PE、ELF 导出名与序号 |
 | 原生文件 | PE 资源清单 | `inspect_pe_resources` | 统计资源项，显示类型、语言和大小 |
 | 原生文件 | PE 证书目录 | `inspect_pe_certificates` | 核对证书表条目数量，不判定签名是否可信 |
 | 原生文件 | ELF 注记清单 | `inspect_elf_notes` | 查看注记数量和 GNU Build ID |
-| 原生文件 | ELF 依赖清单 | `inspect_elf_dependencies` | 查看 ELF 架构和动态库依赖 |
+| 原生文件 | ELF 依赖清单 | `inspect_elf_dependencies` | 查看 ELF 架构、依赖库和导入项 |
 | 原生文件 | DWARF 编译单元 | `inspect_dwarf_units` | 查看编译单元和调试节统计 |
 | 原生文件 | Rust 编译信息 | `inspect_rust_binary` | 检查是否声明 Rust 构建元数据 |
 | 原生文件 | Go 编译信息 | `inspect_go_binary` | Go 编译版本与包信息统计 |
@@ -212,6 +221,12 @@ JSON 仅作为数据在内存中传递。资料中的路径只是注释，宿主
 
 回执中 `provider=rea-mcp` 表示官方调用，`official_tool` 记录具体 ID。宿主核对服务版本和请求类型。文件分析核对 SHA-256，目录分析核对官方摘要与当前临时快照的关联，最终仅提取各项工具允许的字段。文件对比和程序集成员对比复用同一进程内的两份文件证据，核对证据关联与左右顺序。PNG 对比核对两张图片的摘要、顺序、尺寸和像素统计。工具的完整原始对象、绝对临时路径和诊断文本不会传给模型。输出是摘要，文件概览、签名清单和依赖数量不代表已验证程序行为或签名可信性。
 
+### 大结果与原生留存
+
+能用集合表达的详情直接请求 `inspect_analysis_view`。对于省略 `detail` 的调用，REA 可能返回完整证据，或返回 `summary` 和 `delivery`。摘要也超出原生预算时，只有当前操作返回的传输层资源限制、明确携带 `details.reported_limits.agent_budget` 且留存于本次服务内，才允许继续取页。普通分析失败、部分观察、外部文件引用和未留存结果均不能据此恢复。
+
+工作台与技能共用受限 MCP 客户端。客户端使用 REA 的预算结构定义和证据校验器，按固定的 `evidence-json` 视图取页，不保存页记录。每页最多 131,072 个 UTF-16 单元，完整证据最多 8 MiB。核对来源操作、父证据摘要、文件身份、页序、覆盖和累计字节后才投影允许展示的字段。不会重跑生产者、执行返回的任意指令或提高请求预算。工作台单次官方请求仍有 25 秒截止和 16 MiB 总回包上限。若提示输出受限，可改选精确集合或缩小输入范围。
+
 ## 对比两个 .NET 程序集
 
 在 **公开 API 对比** 中，红色减号表示旧版中移除的声明，绿色加号表示新版中新增的声明。名称筛选只影响列表，摘要统计整个比较结果。示例调用如下。
@@ -249,15 +264,20 @@ Agent 可通过同一个 `rea_inspect` 工具查询方法和读取指令。以�
 
 ## 安装与运行时位置
 
-适用于 Windows ARM64 和 x64，使用 Python 3.10 以上及系统自带的 `tar.exe`。从仓库根目录运行以下命令。
+Windows ARM64 和 x64 使用受控的 Python 3.11 或更高版本。默认离线。先在绝对缓存目录准备对应架构的 `node.exe` 和官方 `rea-agents-7.1.0.tgz`。从仓库根目录执行，示例中的解释器和缓存路径应替换为实际位置。
 
 ```powershell
-python -I -B AgentApp/Tools/REA/install.py
-python -I -B AgentApp/Tools/REA/install.py --verify
-python -I -B AgentApp/Tools/REA/check.py
+$python = 'C:/Program Files/Python315/python.exe'
+$arch = 'arm64'
+$packages = (Join-Path $PWD "build-tools/rea/$arch")
+$installer = 'AgentApp/Tools/REA/install.py'
+& $python -I -B -S $installer --arch $arch --packages $packages --check-packages
+& $python -I -B -S $installer --arch $arch --packages $packages --install
+& $python -I -B -S $installer --arch $arch --verify
+& $python -I -B -S AgentApp/Tools/REA/check.py --arch $arch
 ```
 
-首次安装从 [Node 官方发行目录](https://nodejs.org/dist/v24.22.3/SHASUMS256.txt) 下载对应架构的 Node 24.22.3，从 [npm 注册表](https://registry.npmjs.org/rea-agents/7.1.0) 获取 [REA](https://rea.tools/) 的 `rea-agents@7.1.0`。脚本固定 Node 的 SHA-256 和压缩包的 SHA-512。官方压缩包已包含 44 个直接运行依赖，验证后直接解包，跳过所有安装脚本和可选依赖，不需要 npm、npx、全局配置或 agent 注册。
+显式加 `--fetch` 才会从 [Node 官方发行目录](https://nodejs.org/dist/v24.22.3/SHASUMS256.txt) 和 [npm 注册表](https://registry.npmjs.org/rea-agents/7.1.0) 获取缺失的原件。Node 24.22.3 的 SHA-256、压缩包的 SHA-512、完整包及关键入口的摘要都来自 [ReaRuntime.def](../Skills/dotnet-engineering/scripts/ReaRuntime.def)。安装器使用标准库解包，不调用 npm 或安装脚本。若已有完整安装，可用 `--from-runtime <绝对路径>` 替代 `--packages`。安装器先验证来源，只复制独立 Node 和完整 REA 包，复核同卷暂存目录后一次发布。指定 `--root <绝对路径>` 可隔离安装和验收。
 
 默认安装在仓库的 `runtime/rea/` 下，Git 会忽略该目录。两个入口相对于仓库根目录的路径如下。
 
@@ -278,14 +298,14 @@ ctest --test-dir AgentApp/build -C Release -R '^Agent\.Tools\.Rea(Collections|Ma
 
 `Agent.Tools.ReaManaged` 用合成程序集和资料核对声明与重建记录，匹配结论由本机 REA 给出。`Agent.Tools.ReaCollections` 核对原生详情选择器、分页、精确匹配以及空集合与不可用状态。`Agent.Tools.Rea` 先核对缺包拒绝，再验证内置解析器和实际开放的官方目录。每组先执行手动预览，再通过线程注册的动态工具发送请求，按原请求 ID 校验成功和失败回执。范围包括未绑定线程、越界与链接拒绝、取消、摘要、双文件顺序、分页、缓存和临时目录清理。
 
-先通过 `--verify`，再运行 `check.py`。它调用 CLI 的 `--version`，随后复用 [ReaInspection.py](../../Tests/ReaInspection.py) 的无入口 PE 测试数据，与 [ReaInspect.h](../../Modules/ToolRunModule/ReaInspect.h) 采用相同的 Node 权限和 [rea_inspect.mjs](../../Modules/ToolRunModule/rea_inspect.mjs) 解析程序。只向标准输入传一行 JSON 和紧随其后的字节。子进程可读目录限于 REA 包，样本没有磁盘路径。测试不启动桌面、模型、MCP 服务或目标程序。
+独立 `check.py` 先核验安装树，复用 [ReaDelivery.py](../../Tests/ReaDelivery.py) 的无入口 PE 和合成程序集，以受限进程内 MCP 会话验证真实大结果、摘要未交付、错源、错页和缺页。该步骤只准读取 REA 包和两个临时文件。其余内置检查通过标准输入传递数据。测试不启动桌面、模型、网络服务或目标程序。
 
 | 视图 | 通过条件 |
 | --- | --- |
 | `overview` | `items` 包含测试数据的 SHA-256 |
 | `strings` | 忽略大小写筛选 `reafixture`，上限 1，仅返回 `ReaFixture one` 且 `truncated` 为真 |
-| `imports` | 包含 `fixture.dll!ExampleImport` |
-| `exports` | 包含 `ExampleExport` |
+| `inspect_pe_imports` | 包含 `fixture.dll!ExampleImport` |
+| `inspect_native_exports` | 包含 `ExampleExport`，大样本可按原始顺序逐页核对 2,048 项 |
 | `il` | 找到指定方法，核对常量、调用、分支目标、跨页指令和无方法体时的提示 |
 | .NET 元数据与对比 | 核对可见性、重载次数、资源清单和新增删除的声明 |
 | 文件结构 | 核对节表、资源目录、GNU Build ID、WASM 节和 ZIP 条目 |

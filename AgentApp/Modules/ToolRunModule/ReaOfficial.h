@@ -34,7 +34,7 @@ inline QString message(const QString& code) {
     if (code=="PROCESS_STOP_FAILED") return QStringLiteral("未能确认 REA 进程树已停止，已保留临时区。");
     if (code=="REA_START_FAILED") return QStringLiteral("无法启动配套的 REA 服务，请检查本地运行时。");
     if (code=="REA_TIMEOUT") return QStringLiteral("本地官方工具超过 25 秒，已停止。");
-    if (code=="REA_OUTPUT_LIMIT") return QStringLiteral("官方工具返回过大，已停止。可改用本地概览。");
+    if (code=="REA_OUTPUT_LIMIT") return QStringLiteral("官方结果超过交付限制或无法核验留存分页。完整证据上限 8 MiB，可改用分析详情选择集合。");
     if (code=="REA_INPUT_FAILED") return QStringLiteral("未能准备或传送文件快照。");
     if (code=="REA_PROCESS_FAILED") return QStringLiteral("本地 REA 服务提前退出，请检查文件大小和运行时。");
     if (code=="REA_INVALID_RESULT") return QStringLiteral("官方工具返回与请求、文件摘要或版本不符，未展示结果。");
@@ -169,7 +169,26 @@ inline QString inputTool(const QString& id,const QString& query) {
 // project file nor a caller can supply file access options or retained references.
 inline QJsonObject fileArguments(const QString& id,const QString& path) {
     QJsonObject args{{"path",path}};
-    if (id=="inspect_managed_artifact" || id=="inspect_managed_members" || id=="inventory_managed_features") {
+    if (id=="inspect_native_exports") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        args["max_entries"]=65536;
+        args["max_text_bytes"]=4*1024*1024;
+        args["max_structure_bytes"]=8*1024*1024;
+    } else if (id=="inspect_pe_imports") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        args["max_dlls"]=4096;
+        args["max_functions"]=65536;
+        args["max_text_bytes"]=4*1024*1024;
+    } else if (id=="inspect_elf_dependencies") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        args["max_needed"]=4096;
+        args["max_versions"]=16384;
+        args["max_imports"]=65536;
+    } else if (id=="inspect_pe_resources") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        args["max_entries"]=16384;
+        args["max_metadata_bytes"]=4*1024*1024;
+    } else if (id=="inspect_managed_artifact" || id=="inspect_managed_members" || id=="inventory_managed_features") {
         args["detail"]="summary";
         args["max_snapshot_bytes"]=ReaInput::MaxBytes;
         args["max_metadata_representation_bytes"]=16777216;
@@ -315,15 +334,18 @@ class Session final {
             return active() ? reply.object() : QJsonObject{};
         }
     }
-    QJsonObject invoke(const QString& id,const QJsonObject& arguments) {
+    QJsonObject invoke(const QString& id,const QJsonObject& arguments,const QString& retainedId={}) {
         if (!ReaViews::officialEntry(id) || (apkPin ? id!=apkOperation : needsApkCopy(id)))
             return fail("REA_INVALID_RESULT");
         if (!active()) return {};
-        const QJsonObject request{{"name",id},{"arguments",arguments}};
+        QJsonObject request{{"name",id},{"arguments",arguments}};
+        if (!retainedId.isEmpty()) request["retainedId"]=retainedId;
         const auto bytes=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
         if (child.write(bytes)!=bytes.size()) return fail("REA_INPUT_FAILED");
         const auto result=readResult();
         if (result["isError"].toBool()) {
+            if (result["retainedError"]=="limit") return fail("REA_OUTPUT_LIMIT");
+            if (result.contains("retainedError")) return fail("REA_INVALID_RESULT");
             const auto content=result["content"].toArray();
             if (content.isEmpty()) return fail("PARSE_FAILED");
             const auto text=content.at(0).toObject()["text"].toString();
@@ -424,7 +446,7 @@ public:
     }
     static ToolProcess::Budget projectionWindow() { return ToolProcess::Budget(RequestMs); }
     QJsonObject inspect(const QString& id,const QString& path,const QString& sha,bool retained=false,
-                        const QJsonArray& typeNames={}) {
+                        const QJsonArray& typeNames={},const QString& retainedId={}) {
         RequestPhase phase(*this);
         auto args=fileArguments(id,path);
         if (id=="inspect_managed_members" && !typeNames.isEmpty()) args["type_names"]=typeNames;
@@ -432,7 +454,8 @@ public:
             args.remove("view");
             args["detail"]="summary";
         }
-        const auto evidence=invoke(id,args);
+        const auto evidence=invoke(id,args,retainedId);
+        if (!retainedId.isEmpty() && evidence.value("evidence_id")!=retainedId) return fail("REA_INVALID_RESULT");
         const auto identity=evidence["subject"].toObject()["identity"].toObject();
         if (identity["kind"]!="file" || identity["sha256"]!=sha) return fail("REA_INVALID_RESULT");
         if (apkPin) {
@@ -454,12 +477,15 @@ public:
         return phase.complete() ? evidence : QJsonObject{};
     }
 
-    // The only source is this server's own verified summary. Never accept
+    // The only source is this server's own verified record or summary. Never accept
     // inline records, evidence files or references supplied by the client.
-    QJsonObject project(const QString& id,const QJsonObject& source,const QString& sha,
+    QJsonObject project(const QString& id,const QJsonObject& record,const QString& sha,
                         const QJsonObject& request,const QString& artifact,const QString& boundaries) {
         RequestPhase phase(*this);
-        const auto parent=source.value("parent_evidence_id").toString();
+        const auto source=record.value("normalized_result").toObject();
+        const auto parent=(record.value("operation")=="inspect_analysis_view" ? source.value("parent_evidence_id")
+                                                                             : record.value("evidence_id")).toString();
+        if (!Material::validId(parent)) return fail("REA_INVALID_RESULT");
         const QJsonObject reference{{"kind","retained-evidence"},{"evidence_id",parent}};
         const bool detail=id=="inspect_analysis_view";
         const auto* collection=detail ? selection(request.value("query").toString()) : nullptr;
@@ -481,7 +507,7 @@ public:
             identity.value("sha256")!=sha) return fail("REA_INVALID_RESULT");
         if (collection) {
             if (params.value("parent_evidence_id")!=parent || params.value("view")!=args.value("view") ||
-                data.value("parent_evidence_id")!=parent || data.value("parent_digest")!=source.value("parent_digest") ||
+                data.value("parent_evidence_id")!=parent || data.value("parent_digest")!=parent.mid(3) ||
                 data.value("parent_operation")!=collection->producer || data.value("kind")!=collection->kind ||
                 data.value("view")!=args.value("view") || data.value("artifact").toObject().value("sha256")!=sha)
                 return fail("REA_INVALID_RESULT");
@@ -753,11 +779,16 @@ struct Snapshot final {
     QJsonObject inspect(const QString& tool,bool summary,const QJsonArray& types,int index=0) {
         const auto name=QString::number(index)+tool;
         const auto found=sources.constFind(name);
+        QString retainedId;
         if (found!=sources.cend()) {
             reused=true;
-            return found.value();
+            if (summary || found.value().value("operation")==tool) return found.value();
+            // The typed collection was requested first. Ask only this same
+            // session for its complete authenticated parent, never rerun it.
+            retainedId=found.value().value("normalized_result").toObject().value("parent_evidence_id").toString();
+            if (!Material::validId(retainedId)) return {};
         }
-        const auto evidence=server->inspect(tool,paths.at(index),digests.at(index),summary,types);
+        const auto evidence=server->inspect(tool,paths.at(index),digests.at(index),summary,types,retainedId);
         if (!evidence.isEmpty()) sources.insert(name,evidence);
         return evidence;
     }
@@ -787,9 +818,9 @@ inline Reuse reusePolicy(const QString& id,const QString& query) {
     if (tool=="inspect_managed_artifact" || tool=="inspect_managed_members" ||
         tool=="inspect_managed_native_boundaries") return {Reuse::Managed,{}};
     if (id=="inspect_analysis_view") return {Reuse::Collection,tool};
-    // A direct summary may be the exact same producer as a collection. A
-    // full or differently scoped request must not stand in for that summary.
-    if (id==tool && fileArguments(id,{}).value("detail")=="summary") {
+    // A full result also names a retained parent. Native collections can
+    // follow that ID without a second execution of the file producer.
+    if (id==tool && !fileArguments(id,{}).contains("view")) {
         for (const auto& collection : ReaViews::collections())
             if (collection.producer==id) return {Reuse::Collection,tool};
     }
@@ -880,7 +911,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         return snapshot.project(entry,request,{std::move(rows),{},false});
     }
     const bool summary=retained || fileTool=="inspect_managed_members" || fileTool=="inspect_managed_artifact" ||
-                       policy.mode==Reuse::Collection;
+                       (policy.mode==Reuse::Collection && fileArguments(fileTool,{}).value("detail")=="summary");
     auto evidence=snapshot.inspect(fileTool,summary,types);
     if (evidence.isEmpty()) return {server.status(),{}};
     if (material) {
@@ -904,9 +935,10 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
                 return {"REA_INVALID_RESULT",{}};
             boundaries=native.value("evidence_id").toString();
         }
-        const auto result=server.project(id,source,digests.first(),request,artifact,boundaries);
+        const bool full=evidence.value("operation")==fileTool;
+        const auto result=server.project(id,evidence,digests.first(),request,artifact,boundaries);
         if (result.isEmpty()) return {server.status(),{}};
-        const auto summary=source.value("summary").toObject();
+        const auto summary=full ? source : source.value("summary").toObject();
         const auto coverage=summary.value("coverage").toObject();
         const bool partial=coverage.value("state")=="partial" || coverage.value("status")=="partial" ||
             summary.value("source_complete")==false || summary.value("metadata").toObject().value("status")=="partial";

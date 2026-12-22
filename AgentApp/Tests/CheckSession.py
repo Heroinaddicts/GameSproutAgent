@@ -1,4 +1,5 @@
 """Drive an isolated desktop through a disconnect and a full restart."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -6,26 +7,35 @@ import tempfile
 from DesktopFixture import arguments, project_id, run
 
 
+def recovery_path(root, thread="primary"):
+    key = hashlib.sha256(thread.encode("utf-8")).hexdigest()
+    return root / "profile" / f"input-recovery-{key}.json"
+
+
 def transfer_cases(args, root, peer):
-    path = root / "profile/steer-recovery.json"
+    path = recovery_path(root)
 
     def launch(phase):
         (root / "phase").write_text(phase, encoding="ascii")
         result = run(args, root, peer, env={"AGENT_SESSION_PASS": phase})
         assert b"Native session verified" in result.stdout
-        return json.loads(path.read_bytes())["items"]
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_bytes())
+        assert data["version"] == 1 and data["threadId"] == "primary"
+        return data["record"]
 
     assert not launch("transfer-changed")
     # The peer observes and validates the on-disk intent before it drops
     # either reply. Reuse those exact bytes as crash images on a cold boot.
     unknown = launch("transfer-delete")
-    assert unknown["primary"]["state"] == "unknown"
+    assert unknown["state"] == "unknown"
     withdrawn = launch("transfer-steer")
-    assert withdrawn["primary"]["state"] == "withdrawn"
-    assert withdrawn["primary"]["id"] != unknown["primary"]["id"]
+    assert withdrawn["state"] == "withdrawn"
+    assert withdrawn["id"] != unknown["id"]
     assert not launch("transfer-review")
     accepted = launch("transfer-accepted")
-    assert accepted["primary"]["state"] == "withdrawn"
+    assert accepted["state"] == "withdrawn"
     saved = path.read_bytes()
     assert not launch("transfer-review")
     path.write_bytes(saved)
@@ -34,15 +44,21 @@ def transfer_cases(args, root, peer):
     # One live reconnect and one cold launch from the same interrupted submission.
     assert not launch("transfer-direct")
     crash = (root / "direct-crash.json").read_bytes()
-    lost = json.loads(crash)["items"]["primary"]
+    lost = json.loads(crash)["record"]
     assert lost["state"] == "direct" and "queuedSubmissionId" not in lost
     assert lost["clientUserMessageId"] == (root / "last-direct-id").read_text(encoding="ascii")
     path.write_bytes(crash)
     assert not launch("transfer-direct-receipt")
-    submitted = launch("transfer-submit")["primary"]
+    submitted = launch("transfer-submit")
     assert submitted["state"] == "submission" and not {"turnId", "queuedSubmissionId"} & submitted.keys()
     assert submitted["clientUserMessageId"] == (root / "last-submit-id").read_text(encoding="ascii")
     crash = path.read_bytes()
+    wrong = json.loads(crash)
+    wrong["record"]["scope"] = hashlib.sha256(b"another-root").hexdigest()
+    path.write_text(json.dumps(wrong), encoding="utf-8")
+    before = path.read_bytes()
+    assert launch("transfer-scope") == wrong["record"] and path.read_bytes() == before
+    path.write_bytes(crash)
     assert not launch("transfer-submit-queued")
     path.write_bytes(crash)
     assert not launch("transfer-submit-receipt")
@@ -51,6 +67,7 @@ def transfer_cases(args, root, peer):
                if row["kind"].startswith("transfer-")]
     assert actions == [
         ("transfer-changed", "snapshot", 1), ("transfer-changed", "snapshot", 2),
+        ("transfer-changed", "snapshot", 3), ("transfer-changed", "snapshot", 4),
         ("transfer-delete", "snapshot", 1), ("transfer-delete", "snapshot", 2),
         ("transfer-delete", "thread/queue/delete", "unknown"),
         ("transfer-steer", "snapshot", 1), ("transfer-steer", "snapshot", 2),
@@ -99,26 +116,30 @@ def access_cases(args, root, peer):
     launch("access-corrupt")
     assert json.loads(path.read_bytes()) == corrupt
     path.write_bytes(saved)
-    recovery = root / "profile/steer-recovery.json"
-    for phase, damaged in (("access-unreadable", b'{"items":'),
-                           ("access-damaged", b'{"version":1,"items":{"primary":{"state":null}}}')):
+    recovery = recovery_path(root)
+    for phase, damaged in (("access-unreadable", b'{"record":'),
+                           ("access-damaged", b'{"version":1,"threadId":"primary","record":{"state":null}}')):
         recovery.write_bytes(damaged)
         launch(phase)
         assert recovery.read_bytes() == damaged
-    other = {"elsewhere": {"state": None, "input": "unreadable"}}
-    recovery.write_text(json.dumps({"version": 1, "items": other}), encoding="utf-8")
+    recovery.unlink()
+    damaged = recovery_path(root, "elsewhere")
+    damaged.write_bytes(b'{"record":')
     launch("access-stop")
-    assert json.loads(recovery.read_bytes())["items"] == other
+    assert damaged.read_bytes() == b'{"record":' and not recovery.exists()
     assert json.loads(path.read_bytes())["stoppedTurns"] == {"primary": "halt"}
     launch("access-stop-unverified")
     launch("access-stop-resume")
     assert "stoppedTurns" not in json.loads(path.read_bytes())
-    recovery.unlink()
+    assert damaged.read_bytes() == b'{"record":'
+    damaged.unlink()
     launch("access-downgrade")
     assert json.loads(path.read_bytes())["readOnly"] == ["primary"]
     path.write_bytes(saved)
     launch("access-cold")
     assert "fullAccess" not in json.loads(path.read_bytes())
+    launch("access-reviewer")
+    launch("access-plan")
     launch("access-rejected")
     assert "fullAccess" not in json.loads(path.read_bytes())
     launch("access-no-event")
@@ -141,6 +162,10 @@ def access_cases(args, root, peer):
         ("access-cold", "thread/queue/add", "danger-full-access"),
         ("access-cold", "thread/settings/update", "read-only"),
         ("access-cold", "thread/settings/update", "replacement"),
+        ("access-reviewer", "thread/resume", "read-only"),
+        ("access-reviewer", "thread/settings/update", "danger-full-access"),
+        ("access-plan", "thread/resume", "read-only"),
+        ("access-plan", "thread/settings/update", "read-only"),
         ("access-rejected", "thread/resume", "read-only"),
         ("access-rejected", "thread/settings/update", "danger-full-access"),
         ("access-no-event", "thread/resume", "read-only"),
@@ -244,6 +269,11 @@ def check(args, root):
         assert resumes == expected, resumes
         assert methods.count("thread/start") == 1 and "turn/start" not in methods and methods.count("thread/queue/add") == 6, methods
         assert methods.count("turn/interrupt") == 1
+        assert [m for m in methods if m in ("thread/queue/update", "thread/queue/reorder")] == [
+            "thread/queue/update", "thread/queue/reorder", "thread/queue/update"]
+        edits = [r for r in calls if r["kind"] == "queue-edit"]
+        assert [r["text"] for r in edits] == ["  amended  ", "adjust-t2"]
+        assert edits[0]["client"] == edits[1]["client"]
         assert methods.count("thread/items/read") == (1 if phase == "fresh" else 3)
         permissions = ["readOnly", "readOnly", "workspaceWrite", "dangerFullAccess", "readOnly"]
         if phase == "restore":

@@ -66,16 +66,21 @@ void SessionModule::Disconnected(const QString& message) {
     requests_ = skills_ = {};
     for (auto& thread : threads_) {
         thread.activity.clear();
+        thread.readState = thread.modelReroute = {};
+        thread.readStamp = thread.readPending = 0;
+        thread.reviewer.clear();
         thread.nameUpdated = false;
         thread.activeTurn.clear();
         thread.interrupting.clear();
         thread.status = "notLoaded";
         thread.activeFlags = {};
         thread.queued = {};
-        thread.queueReady = false;
+        thread.queueReady = thread.queueLoading = false;
         thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
     }
+    for (const auto& change : queueChanges_.values())
+        FinishQueueChange(change, QStringLiteral("连接中断，请核对原生待发队列，未重复提交。"));
     for (const auto& op : steering_.values()) {
         if (op->recorded) FinishSteer(op, {});
         else if (op->submission()) FinishSteer(op, QStringLiteral("连接中断，请核对队列和会话。"),
@@ -101,6 +106,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
         if (!stoppedTurns_.take(id).isUndefined()) SavePreferences();
         if (it->interrupting != turnId) it->interrupting.clear();
         it->activity.event("turn/started", {{"turn", turn}});
+        if (it->activeTurn != turnId) it->modelReroute = {};
         it->activeTurn = turnId;
         it->status = "active";
         for (const auto& entry : turn["items"].toArray()) {
@@ -189,6 +195,7 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         live_.remove(id);
         patches_.remove(id);
     }
+    if (method == "thread/readState/changed") return ReadStateChanged(id, params["readState"].toObject());
     if (method == "thread/settings/updated") return SettingsUpdated(id, params["threadSettings"].toObject());
     if (method == "item/started" || method == "item/completed") {
         const auto item = params["item"].toObject();
@@ -238,7 +245,13 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         if (method == "item/fileChange/patchUpdated" || method == "item/started") Notify();
         return;
     }
-    if (method == "thread/status/changed") {
+    if (method == "model/rerouted") {
+        if (it->activeTurn.isEmpty() || params["turnId"] != it->activeTurn
+            || params["fromModel"].toString().isEmpty() || params["toModel"].toString().isEmpty()
+            || params["reason"].toString().isEmpty()) return;
+        it->modelReroute = {{"threadId", id}, {"turnId", it->activeTurn}, {"fromModel", params["fromModel"]},
+                            {"toModel", params["toModel"]}, {"reason", params["reason"]}};
+    } else if (method == "thread/status/changed") {
         it->setStatus(params["status"].toObject());
     } else if (method == "thread/queue/changed") {
         if (!it->child) ReadQueue(id);
@@ -252,6 +265,8 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->activeTurn.clear();
         it->interrupting.clear();
         it->fresh = false;
+        it->modelReroute = {};
+        it->reviewer.clear();
         it->direct = false;
         it->posting = false;
         it->status = "notLoaded";

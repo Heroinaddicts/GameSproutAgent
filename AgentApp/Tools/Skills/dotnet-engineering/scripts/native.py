@@ -1,7 +1,7 @@
 """Prepare REA records for selected P/Invoke declarations of an authorized Windows DLL."""
 import argparse
 import ctypes
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import importlib.util
 import json
 import os
@@ -78,12 +78,10 @@ def encode(value):
 
 
 def service_for(package, node, tools, files, home):
-    if node != package.parents[2] / "rea-windows/node.exe":
+    if node != package.parents[2] / backend.PINS["BackendPath"] / backend.PINS["WindowsNode"]:
         raise Refused("Expected the packaged Windows Node runtime")
     backend.check_directory(node.parent)
-    with backend.checked_file(node) as stream:
-        if file_digest(stream, "sha256").hexdigest() != dotnet.NODE_HASHES["amd64"]:
-            raise Refused("Restore the verified Windows Node runtime")
+    backend.check_node(node, "x64")
     java = tools / "jdk"
     env = dotnet.inspection_environment(str(home))
     env.update(TMPDIR=str(home), SystemDrive=dotnet.WINDOWS.drive,
@@ -274,7 +272,7 @@ def main():
         worker = sibling("batch")
         plan = worker.inputs(sys.modules[__name__], args)
     _, package = dotnet.rea_runtime()
-    installed = package.parents[2] / "rea-windows"
+    installed = package.parents[2] / backend.PINS["BackendPath"]
     if installed.is_relative_to(dotnet.ROOT) or dotnet.ROOT.is_relative_to(installed):
         raise Refused("The Windows backend must be outside the project")
     if args.action == "probe":

@@ -14,6 +14,12 @@
 #endif
 
 namespace ReaRuntime {
+namespace Pins {
+#define REA_PIN(name, value) inline constexpr char name[]=value;
+#include "../../Tools/Skills/dotnet-engineering/scripts/ReaRuntime.def"
+#undef REA_PIN
+} // namespace Pins
+
 inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFileAccess::DriveBinding* drive = nullptr) {
     if (!ProjectFileAccess::openedWithin(root,file,drive)) return false;
 #ifdef Q_OS_WIN
@@ -54,7 +60,7 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
     if (root.isEmpty()) {
         QDir dir(QCoreApplication::applicationDirPath());
         do {
-            const auto candidate = dir.filePath("runtime/rea");
+            const auto candidate = dir.filePath(Pins::RuntimePath);
             if (!insideProject(project,candidate) && QFileInfo(candidate).isDir()) { root=candidate; break; }
         } while (dir.cdUp());
     }
@@ -81,7 +87,7 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
     if (insideProject(project,root) || QFileInfo(root).canonicalFilePath()!=root || ProjectFileAccess::isLink(QFileInfo(root)))
         return {};
 #ifdef Q_OS_WIN
-    const auto node = ProjectFileAccess::resolve(root,"node.exe");
+    const auto node = ProjectFileAccess::resolve(root,Pins::WindowsNode);
 #elif defined(Q_OS_MACOS)
     const auto node = bundled ? ProjectFileAccess::resolve(resources,"node/bin/node")
                               : ProjectFileAccess::resolve(root,"node");
@@ -90,21 +96,36 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
 #else
     const auto node = ProjectFileAccess::resolve(root,"node");
 #endif
-    const auto package = ProjectFileAccess::resolve(root,"node_modules/rea-agents");
+    const auto package = ProjectFileAccess::resolve(root,Pins::PackagePath);
     if (node.isEmpty() || !QFileInfo(node).isFile() || !QFileInfo(node).isExecutable() ||
         package.isEmpty() || insideProject(package,project)) return {};
     QFile executable(node);
     if (!executable.open(QIODevice::ReadOnly) || executable.size() <= 0 ||
         !ordinaryFile(QFileInfo(node).absolutePath(),executable)) return {};
-    QFile script(ProjectFileAccess::resolve(package,"scripts/rea.mjs"));
-    if (!script.open(QIODevice::ReadOnly) || !ordinaryFile(package,script) || script.size()>1024*1024 ||
-        QCryptographicHash::hash(script.read(1024*1024),QCryptographicHash::Sha256).toHex()!=
-            "bb35930aaac6a885f9c7dd94fcff7b54d9c3ec720bcb74da9da94682e2604e67") return {};
-    QFile metadata(ProjectFileAccess::resolve(package,"package.json"));
-    if (!metadata.open(QIODevice::ReadOnly) || !ordinaryFile(package,metadata)
-        || metadata.size()>1024*1024) return {};
-    const auto info = QJsonDocument::fromJson(metadata.read(1024*1024)).object();
-    if (info["name"]!="rea-agents" || info["version"]!="7.1.0") return {};
+#ifdef Q_OS_WIN
+#if defined(Q_PROCESSOR_ARM_64)
+    constexpr auto expected=Pins::NodeArm64;
+#elif defined(Q_PROCESSOR_X86_64)
+    constexpr auto expected=Pins::NodeX64;
+#else
+    constexpr auto expected="";
+#endif
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    if (executable.size()>128*1024*1024 || !digest.addData(&executable) || digest.result().toHex()!=expected)
+        return {};
+#endif
+    // The installer authenticates every bundled dependency. Check the actual
+    // launch and SDK entry points here, including for inventory-only requests.
+    const auto pinned=[&](const QString& relative,const char* expectedDigest) {
+        QFile file(ProjectFileAccess::resolve(package,relative));
+        if (!file.open(QIODevice::ReadOnly) || !ordinaryFile(package,file) || file.size()>1024*1024) return false;
+        const auto bytes=file.read(1024*1024);
+        return bytes.size()==file.size() && QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()==expectedDigest;
+    };
+    if (!pinned(Pins::Script,Pins::ScriptSha256) || !pinned("package.json",Pins::MetadataSha256) ||
+        !pinned("dist/mcp/main.js",Pins::McpSha256) ||
+        !pinned("node_modules/@modelcontextprotocol/client/dist/index.mjs",Pins::ClientSha256) ||
+        !pinned("node_modules/@modelcontextprotocol/server/dist/stdio.mjs",Pins::ServerSha256)) return {};
     return {node,package};
 }
 
@@ -119,17 +140,16 @@ inline Runtime runtime(const QString& project) {
 // serving even a cached page from the official provider.
 inline QJsonObject verifiedCatalog(const Runtime& engine) {
     if (engine.node.isEmpty() || engine.package.isEmpty()) return {};
-    QFile file(ProjectFileAccess::resolve(engine.package,"dist/mcp-catalog.json"));
+    QFile file(ProjectFileAccess::resolve(engine.package,Pins::Catalog));
     if (!file.open(QIODevice::ReadOnly) || !ordinaryFile(engine.package,file) || file.size()>4*1024*1024)
         return {};
     const auto bytes = file.read(4*1024*1024);
-    if (QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()!=
-            "2341038f9d9884307d16fbe2744d62cf9e5aab1ef91a278a237303e6d5d24769") return {};
+    if (QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()!=Pins::CatalogSha256) return {};
     const auto source = QJsonDocument::fromJson(bytes).object();
     const auto tools = source["tools"].toArray();
     const auto families = source["toolFamilies"].toObject();
     const auto counts = source["identity"].toObject()["counts"].toObject();
-    if (source["info"].toObject()["version"]!="7.1.0" || tools.isEmpty() ||
+    if (source["info"].toObject()["version"]!=Pins::Version || tools.isEmpty() ||
         tools.size()!=counts["mcp_tools"].toInt() || families.size()!=tools.size()) return {};
     return source;
 }

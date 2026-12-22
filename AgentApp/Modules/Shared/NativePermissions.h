@@ -12,16 +12,25 @@ enum class Access { Read, Workspace, Full };
 
 struct Policy {
     const char* mode;
+    const char* profile;
     const char* type;
     const char* approval;
     Access access;
 };
 
 inline constexpr Policy policies[] = {
-    {"read-only", "readOnly", "on-request", Access::Read},
-    {"workspace-write", "workspaceWrite", "on-request", Access::Workspace},
-    {"danger-full-access", "dangerFullAccess", "never", Access::Full}
+    {"read-only", ":read-only", "readOnly", "on-request", Access::Read},
+    {"workspace-write", ":workspace", "workspaceWrite", "on-request", Access::Workspace},
+    {"danger-full-access", ":danger-full-access", "dangerFullAccess", "never", Access::Full}
 };
+
+// An allowed custom profile may impose constraints that have no matching
+// desktop permission. Keep it visible without offering a broader substitute.
+inline QString profilePermission(const QString& id) {
+    for (const auto& row : policies)
+        if (id == row.profile) return QString::fromLatin1(row.mode);
+    return {};
+}
 
 inline const Policy* policy(const QString& permission) {
     for (const auto& row : policies)
@@ -87,8 +96,19 @@ inline QString effective(const QJsonObject& sandbox, const QJsonValue& approval,
     return {};
 }
 
+// Routing is a native policy decision. A model can require AutoReview;
+// neither reviewer changes the sandbox or enables prompts under Never.
+inline bool knownReviewer(const QJsonObject& settings) {
+    return settings["approvalsReviewer"] == "user" || settings["approvalsReviewer"] == "auto_review";
+}
+
+inline QString effectivePermission(const QJsonObject& result, const QString& cwd) {
+    if (!knownReviewer(result)) return {};
+    return effective(result["sandbox"].toObject(), result["approvalPolicy"], cwd);
+}
+
 inline QString nativePermission(const QJsonObject& settings, const QString& cwd) {
-    if (!sameDirectory(settings["cwd"].toString(), cwd)) return {};
+    if (!knownReviewer(settings) || !sameDirectory(settings["cwd"].toString(), cwd)) return {};
     return effective(settings["sandboxPolicy"].toObject(), settings["approvalPolicy"], cwd);
 }
 
@@ -96,7 +116,7 @@ inline QString nativePermission(const QJsonObject& settings, const QString& cwd)
 // infer permission to send from eligibility to request that change.
 inline bool canRestrict(const QString& selected, const QJsonObject& result) {
     const auto* target = policy(selected);
-    if (!target || target->access == Access::Full ||
+    if (!target || target->access == Access::Full || !knownReviewer(result) ||
         result["thread"].toObject()["status"].toObject()["type"] != "idle" ||
         (result["approvalPolicy"] != "on-request" && result["approvalPolicy"] != "never")) return false;
     const auto actual = result["sandbox"].toObject();

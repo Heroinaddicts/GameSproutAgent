@@ -3,7 +3,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMap>
-#include <QPair>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
@@ -44,8 +43,7 @@ public:
                 const auto step = value.toObject();
                 const auto key = QStringLiteral("plan:%1").arg(++index);
                 const auto text = preview(step.value("step").toString());
-                if (step.value("status") == "completed") completedSteps_.insert({index,text});
-                else if (step.value("status") == "inProgress" && !completedSteps_.contains({index,text}))
+                if (step.value("status") == "inProgress")
                     plan_.append(row(key,"plan",QStringLiteral("执行计划步骤"),text));
             }
             publish(params.value("explanation").toString());
@@ -88,7 +86,6 @@ private:
     QString turn_, progress_, streamId_, stream_;
     bool liveProgress_ = false;
     QSet<QString> ended_, finished_, finalAnswers_;
-    QSet<QPair<int,QString>> completedSteps_;
     QMap<QString,QJsonObject> actions_;
     QJsonArray plan_;
 
@@ -97,7 +94,6 @@ private:
         actions_.clear();
         plan_ = {};
         finished_.clear();
-        completedSteps_.clear();
         finalAnswers_.clear();
         streamId_.clear();
         stream_.clear();

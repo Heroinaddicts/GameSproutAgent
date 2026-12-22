@@ -1,10 +1,12 @@
 """Offline smoke test of the packaged REA parsers using the desktop test's inert PE."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 APP = Path(__file__).resolve().parents[2]
@@ -14,25 +16,36 @@ from ReaInspection import IL_PAGES, MARKER, managed_sample, sample, verify_il
 from ReaManagedChecks import check_rea_managed
 from ReaFormatChecks import check_rea_formats
 from ReaPackageChecks import check_rea_packages
+import ReaDelivery
+sys.path.insert(0, str(APP / "Tools/REA"))
+import install
 
 
-def main(node=None):
-    runtime = APP.parent / "runtime" / "rea"
-    node = node or runtime / "node.exe"
-    package = runtime / "node_modules" / "rea-agents"
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--root", type=Path, default=install.ROOT)
+    parser.add_argument("--arch", required=True, choices=("arm64", "x64"))
+    parser.add_argument("--scratch", type=Path, default=APP.parent / "build-tools/rea-check")
+    args = parser.parse_args()
+    node, package = install.backend.verify_runtime(args.root, args.arch)
+    if args.scratch.is_relative_to(args.root):
+        parser.error("keep the scratch directory outside the verified runtime")
+    install.prepare(args.scratch, create=True)
+    with tempfile.TemporaryDirectory(dir=args.scratch) as work:
+        ReaDelivery.check(args.root, Path(work))
     scripts = APP / "Modules/ToolRunModule"
     base = (scripts / "rea_inspect.mjs").read_text(encoding="utf-8")
     env = {"PATH": str(node.parent), "SystemRoot": os.environ["SystemRoot"]}
     flags = ["--permission", f"--allow-fs-read={package}", "--no-addons", "--no-global-search-paths",
              "--disallow-code-generation-from-strings", "--max-old-space-size=192"]
-    version = subprocess.check_output([node, *flags, "scripts/rea.mjs", "--version"], cwd=package,
+    version = subprocess.check_output([node, *flags, install.PINS["Script"], "--version"], cwd=package,
                                       env=env, timeout=15).decode().strip()
-    if version != "7.1.0":
+    if version != install.PINS["Version"]:
         raise AssertionError(f"Unexpected REA CLI version: {version}")
 
     def inspect(data, view, other=None, *, query="", limit=16, **options):
         runner = base
-        if view not in ("overview", "imports", "exports", "strings"):
+        if view not in ("overview", "strings"):
             selector = ("il" if view == "il" else "managed" if view in
                         ("assembly","types","fields","references","resources","compare") else "packages" if view == "packages" else "formats")
             runner = (scripts / f"rea_{selector}.mjs").read_text(encoding="utf-8") + "\n" + base
@@ -48,20 +61,15 @@ def main(node=None):
     check_rea_formats(inspect)
     check_rea_packages(inspect)
     fixture = sample()
-    for view, expected in (("overview", hashlib.sha256(fixture).hexdigest()),
-                           ("imports", "fixture.dll!ExampleImport"), ("exports", "ExampleExport")):
-        reply = inspect(fixture, view)
-        if reply.get("ok") is not True or not any(expected in item for item in reply["items"]):
-            raise AssertionError((view, reply))
-        print(view, "OK", expected)
+    reply = inspect(fixture, "overview")
+    expected = hashlib.sha256(fixture).hexdigest()
+    if reply.get("ok") is not True or not any(expected in item for item in reply["items"]):
+        raise AssertionError(("overview", reply))
+    print("overview OK", expected)
     strings = inspect(fixture, "strings", query=MARKER.lower(), limit=1)
     if strings.get("ok") is not True or strings["items"] != [MARKER + " one"] or not strings["truncated"]:
         raise AssertionError(strings)
     print("strings OK, filtered and truncated")
-    failure = inspect(b"plain text", "imports")
-    if failure.get("ok") is not False or failure.get("code") != "UNSUPPORTED_FORMAT":
-        raise AssertionError(failure)
-    print("Unsupported import format correctly rejected")
     managed = managed_sample()
     pages = {label: inspect(managed, "il", **options) for label, options in IL_PAGES.items()}
     verify_il(pages)

@@ -7,8 +7,9 @@ AgentApp 是 Qt Widgets 桌面程序。GameSproutEditor 的 `IDEWindow` 提供�
 从仓库根目录运行 Python 3 生成器。无参数时可交互选择类型和名称。
 
 ```powershell
-python AgentApp/CreateComponent.py Module Session
-python AgentApp/CreateComponent.py View SessionPanel
+$python = 'C:\Program Files\Python315\python.exe'
+& $python -I -B AgentApp/CreateComponent.py Module Session
+& $python -I -B AgentApp/CreateComponent.py View SessionPanel
 ```
 
 | 类别 | 实现 | 供其他插件引用的接口 | 部署位置 |
@@ -33,27 +34,21 @@ Module/Session                  View/SessionPanel
 
 `Header.h` 是组件私有的依赖入口，跨组件引用公共头 `I<名称>.h`。CMake 按磁盘目录生成 Visual Studio 文件筛选器，组件根目录中的文件直接出现在工程节点下。新增 C++ 源码、头文件和 View 的 `.ui`、`.qrc`、`.qss`、`Assets/` 资源在下一次构建时自动纳入工程。诸如 `Panels/` 的子目录会保留原有层级。主工程显示本组件的公共接口，独立配置组件时可浏览同类组件的公共头。Qt 生成文件及 CMake 规则由生成器管理。[组件 CMake 实现](../AgentApp/CMake/AgentPlugins.cmake)
 
-下面的 PowerShell 命令使用已验证的 Windows ARM64、Visual Studio 2026 和 Qt 6 Widgets 工具链。安装 C++ ARM64 构建工具、Windows SDK 和支持该生成器的 CMake。首次构建先初始化 Foundation 子模块。Release SDK 存放在 `Foundation/Bin`，Debug SDK 存放在 `Foundation/Bin/Debug`，对应的 `FoundationUtils.lib` 分别位于各自 SDK 的 `Utils/release` 和 `Utils/debug` 子目录。两个配置共用 vcpkg 依赖目录。
+先按[Windows 准备说明](../README.md)选定可信来源和目标架构。以下命令复用该页离线示例中的 `$offline` 参数表，准备同一解决方案的 Release 和 Debug SDK。Foundation 与 AgentApp 共用选定的 VS、Windows SDK 和目标架构。默认 Release SDK 位于 `AgentApp/build/_foundation/sdk`，Debug SDK 位于其 `Debug` 子目录。两个配置下的 `FoundationUtils.lib` 分别在对应 SDK 的 `Utils/release` 和 `Utils/debug` 中。
 
 ```powershell
-git submodule update --init -- Foundation
-$sdkRoot = Join-Path $PWD 'Foundation/Bin'
-$depsDir = Join-Path $PWD 'build-tools/agent-foundation/deps'
-cmake -S Foundation -B build-tools/agent-foundation/obj-release -G "Visual Studio 18 2026" -A ARM64 "-DFOUNDATION_BIN_DIR:PATH=$sdkRoot" "-DFOUNDATION_DEPS_DIR:PATH=$depsDir"
-cmake --build build-tools/agent-foundation/obj-release --config Release --target Foundation --parallel
-cmake -S Foundation -B build-tools/agent-foundation/obj-debug -G "Visual Studio 18 2026" -A ARM64 "-DFOUNDATION_BIN_DIR:PATH=$sdkRoot/Debug" "-DFOUNDATION_DEPS_DIR:PATH=$depsDir"
-cmake --build build-tools/agent-foundation/obj-debug --config Debug --target Foundation --parallel
+.\Setup.ps1 -Mode Prepare -WithDebugSDK @offline
+if ($LASTEXITCODE) { throw '准备依赖失败' }
+$cmake = 'C:\Program Files\CMake\bin\cmake.exe'
+$ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
+$build = (Resolve-Path -LiteralPath 'AgentApp/build').Path
+& $cmake --build $build --config Release --parallel
+if ($LASTEXITCODE) { throw 'Release 构建失败' }
+& $ctest --test-dir $build -C Release --no-tests=error --output-on-failure -R '^Agent[.]FoundationLifecycle$'
+if ($LASTEXITCODE) { throw '宿主生命周期验证失败' }
 ```
 
-生成一次 AgentApp 解决方案后，可以在 Visual Studio 中切换配置。先将 `$qtPrefix` 改为本机包含 `lib/cmake/Qt6/Qt6Config.cmake` 的 ARM64 Qt 安装目录。以下命令验证 Debug，将 `Debug` 换成 `Release` 即可验证发布构建。复用其他位置的 SDK 时，用 `FOUNDATION_BIN_DIR` 指定基础 SDK 目录，用 `AGENTAPP_FOUNDATION_DEBUG_BIN_DIR` 指定独立 Debug SDK。两个参数适用于宿主和独立插件。
-
-```powershell
-$qtPrefix = 'C:/Qt/6.12.1/msvc2022_arm64'
-cmake -S AgentApp -B AgentApp/build/arm64 -G "Visual Studio 18 2026" -A ARM64 "-DCMAKE_PREFIX_PATH:PATH=$qtPrefix"
-cmake --build AgentApp/build/arm64 --config Debug --parallel
-ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
-.\AgentApp\build\arm64\bin\Debug\AgentApp.exe --smoke-test
-```
+这里的 CTest 项以离屏模式启动独立的 `AgentAppTestHost --smoke-test`，使用隔离数据目录。正式 `AgentApp` 不接受测试开关，发布包也不包含测试宿主。生命周期检查只是专项测试，发布仍需完整 Release 验收。
 
 单独配置组件时，以其目录作为 `cmake -S` 的源目录。可将 `-DAGENTAPP_BIN_DIR=<目标 exe 的实际目录>` 指到已有的同配置宿主，产物会写入相应的 `Logic` 子目录。调试与发布组件分别部署，避免不同运行库和 C++ ABI 混用。
 
@@ -67,11 +62,9 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **30**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **34**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
 
-版本 30 将运行中输入改为带技能的排队请求，通过队列项 ID 引导当前回合，并在引导未确认时向工作台返回可取回的输入。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
-
-版本 25 在 `CollaborationRequest` 增加任务状态和已同步规格版本。`ICollaborationModule::Create` 根据原始需求和分工内容自动匹配规则，`AdvanceWorkflow` 推进经身份与修订核对的步骤。直接处理用户请求时使用 `ISessionWorkflow`，界面通过 `SessionProgress` 读取摘要。通知编号为 0 表示会话任务状态更新，不触发派单与工单列表刷新。`IWorkflowJournal` 只由宿主记录真实工具结果，不能向模型开放自填构建回执的入口。具体约束见[原生开发流程](AgentApp原生开发流程.md)。
+版本 34 的 [ISessionModule](../AgentApp/Modules/Interface/ISessionModule.h) 支持原生排队、当前回合引导、已确认的历史操作和受限的原生界面操作。结果不确定的输入保留给用户核对，插件不得自动重发。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
 
 | 时点 | 组件要做的事 |
 |---|---|

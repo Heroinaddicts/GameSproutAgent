@@ -48,17 +48,6 @@ async function formatView(data, request, artifact, format, add, slice) {
             }
             return { summary: label + " · " + image.bits + " 位 · " + image.sections.length + " 个节" };
         }
-        if (view === "pe_resources" && format === "pe") {
-            const { parsePeResourcesFromSource } = await import("./dist/domain/pe/peResourceInventory.js");
-            const { resources } = await parsePeResourcesFromSource(bufferByteSource(data), artifact,
-                { max_entries: 16384, max_metadata_bytes: structureBytes });
-            const identity = field => field.kind === "id" ? "#" + field.id : name(field.name);
-            for (const row of resources) {
-                if (!add("type=" + identity(row.type) + " · name=" + identity(row.name) +
-                    " · lang=" + identity(row.language) + " · " + row.payload.location.bytes + " bytes")) break;
-            }
-            return { summary: "PE · " + resources.length + " 个资源条目" };
-        }
         if (view === "elf_notes" && format === "elf") {
             // Use the build-ID reader alone. Other notes can contain private
             // process state and are never projected into the result.

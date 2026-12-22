@@ -33,6 +33,9 @@ STEER = "additional-control-input"
 REMOVED = "withdrawn-control-input"
 QUEUED = "deferred-control-input"
 PROBE = "call-control-preview"
+TERMINAL_INPUT = "isolated-background-terminals"
+SLEEP = "Start-Sleep -Seconds 30" if os.name == "nt" else "/bin/sleep 30"
+TERMINAL_CALLS = ("call-sleep-first", "call-sleep-second")
 TOOL = {"type": "function", "name": "rea_inspect", "description": "Inspect a local test fixture",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                         "required": ["path"], "additionalProperties": False}}
@@ -119,6 +122,13 @@ class Responses(BaseHTTPRequestHandler):
                 key = item["call_id"]
                 assert key not in outputs, "duplicated tool output"
                 outputs[key] = item["output"]
+        if TERMINAL_INPUT in text:
+            assert {"exec_command", "write_stdin"} <= {t.get("name") for t in body["tools"]}
+            assert list(outputs) == list(TERMINAL_CALLS[:len(outputs)])
+            if len(outputs) == len(TERMINAL_CALLS):
+                return "terminals-running", answer("terminal-reply")
+            identity = TERMINAL_CALLS[len(outputs)]
+            return identity, call(identity, "exec_command", {"cmd": SLEEP, "login": False, "yield_time_ms": 250})
         if ACTIVE in text:
             assert REMOVED not in text, "deleted queue input reached the provider"
             if STEER not in text:
@@ -301,6 +311,7 @@ def thread_options(peer, work):
 def confirm(reply, options):
     for field in ("model", "modelProvider", "approvalPolicy"):
         assert reply[field] == options[field], f"unexpected {field}"
+    assert reply["approvalsReviewer"] == "user"
     policy = reply["sandbox"]
     assert policy["type"] == "readOnly" and not policy["networkAccess"]
     assert Path(reply["cwd"]).samefile(options["cwd"])
@@ -413,12 +424,14 @@ def verify(exe, root, peer):
                                and m["params"]["threadId"] == parent)
         assert renamed["params"]["threadName"] == title
         assert server.request("thread/read", threadId=parent, includeTurns=False)["thread"]["name"] == title
+        saved_state = check_read_state(server, parent)
     steps = peer.steps.copy()
     assert [s for s in steps if s != "wait"] == [
         "inspect", "spawn", "child-inspect", "child-request", "child", "parent"], steps
     # Start a new process. Neither the child id nor its history is injected on resume.
     with native(exe, home, peer) as server:
         listed = list(server.pages("thread/list", **listing))
+        assert server.request("thread/read", threadId=parent, includeTurns=False)["readState"] == saved_state
         tree = server.request("thread/list", ancestorThreadId=parent, limit=100, sortKey="updated_at")
         assert tree["nextCursor"] is None
         descendants = tree["data"]
@@ -443,6 +456,7 @@ def verify(exe, root, peer):
         assert head["id"] == turn and head["itemsView"] == "notLoaded" and not head["items"]
         restored, items = history(server, parent)
         assert restored == turn and any(i["type"] == "agentMessage" and i["text"] == PARENT_REPLY for i in items)
+        check_search(server, parent, turn, items)
         activity, = [item for item in items if item["type"] == "subAgentActivity" and item["id"] == SPAWN]
         assert activity["agentThreadId"] == child
         child_info = server.request("thread/read", threadId=child, includeTurns=False)["thread"]
@@ -484,6 +498,79 @@ def notification(server, start, method, thread):
     return server.until(method, matches)["params"]
 
 
+def check_read_state(server, thread):
+    def read():
+        return server.request("thread/read", threadId=thread, includeTurns=False)["readState"]
+
+    def update(previous, operation):
+        mark = len(server.events)
+        state = server.request("thread/readState/update", threadId=thread, expectedRevision=previous["revision"],
+                               operation={"type": operation})["readState"]
+        assert state["revision"] and state["revision"] != previous["revision"]
+        assert state["firstUnread"] == ({"type": "threadStart"} if operation == "unread" else None)
+        assert notification(server, mark, "thread/readState/changed", thread)["readState"] == state == read()
+        return state
+
+    first = read()
+    assert first["revision"] and read() == first
+    marked = update(first, "unread")
+    stale = server.rpc("thread/readState/update", threadId=thread, expectedRevision=first["revision"],
+                       operation={"type": "read"})
+    assert stale["error"]["data"] == {"reason": "readStateConflict", "readState": marked}
+    assert read() == marked
+    return update(marked, "read")
+
+
+def check_search(server, thread, turn, items):
+    # The two visible messages share a substring. A tool response is not a
+    # visible message even though it reached the loopback service.
+    found = server.request("thread/searchOccurrences", threadId=thread, searchTerm="PARENT", limit=1)
+    assert found["nextCursor"]
+    second = server.request("thread/searchOccurrences", threadId=thread, searchTerm="PARENT", limit=1,
+                            cursor=found["nextCursor"])
+    assert second["nextCursor"] is None
+    for page, kind, text in [(found, "userMessage", PARENT), (second, "agentMessage", PARENT_REPLY)]:
+        row, = page["data"]
+        assert row["turnId"] == turn and row["turnCursor"] and text in row["snippet"]
+        assert any(item["id"] == row["itemId"] and item["type"] == kind for item in items)
+        span = row["snippetMatchRange"]
+        assert row["snippet"][span["start"]:span["end"]].lower() == "parent"
+    assert not server.request("thread/searchOccurrences", threadId=thread, searchTerm="fixture-missing-file")["data"]
+    print("Native history: matching visible messages and read state revisions verified", flush=True)
+
+
+def check_catalogs(server, work):
+    profiles = server.request("permissionProfile/list", cwd=str(work), limit=2)
+    assert len(profiles["data"]) == 2 and profiles["nextCursor"]
+    more = server.request("permissionProfile/list", cwd=str(work), limit=2, cursor=profiles["nextCursor"])
+    assert more["nextCursor"] is None
+    assert [(row["id"], row["allowed"]) for row in profiles["data"] + more["data"]] == [
+        (":read-only", True), (":workspace", True), (":danger-full-access", True)]
+
+    root = work.parent / "extra-skills"
+    document = root / "local-summary" / "SKILL.md"
+    document.parent.mkdir(parents=True)
+    document.write_text("---\nname: local-summary\ndescription: Describe the offline sample.\n---\nSummarize.\n",
+                        encoding="utf-8")
+    assert server.request("skills/extraRoots/set", extraRoots=[str(root)]) == {}
+
+    def skill():
+        group, = server.request("skills/list", cwds=[str(work)], forceReload=True)["data"]
+        assert Path(group["cwd"]).samefile(work)
+        row, = [s for s in group["skills"] if s["name"] == "local-summary"]
+        assert Path(row["path"]).samefile(document) and row["scope"] and row["description"]
+        return row
+
+    row = skill()
+    assert row["enabled"] is True
+    for enabled in (False, True):
+        receipt = server.request("skills/config/write", path=row["path"], enabled=enabled)
+        assert receipt["effectiveEnabled"] is enabled
+        refreshed = skill()
+        assert refreshed["enabled"] is enabled and refreshed["path"] == row["path"]
+    print("Native catalogs: permission profiles and path-based skill toggles verified", flush=True)
+
+
 def run_plan(server, thread):
     start = len(server.events)
     turn = start_input(server, thread, PLAN_INPUT)
@@ -511,6 +598,7 @@ def check_settings(server, thread, options):
         assert Path(settings["cwd"]).samefile(options["cwd"])
         assert settings["model"] == fields.get("model", MODEL) and settings["modelProvider"] == options["modelProvider"]
         assert settings["approvalPolicy"] == fields.get("approvalPolicy", options["approvalPolicy"])
+        assert settings["approvalsReviewer"] == "user"
         assert settings["sandboxPolicy"]["type"] == policy
         if policy != "dangerFullAccess":
             assert settings["sandboxPolicy"]["networkAccess"] is False
@@ -521,7 +609,7 @@ def check_settings(server, thread, options):
             result = server.request("thread/resume", threadId=thread, excludeTurns=True)
             assert result["thread"]["id"] == thread and result["thread"]["status"]["type"] == "idle"
             assert not result["thread"]["turns"] and Path(result["cwd"]).samefile(options["cwd"])
-            assert all(result[key] == settings[key] for key in ("model", "modelProvider", "approvalPolicy",
+            assert all(result[key] == settings[key] for key in ("model", "modelProvider", "approvalPolicy", "approvalsReviewer",
                                                                "collaborationMode"))
             assert result["sandbox"] == settings["sandboxPolicy"]
 
@@ -552,6 +640,58 @@ def check_queue(server, thread, expected):
     return page["data"]
 
 
+def check_terminals(server, work, options, other):
+    # A separate test thread with two fixed, self-expiring commands. Never
+    # enumerate OS processes, load a login profile or use a PID to terminate.
+    terminal = dict(options, sandbox="danger-full-access", approvalPolicy="never")
+    if os.name == "nt":
+        # Windows PowerShell may otherwise create its module cache relative
+        # to cwd when Codex starts a shell with a filtered environment.
+        cache = work.parent / "terminal-cache"
+        cache.mkdir()
+        terminal["config"] = dict(options["config"], shell_environment_policy={"set": {
+            "LOCALAPPDATA": str(cache), "PSModuleAnalysisCachePath": str(cache / "ModuleAnalysisCache")}})
+    result = server.request("thread/start", **terminal, historyMode="paginated")
+    thread = result["thread"]["id"]
+    assert thread and thread != other and Path(result["cwd"]).samefile(work)
+    assert result["sandbox"]["type"] == "dangerFullAccess" and result["approvalPolicy"] == "never"
+    assert result["approvalsReviewer"] == "user" and result["modelProvider"] == options["modelProvider"]
+    assert result["model"] == options["model"]
+    mark = len(server.events)
+    turn = start_input(server, thread, TERMINAL_INPUT)
+    finished = notification(server, mark, "turn/completed", thread)["turn"]
+    assert finished["id"] == turn["id"] and finished["status"] == "completed" and not finished.get("error")
+    started = {event["params"]["item"]["id"]: event["params"]["item"]["processId"]
+               for event in server.events[mark:]
+               if event["method"] == "item/started" and event["params"]["threadId"] == thread
+               and event["params"]["turnId"] == turn["id"] and event["params"]["item"]["type"] == "commandExecution"}
+    assert set(started) == set(TERMINAL_CALLS) and len(set(started.values())) == 2
+    method = "thread/backgroundTerminals/list"
+    page = server.request(method, threadId=thread, limit=1)
+    first, = page["data"]
+    assert page["nextCursor"]
+    last = server.request(method, threadId=thread, limit=1, cursor=page["nextCursor"])
+    second, = last["data"]
+    assert last["nextCursor"] is None and first["processId"] != second["processId"]
+    for row in (first, second):
+        assert row["processId"] == started[row["itemId"]] and row["processId"]
+        assert Path(row["cwd"]).samefile(work) and SLEEP in row["command"]
+    terminate = "thread/backgroundTerminals/terminate"
+    assert server.request(method, threadId=other)["data"] == []
+    assert server.request(terminate, threadId=other, processId=first["processId"]) == {"terminated": False}
+    assert server.request(method, threadId=thread)["data"] == [first, second]
+    assert server.request(terminate, threadId=thread, processId=first["processId"]) == {"terminated": True}
+    assert server.request(method, threadId=thread)["data"] == [second]
+    assert server.request("thread/backgroundTerminals/clean", threadId=thread) == {}
+    # Clean only acknowledges submission. Observe the native list, without
+    # reissuing the cleanup or waiting long enough for natural expiration.
+    deadline = time.monotonic() + 5
+    while server.request(method, threadId=thread)["data"]:
+        assert time.monotonic() < deadline, "native cleanup did not remove the remaining process"
+        time.sleep(0.05)
+    print("Native background terminals: identity, pagination, thread isolation, terminate and clean verified", flush=True)
+
+
 def edit_queue(server, thread):
     def add(text):
         start = len(server.events)
@@ -566,9 +706,19 @@ def edit_queue(server, thread):
 
     check_queue(server, thread, [])
     removed = add(REMOVED)
-    kept = add(QUEUED)
+    draft = add("before-queue-edit")
+    start = len(server.events)
+    kept = server.request("thread/queue/update", threadId=thread, queuedSubmissionId=draft["id"],
+                          input=[dict(type="text", text=QUEUED)])["queuedSubmission"]
+    assert (kept["id"], kept["clientUserMessageId"]) == (draft["id"], draft["clientUserMessageId"])
+    assert [part["text"] for part in kept["input"]] == [QUEUED]
+    notification(server, start, "thread/queue/changed", thread)
     assert removed["id"] != kept["id"]
     check_queue(server, thread, [removed, kept])
+    start = len(server.events)
+    assert server.request("thread/queue/reorder", threadId=thread, queuedSubmissionIds=[kept["id"], removed["id"]]) == {}
+    notification(server, start, "thread/queue/changed", thread)
+    check_queue(server, thread, [kept, removed])
     start = len(server.events)
     result = server.request("thread/queue/delete", threadId=thread, queuedSubmissionId=removed["id"])
     assert result["deleted"] is True
@@ -590,6 +740,7 @@ def verify_controls(exe, root, peer):
     peer.received, peer.respond = threading.Event(), threading.Event()
     begin = len(peer.steps)
     with native(exe, home, peer) as server:
+        check_catalogs(server, work)
         result = server.request("thread/start", **options, historyMode="paginated", dynamicTools=[TOOL])
         thread = confirm(result, options)
         check_settings(server, thread, options)
@@ -644,8 +795,13 @@ def verify_controls(exe, root, peer):
         assert [(e["turnId"], e["item"]["text"]) for e in events("item/completed")
                 if e["item"]["type"] == "agentMessage"] == [
                     (first["id"], "steered-reply"), (second["id"], "queued-reply")]
-    assert peer.steps[begin:] == ["controls-active", "controls-steered", "controls-queued"], peer.steps
-    assert list(work.iterdir()) == [sample] and sample.read_text(encoding="ascii") == SAMPLE
+        assert peer.steps[begin:] == ["controls-active", "controls-steered", "controls-queued"], peer.steps
+        check_terminals(server, work, options, thread)
+    assert peer.steps[begin:] == ["controls-active", "controls-steered", "controls-queued",
+                                  *TERMINAL_CALLS, "terminals-running"], peer.steps
+    entries = list(work.iterdir())
+    assert entries == [sample], [entry.name for entry in entries]
+    assert sample.read_bytes() == SAMPLE.encode("ascii")
 
 
 def verify_interrupted(exe, root, peer, *, retain, cold=False):

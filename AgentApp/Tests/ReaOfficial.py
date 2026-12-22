@@ -9,6 +9,7 @@ import re
 import sys
 from DesktopFixture import GUIDANCE_TOOLS
 import ReaEngineeringOfficial as engineering
+import ReaDelivery
 import CheckReaManaged as managed
 
 
@@ -37,6 +38,7 @@ EXTRA.update(f"{key}-{offset}" for key, total in (("host", 285 - len(HIDDEN)), (
 EXTRA.update("platform-" + name for name in HIDDEN)
 EXTRA.update("native-" + view for view in GUIDANCE_TOOLS)
 EXTRA.update(view + suffix for view in DIRECTORIES for suffix in ("-repeat", "-changed"))
+EXTRA.update(ReaDelivery.CASES)
 
 
 def oci_layout():
@@ -130,6 +132,9 @@ def check_projection(reply, args, data, other, expected):
     rows = reply["items"]
     assert 0 < len(rows) <= 64 and all(isinstance(text, str) and len(text) <= 240 for text in rows), reply
     assert any(expected in row for row in rows), (view, expected, reply)
+    if view == "inspect_pe_resources":
+        assert "类型 #10 · 名称 #42 · 语言 #1033 · 8 字节" in rows, rows
+        assert "DATAONLY" not in str(reply) and "payload" not in str(reply)
     if view == "project_managed_application_graph":
         from CheckReaProject import counts
         graph = counts(rows[2:13], ("graph_nodes", "graph_edges", "assemblies", "modules", "types",
@@ -217,6 +222,7 @@ def exercise_directory(project, run, reject, args, original):
 
 def inventory(run, prefix, total):
     """Walk every page of the real catalog, independently of the UI's labels."""
+    from ReaInspection import LOCAL_VIEWS
     rows = {}
     for offset in range(0, total, PAGE):
         args = dict(view="inventory", offset=offset, limit=PAGE)
@@ -224,7 +230,8 @@ def inventory(run, prefix, total):
             args["query"] = "all:"
         page = run(f"{prefix}-{offset}", args)
         assert page["total"] == total and page["platform_hidden"] == 285 - total
-        assert page["official_tools"] == 285 and page["official_groups"] == page["available_views"] == 19
+        assert page["official_tools"] == 285 and page["official_groups"] == 19
+        assert page["available_views"] == len(LOCAL_VIEWS) == 16
         assert page["callable_tools"] == len(views()) and "cache_hit" not in page
         end = min(total, offset + PAGE)
         assert page["offset"] == offset and len(page["items"]) == end - offset
@@ -346,6 +353,7 @@ def exercise(root, inspect, reject):
     reject("image-outside", dict(screenshot, other="../q/outside.bin"), "OUT_OF_SCOPE")
     results = {}
     project = root / "p"
+    ReaDelivery.exercise(root, run, reject)
 
     def flutter_call(label, args, *, wrong_format=False):
         # Neither a successful read nor a rejected package may leave its private copy.

@@ -11,6 +11,7 @@
 // original input of an unresolved submission, never pending work.
 class ISessionModule : public AgentApp::IAgentModule {
 public:
+    using Reply = std::function<void(QJsonObject, QString)>;
     virtual QJsonObject Snapshot() const = 0;
     virtual quint64 Subscribe(std::function<void()> listener) = 0;
     virtual void Unsubscribe(quint64 subscription) = 0;
@@ -55,4 +56,6 @@ public:
     // Acceptance still awaits userMessage.
     virtual void SteerNow(const QString& text, const QJsonArray& skills,
                           std::function<void(QJsonObject, QString)> done) = 0;
+    // Explicit native UI operations only. Never forwards arbitrary RPCs.
+    virtual void NativeAction(const QString& action, QJsonObject params, Reply done) = 0;
 };

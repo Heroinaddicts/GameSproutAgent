@@ -16,6 +16,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QScrollBar>
 #include <QSet>
@@ -31,6 +32,21 @@ using namespace UiParts;
 
 namespace {
 class NavigationTree final : public QTreeWidget {
+    void mousePressEvent(QMouseEvent* event) override {
+        // QAbstractItemView otherwise selects the row before the context menu opens.
+        if (event->button() == Qt::RightButton) {
+            event->accept();
+            return;
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::RightButton) {
+            event->accept();
+            return;
+        }
+        QTreeWidget::mouseReleaseEvent(event);
+    }
     void keyPressEvent(QKeyEvent* event) override {
         if (event->key() == Qt::Key_Menu ||
             (event->key() == Qt::Key_F10 && event->modifiers() == Qt::ShiftModifier)) {
@@ -147,7 +163,8 @@ void Workspace::buildNavigation() {
         connect(item,&QAction::triggered,this,[this,project=menu == projectMenu,invoke,item] {
             const auto state = sessions_.Snapshot();
             if (!canNavigate(state) || (state.value("rootUnavailable").toBool() && item != remove_) ||
-                menuTarget_.isEmpty() || menuTarget_ != (project ? projectId_ : threadId_) || !current(state)) {
+                menuTarget_.isEmpty() || menuProject_ != projectId_ || !current(state) ||
+                (project && menuTarget_ != projectId_) || (item == terminals_ && menuTarget_ != threadId_)) {
                 schedule();
                 return;
             }
@@ -161,9 +178,15 @@ void Workspace::buildNavigation() {
     searchHistory_ = action(projectMenu,"searchHistoryAction",QStringLiteral("搜索历史…"),[this] { browseHistory(false); });
     archivedThreads_ = action(projectMenu,"archivedThreadsAction",QStringLiteral("已归档会话…"),[this] { browseHistory(true); });
     projectMenu->addSeparator();
+    permissions_ = action(projectMenu,"permissionProfilesAction",QStringLiteral("权限配置…"),[this] { showCatalog(Catalog::Permissions); });
+    manageSkills_ = action(projectMenu,"manageSkillsAction",QStringLiteral("管理技能…"),[this] { showCatalog(Catalog::Skills); });
+    projectMenu->addSeparator();
     remove_ = action(projectMenu,"removeProjectAction",QStringLiteral("删除项目…"),[this] { removeProject(); });
 
     renameThread_ = action(threadMenu,"renameThreadAction",QStringLiteral("重命名会话…"),[this] { editThread(false); });
+    markRead_ = action(threadMenu,"markThreadReadAction",QStringLiteral("标为已读"),[this] { setReadState(); });
+    terminals_ = action(threadMenu,"backgroundTerminalsAction",QStringLiteral("后台终端…"),[this] { showCatalog(Catalog::Terminals); });
+    threadMenu->addSeparator();
     fork_ = action(threadMenu,"forkThreadAction",QStringLiteral("创建分支…"),[this] { threadHistoryAction("fork"); });
     compactThread_ = action(threadMenu,"compactThreadAction",QStringLiteral("压缩上下文…"),[this] { threadHistoryAction("compact"); });
     archive_ = action(threadMenu,"archiveThreadAction",QStringLiteral("归档会话…"),[this] { threadHistoryAction("archive"); });
@@ -177,15 +200,35 @@ void Workspace::buildNavigation() {
         const auto id = item->data(0,Qt::UserRole).toString();
         const auto kind = item->data(0,Qt::UserRole+1).toString();
         if (kind != "project" && kind != "thread") return;
-        tree_->setCurrentItem(item);
-        render();
         const bool project = kind == "project";
-        if (id != (project ? projectId_ : threadId_)) return;
+        if (project) {
+            tree_->setCurrentItem(item);
+        } else {
+            menuReadRevision_.clear();
+            menuTitle_.clear();
+            for (const auto& value : threads_) {
+                const auto row = value.toObject();
+                if (row.value("id") != id) continue;
+                menuTitle_ = row.value("title").toString().simplified();
+                menuReadRevision_ = row.value("readRevision").toString();
+                menuUnread_ = row.value("unread").toBool();
+                break;
+            }
+            markRead_->setText(menuUnread_ ? QStringLiteral("标为已读") : QStringLiteral("标为未读"));
+        }
         menuTarget_ = id;
+        menuProject_ = projects_.ActiveProjectId();
+        threadPopup_ = !project;
+        render();
+        if (project && id != projectId_) return;
         (project ? projectMenu : threadMenu)->popup(tree_->viewport()->mapToGlobal(point));
     };
     tree_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(tree_,&QTreeWidget::customContextMenuRequested,this,popup);
+    connect(threadMenu,&QMenu::aboutToHide,this,[this] {
+        threadPopup_ = false;
+        schedule();
+    });
     connect(projectMenu,&QMenu::aboutToHide,this,[this] {
         if (threadId_.isEmpty()) return;
         projectsChanged_ = true;
@@ -193,12 +236,34 @@ void Workspace::buildNavigation() {
     });
 }
 
+void Workspace::setReadState() {
+    const auto state = sessions_.Snapshot();
+    if (!current(state) || menuReadRevision_.isEmpty()) return;
+    for (const auto& value : state.value("threads").toArray()) {
+        const auto row = value.toObject();
+        if (row.value("id") != menuTarget_ || !row.value("canSetRead").toBool() ||
+            row.value("readRevision") != menuReadRevision_ || row.value("unread").toBool() != menuUnread_) continue;
+        markRead_->setEnabled(false);
+        const QJsonObject op{{"type",menuUnread_ ? "read" : "unread"}};
+        sessions_.NativeAction("thread/readState/update",{{"threadId",menuTarget_},{"operation",op},
+            {"expectedRevision",menuReadRevision_}},
+            [self=QPointer<Workspace>(this),project=projectId_,thread=threadId_,title=menuTitle_](QJsonObject,QString error) {
+                if (!self || error.isEmpty() || !self->sessionSubscription_ || self->projectId_ != project ||
+                    self->threadId_ != thread || !self->current(self->sessions_.Snapshot())) return;
+                warn(self,QStringLiteral("未能更新“%1”的阅读状态。\n%2").arg(title,error));
+            });
+        return;
+    }
+    warn(this,QStringLiteral("阅读状态已变化，请重新打开会话菜单。"));
+    schedule();
+}
+
 void Workspace::threadHistoryAction(const QString& action) {
-    const auto project = projectId_, id = threadId_, title = selectedTitle_;
+    const auto project = projectId_, id = menuTarget_, title = menuTitle_;
     const auto capability = action == "archive" ? "canArchive" : action == "fork" ? "canFork" : "canCompact";
-    const auto eligible = [this,capability,project,id,title] {
+    const auto eligible = [this,capability,project,id,title,source=threadId_] {
         const auto state = sessions_.Snapshot();
-        if (!canNavigate(state) || project != projectId_ || id != threadId_ ||
+        if (!canNavigate(state) || project != projectId_ || source != threadId_ ||
             id.isEmpty() || !current(state)) return false;
         for (const auto& entry : state.value("threads").toArray()) {
             const auto row = entry.toObject();
@@ -226,9 +291,9 @@ void Workspace::threadHistoryAction(const QString& action) {
     connect(box,&QDialog::finished,this,[this,eligible,project,id,action](int decision) {
         if (decision != QMessageBox::Yes) return;
         if (!eligible()) { warn(this,QStringLiteral("会话状态已变化，请重新核对。")); return; }
-        sessions_.HistoryAction(action,id,[self=QPointer<Workspace>(this),project,id](QJsonObject,QString error) {
+        sessions_.HistoryAction(action,id,[self=QPointer<Workspace>(this),project,source=threadId_](QJsonObject,QString error) {
             if (!self || !self->sessionSubscription_ || self->projects_.ActiveProjectId() != project) return;
-            if (!error.isEmpty() && self->threadId_ == id) warn(self,error);
+            if (!error.isEmpty() && self->threadId_ == source) warn(self,error);
             self->schedule();
         });
         schedule();
@@ -255,10 +320,15 @@ void Workspace::browseHistory(bool archived) {
         layout->addWidget(title);
         break;
     }
-    auto* query = field("historySearchText",QStringLiteral("输入关键词，搜索当前项目的历史会话"));
+    auto* query = field("historySearchText",QStringLiteral("搜索当前项目的历史会话"));
     new InputComposition(query);
     auto* search = button("historySearchButton",QStringLiteral("搜索"));
     auto* row = new QHBoxLayout;
+    auto* scope = choices("historySearchScope",QStringLiteral("搜索范围"));
+    scope->setMinimumWidth(85);
+    scope->addItems({QStringLiteral("标题"),QStringLiteral("正文")});
+    scope->setVisible(!archived);
+    row->addWidget(scope);
     row->addWidget(query,1);
     row->addWidget(search);
     layout->addLayout(row);
@@ -273,6 +343,9 @@ void Workspace::browseHistory(bool archived) {
     status->setWordWrap(true);
     layout->addWidget(status);
     auto* buttons = new QHBoxLayout;
+    auto* more = button("moreHistoryResults",QStringLiteral("继续搜索"));
+    more->hide();
+    buttons->addWidget(more);
     auto* close = button("closeHistoryButton",QStringLiteral("关闭"));
     auto* open = button("openHistoryButton",archived ? QStringLiteral("恢复会话") : QStringLiteral("打开会话"),true);
     buttons->addStretch();
@@ -282,43 +355,78 @@ void Workspace::browseHistory(bool archived) {
     open->setEnabled(false);
     search->setEnabled(false);
     connect(close,&QPushButton::clicked,dialog,&QDialog::reject);
-    connect(query,&QLineEdit::textChanged,dialog,[results,search,status](const QString& term) {
+    const auto reset = [results,more] {
+        more->hide();
+        more->setProperty("nextCursor",QString{});
         results->clear();
+    };
+    connect(query,&QLineEdit::textChanged,dialog,[reset,search,status](const QString& term) {
+        reset();
         search->setEnabled(!term.trimmed().isEmpty());
         status->setText(QStringLiteral("输入关键词后按回车搜索。"));
+    });
+    connect(scope,&QComboBox::currentIndexChanged,dialog,[reset,status] {
+        reset();
+        status->setText(QStringLiteral("搜索范围已变更，请重新搜索。"));
     });
     connect(results,&QListWidget::currentRowChanged,dialog,[open](int index) { open->setEnabled(index >= 0); });
     const auto valid = [self=QPointer<Workspace>(this),guard=QPointer<QDialog>(dialog),project=projectId_] {
         return self && guard && guard->isVisible() && self->historyDialog_ == guard &&
             self->projects_.ActiveProjectId() == project && self->projectId_ == project;
     };
-    const auto load = [this,valid,query,search,status,results,archived] {
-        if (!valid() || !query->isEnabled() || (!archived && query->text().trimmed().isEmpty())) return;
-        results->clear();
+    const auto load = [this,valid,query,scope,search,status,results,archived,more,open,reset](bool append) {
+        const auto term = query->text().trimmed();
+        if (!valid() || !query->isEnabled() || (!archived && term.isEmpty())) return;
+        const bool body = !archived && scope->currentIndex() == 1;
+        const auto cursor = more->property("nextCursor").toString();
+        if (append && (!body || cursor.isEmpty())) return;
+        if (!append) reset();
+        more->hide();
+        more->setProperty("nextCursor",QString{});
         query->setEnabled(false);
+        scope->setEnabled(false);
         search->setEnabled(false);
+        open->setEnabled(false);
+        results->setEnabled(false);
         status->setText(QStringLiteral("正在查询 Codex…"));
-        sessions_.HistoryAction(archived ? "archived" : "search",query->text().trimmed(),
-            [valid,query,search,status,results,archived](const QJsonObject& reply,const QString& error) {
+        const auto done = [valid,query,scope,search,status,results,archived,body,more,open,term](const QJsonObject& reply,const QString& error) {
                 if (!valid()) return;
                 query->setEnabled(true);
-                search->setEnabled(true);
+                scope->setEnabled(true);
+                search->setEnabled(!query->text().trimmed().isEmpty());
+                results->setEnabled(true);
+                open->setEnabled(results->currentRow() >= 0);
+                if (query->text().trimmed() != term || body != (scope->currentIndex() == 1)) return;
                 if (!error.isEmpty()) { status->setText(error); return; }
                 for (const auto& value : reply.value("data").toArray()) {
                     const auto row = value.toObject();
                     const auto id = row.value("id").toString();
                     if (id.isEmpty()) continue;
                     const auto title = row.value("title").toString().simplified();
-                    auto* item = new QListWidgetItem(title.isEmpty() || title == id ? QStringLiteral("新会话") : title,results);
+                    auto caption = title.isEmpty() || title == id ? QStringLiteral("新会话") : title;
+                    const auto snippet = row.value("snippet").toString().simplified();
+                    if (body && !snippet.isEmpty()) caption += "\n" + snippet;
+                    auto* item = new QListWidgetItem(caption,results);
                     item->setData(Qt::UserRole,id);
-                    item->setToolTip((title + "\n" + id).toHtmlEscaped());
+                    item->setToolTip(caption.toHtmlEscaped());
                 }
-                status->setText(results->count() ? QStringLiteral("共 %1 个会话").arg(results->count()) :
+                const auto next = body ? reply.value("nextCursor").toString() : QString{};
+                more->setProperty("nextCursor",next);
+                more->setVisible(!next.isEmpty());
+                status->setText(!next.isEmpty() ? QStringLiteral("仅覆盖部分历史，已找到 %1 条。可继续搜索。").arg(results->count()) :
+                    reply.value("partial").toBool() ? QStringLiteral("部分内容未能核对，结果可能不完整。") :
+                    results->count() ? (body ? QStringLiteral("%1 条匹配记录") : QStringLiteral("共 %1 个会话")).arg(results->count()) :
                     archived ? QStringLiteral("当前项目没有已归档会话。") : QStringLiteral("未找到匹配的会话。"));
-            });
+        };
+        if (body) {
+            QJsonObject params{{"searchTerm",term}};
+            if (append) params["cursor"] = cursor;
+            sessions_.NativeAction("thread/searchOccurrences",params,done);
+        } else sessions_.HistoryAction(archived ? "archived" : "search",term,done);
     };
-    connect(query,&QLineEdit::returnPressed,dialog,load);
-    connect(search,&QPushButton::clicked,dialog,load);
+    connect(query,&QLineEdit::returnPressed,dialog,[load] { load(false); });
+    connect(search,&QPushButton::clicked,dialog,[load] { load(false); });
+    connect(more,&QPushButton::clicked,dialog,[load] { load(true); });
     connect(open,&QPushButton::clicked,dialog,[this,dialog,valid,results,status,open,archived] {
         const auto state = sessions_.Snapshot();
         if (!valid() || !results->currentItem() || !current(state) || !canNavigate(state)) return;
@@ -343,7 +451,7 @@ void Workspace::browseHistory(bool archived) {
     });
     dialog->resize(490,375);
     dialog->open();
-    if (archived) load();
+    if (archived) load(false);
 }
 
 void Workspace::updateTree(const QJsonArray& threads, bool creating) {
@@ -379,9 +487,16 @@ void Workspace::updateTree(const QJsonArray& threads, bool creating) {
             const bool child = thread.value("isSubAgent").toBool();
             if (child && thread.value("status") == "active") running.insert(id);
             const auto title = name.isEmpty() || name == id ? (child ? QStringLiteral("Agent") : QStringLiteral("新会话")) : name;
-            const auto status = waiting_.contains(id) ? QStringLiteral("待审批") :
+            const bool unread = thread.value("unread").toBool();
+            auto status = waiting_.contains(id) ? QStringLiteral("待审批") :
                 thread.value("operationPending").toBool() ? QStringLiteral("处理中") : threadState(thread.value("status").toString());
+            if (unread && status.isEmpty()) status = QStringLiteral("未读");
             auto* row = new QTreeWidgetItem(QStringList{title, status});
+            if (unread) {
+                auto font = tree_->font();
+                font.setBold(true);
+                row->setFont(0,font);
+            }
             row->setData(0, Qt::UserRole, id);
             row->setData(0, Qt::UserRole + 1, child ? "agent" : "thread");
             row->setIcon(0, QIcon(child ? ":/workbench/agent.svg" : ":/workbench/session.svg"));
@@ -613,10 +728,10 @@ void Workspace::openProject() {
 }
 
 void Workspace::editThread(bool deleting) {
-    const auto project = projectId_, id = threadId_, title = selectedTitle_;
-    const auto allowed = [this,project,id,deleting,title] {
+    const auto project = projectId_, id = menuTarget_, title = menuTitle_;
+    const auto allowed = [this,project,id,deleting,title,source=threadId_] {
         const auto state = sessions_.Snapshot();
-        if (!canNavigate(state) || project != projectId_ || id.isEmpty() || id != threadId_ || !current(state)) return false;
+        if (!canNavigate(state) || project != projectId_ || id.isEmpty() || source != threadId_ || !current(state)) return false;
         for (const auto& value : state.value("threads").toArray()) {
             const auto row = value.toObject();
             if (row.value("id") == id)

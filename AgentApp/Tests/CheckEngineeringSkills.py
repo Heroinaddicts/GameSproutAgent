@@ -33,6 +33,7 @@ def package(app, stamp, folder):
     registry = runpy.run_path(str(deploy))["SKILLS"]
     assert registry.keys() == ENGINEERING_SKILLS
     scripts = {f"{skill}/scripts/{name}" for skill, names in registry.items() for name in names}
+    assert "dotnet-engineering/scripts/ReaRuntime.def" in scripts
     assert files.keys() == scripts | {f"{skill}/SKILL.md" for skill in registry}
     for skill, names in registry.items():
         assert {p.name for p in (base / skill / "scripts").iterdir()} == set(names)

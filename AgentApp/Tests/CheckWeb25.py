@@ -159,7 +159,8 @@ def exercise(app, root):
     # Only the skill files, deliberately missing Chromium. Never edit the shared package.
     bare = root / "bare/AgentSkills"
     for name in ("web-engineering/scripts/web.py", "web-engineering/scripts/rea_web.py",
-                 "dotnet-engineering/scripts/dotnet.py", "dotnet-engineering/scripts/backend.py"):
+                 "dotnet-engineering/scripts/dotnet.py", "dotnet-engineering/scripts/backend.py",
+                 "dotnet-engineering/scripts/ReaRuntime.def"):
         (bare / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(app.parent / "AgentSkills" / name, bare / name)
     bare_scripts = bare / "web-engineering/scripts"

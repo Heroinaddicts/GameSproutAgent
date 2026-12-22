@@ -72,7 +72,8 @@ def isolation_peer(root):
             child = dict(parent, id="child", parentThreadId="parent", source=dict(subAgent="other"),
                          status=dict(type="active"), canAcceptDirectInput=False)
             result = dict(thread=parent, cwd=params["cwd"], model=params["model"], modelProvider=params["modelProvider"],
-                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy="on-request")
+                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy="on-request",
+                          approvalsReviewer="user")
         else:
             raise AssertionError(f"unexpected request in status fixture: {method}")
         send(id=req["id"], result=result)

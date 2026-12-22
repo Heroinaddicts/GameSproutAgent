@@ -1,113 +1,187 @@
-"""Install or verify the private Windows REA runtime. Uses only the Python standard library."""
+"""Install or check a pinned Windows REA runtime. Offline unless explicitly fetching."""
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
-import platform
+import re
 import shutil
-import stat
-import subprocess
+import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 
 
-ROOT = Path(__file__).resolve().parents[3] / "runtime" / "rea"
-NODE_VERSION = "24.22.3"
-NODE_SHA256 = {
-    "arm64": "172e320db179ce416fc012b96b9917dacfb442beb081de57c4deaed7b5a24644",
-    "x64": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6",
-}
-REA_VERSION = "7.1.0"
-REA_SHA512 = base64.b64decode(
-    "hUVnKHWF5V2E6S8qFzNsCb80Zy4agVynuv1+4ZzHV0Wt8vVZx2M3OESjrOKORLi5fPYysCnWhAoz4mh+obBkFg=="
-)
-# Derived from the complete registry archive, including all 44 bundled dependencies.
-TREE_SHA256 = "3b03b875d4cd9879ed6f76426ab97099353ea4f4bcf4fa66776a993776a26386"
+HERE = Path(__file__).absolute()
+SCRIPT = HERE.parents[1] / "Skills/dotnet-engineering/scripts/backend.py"
+spec = importlib.util.spec_from_file_location("backend", SCRIPT)
+backend = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(backend)
+PINS = backend.PINS
+ROOT = HERE.parents[3] / PINS["RuntimePath"]
+check_node, check_package = backend.check_node, backend.check_package
 
 
-def require_entry(path, directory):
-    info = path.lstat()
-    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise ValueError(f"Unexpected reparse point: {path}")
-    if directory:
-        if not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"Expected a directory: {path}")
-    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"Expected an ordinary unlinked file: {path}")
+def node_url(arch):
+    return f"https://nodejs.org/dist/v{PINS['WindowsNodeVersion']}/win-{arch}/{PINS['WindowsNode']}"
 
 
-def check_package(package):
-    tree = hashlib.sha256()
+def packages(arch):
+    archive = f"rea-agents-{PINS['Version']}.tgz"
+    return (
+        (PINS["WindowsNode"], None, node_url(arch), backend.NODE_SHA256[arch]),
+        (PINS["PackagePath"], "package", f"https://registry.npmjs.org/rea-agents/-/{archive}",
+         base64.b64decode(PINS["ArchiveSha512"], validate=True).hex()),
+    )
 
-    def visit(folder):
-        require_entry(folder, True)
-        for path in sorted(folder.iterdir(), key=lambda p: p.name):
-            if stat.S_ISDIR(path.lstat().st_mode):
-                visit(path)
+
+class OfficialRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urllib.parse.urlsplit(newurl)
+        if (url.scheme != "https" or url.netloc != "release-assets.githubusercontent.com"
+                or urllib.parse.urlsplit(req.full_url).netloc != "github.com"):
+            raise ValueError("Unexpected package redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def check_digest(source, expected):
+    algorithm = {64: "sha256", 128: "sha512"}[len(expected)]
+    if hashlib.file_digest(source, algorithm).hexdigest() != expected:
+        raise ValueError(f"Official package {algorithm} mismatch: {source.name}")
+    source.seek(0)
+
+
+def fetch(url, path, expected):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), OfficialRedirect())
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        candidate = Path(scratch) / path.name
+        with opener.open(url, timeout=90) as response, candidate.open("xb") as target:
+            shutil.copyfileobj(response, target)
+        with backend.checked_file(candidate) as source:
+            check_digest(source, expected)
+        candidate.rename(path)
+
+
+def archive_parts(name, prefix):
+    parts = name.split("/")
+    if parts[0] != prefix:
+        raise ValueError(f"Unexpected archive root: {name}")
+    for part in parts:
+        if (not part or part.endswith((" ", ".")) or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", part.split(".")[0].rstrip(), re.I)):
+            raise ValueError(f"Unsafe archive path: {name}")
+    return parts[1:]
+
+
+def extract(source, prefix, destination):
+    # No npm, shell, lifecycle scripts or path rewriting. Only ordinary entries.
+    with tarfile.open(fileobj=source, mode="r|gz") as archive:
+        for entry in archive:
+            path = destination.joinpath(*archive_parts(entry.name, prefix))
+            if entry.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+            elif entry.isfile() and path != destination:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(entry) as data, path.open("xb") as output:
+                    shutil.copyfileobj(data, output)
             else:
-                require_entry(path, False)
-                tree.update(path.relative_to(package).as_posix().encode() + b"\0")
-                tree.update(hashlib.sha256(path.read_bytes()).digest())
-
-    visit(package)
-    if tree.hexdigest() != TREE_SHA256:
-        raise ValueError(f"Unexpected REA package contents: {package}")
+                raise ValueError(f"Unexpected npm entry: {entry.name}")
 
 
-def check_node(executable, arch):
-    require_entry(executable, False)
-    if hashlib.sha256(executable.read_bytes()).hexdigest() != NODE_SHA256[arch]:
-        raise ValueError(f"Unexpected Node executable: {executable}")
+def prepare(folder, *, create):
+    try:
+        backend.check_directory(folder)
+    except FileNotFoundError:
+        if not create:
+            raise
+        prepare(folder.parent, create=True)
+        folder.mkdir()
+        backend.check_directory(folder)
 
 
-def download(url, output):
-    print(f"Fetching {url}", flush=True)
-    with urllib.request.urlopen(url, timeout=90) as response, output.open("xb") as target:
-        if response.url != url:
-            raise ValueError("Unexpected redirect")
-        shutil.copyfileobj(response, target)
+def copy_verified(source, destination, entries):
+    # Reopen each regular file and verify the complete candidate before publishing.
+    def copy(path, target):
+        if path.is_dir():
+            backend.check_directory(path)
+            target.mkdir(parents=True)
+            for item in path.iterdir():
+                copy(item, target / item.name)
+        else:
+            with backend.checked_file(path) as stream, target.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+
+    for name, *_ in entries:
+        copy(source / name, destination / name)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true", help="offline integrity check only")
+def run(root, entries, unpack, verify, description):
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    parser.add_argument("--arch", required=True, choices=("arm64", "x64"))
+    parser.add_argument("--root", type=Path, default=root)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--packages", type=Path)
+    source.add_argument("--from-runtime", type=Path)
+    parser.add_argument("--fetch", action="store_true", help="fetch missing official packages only")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check-packages", action="store_true")
+    action.add_argument("--install", action="store_true")
+    action.add_argument("--verify", action="store_true")
     args = parser.parse_args()
-    arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
-    if os.name != "nt" or arch is None:
-        raise SystemExit("This installer supports Windows ARM64 and x64.")
-    for folder in (ROOT.parent, ROOT, ROOT / "node_modules"):
-        if not args.verify and not os.path.lexists(folder):
-            folder.mkdir()
-        require_entry(folder, True)
-
-    node = ROOT / "node.exe"
-    package = ROOT / "node_modules" / "rea-agents"
-    if args.verify or os.path.lexists(node):
-        check_node(node, arch)
-    else:
-        with tempfile.TemporaryDirectory(dir=ROOT) as work:
-            candidate = Path(work) / "node.exe"
-            download(f"https://nodejs.org/dist/v{NODE_VERSION}/win-{arch}/node.exe", candidate)
-            check_node(candidate, arch)
-            candidate.rename(node)
-
-    if args.verify or os.path.lexists(package):
-        check_package(package)
-    else:
-        with tempfile.TemporaryDirectory(dir=ROOT) as work:
-            archive = Path(work) / "rea.tgz"
-            download(f"https://registry.npmjs.org/rea-agents/-/rea-agents-{REA_VERSION}.tgz", archive)
-            if hashlib.sha512(archive.read_bytes()).digest() != REA_SHA512:
-                raise ValueError("REA archive does not match pinned npm integrity")
-            # The official package includes its dependencies. No lifecycle scripts or setup.
-            tar = Path(os.environ["SystemRoot"]) / "System32" / "tar.exe"
-            subprocess.run([tar, "-xf", archive], cwd=work, check=True)
-            candidate = Path(work) / "package"
-            check_package(candidate)
-            candidate.rename(package)
-    print(f"Verified Node {NODE_VERSION} ({arch}) and rea-agents {REA_VERSION} in {ROOT}")
+    if os.name != "nt":
+        parser.error("Windows is required")
+    if args.fetch and (args.verify or not args.packages):
+        parser.error("--fetch requires --packages and cannot be used with --verify")
+    if not args.verify and not (args.packages or args.from_runtime):
+        parser.error("supply --packages or --from-runtime")
+    root = args.root
+    if not root.is_absolute() or not root.name:
+        parser.error("--root must be an absolute installation directory")
+    files = entries(args.arch)
+    with ExitStack() as stack:
+        sources = []
+        if args.packages:
+            if args.packages.is_relative_to(root) or root.is_relative_to(args.packages):
+                parser.error("keep the package cache separate from the installation")
+            prepare(args.packages, create=args.fetch)
+            for name, prefix, url, digest in files:
+                path = args.packages / url.rsplit("/", 1)[1]
+                if args.fetch and not os.path.lexists(path):
+                    fetch(url, path, digest)
+                handle = stack.enter_context(backend.checked_file(path))
+                check_digest(handle, digest)
+                sources.append((name, prefix, handle))
+        if args.from_runtime:
+            if root != args.from_runtime and (root.is_relative_to(args.from_runtime)
+                                             or args.from_runtime.is_relative_to(root)):
+                parser.error("source and destination cannot be nested")
+            verify(args.from_runtime, args.arch)
+        if args.install and not os.path.lexists(root):
+            prepare(root.parent, create=True)
+            with tempfile.TemporaryDirectory(prefix=".rea-", dir=root.parent) as work:
+                candidate = Path(work) / root.name
+                candidate.mkdir()
+                if args.from_runtime:
+                    copy_verified(args.from_runtime, candidate, files)
+                for name, prefix, handle in sources:
+                    if prefix:
+                        unpack(handle, prefix, candidate / name)
+                    else:
+                        with (candidate / name).open("xb") as output:
+                            shutil.copyfileobj(handle, output)
+                stack.close()
+                verify(candidate, args.arch)
+                candidate.rename(root)  # Windows rename cannot overwrite an existing entry.
+        elif args.install or args.verify:
+            verify(root, args.arch)
+    target = root if args.install or args.verify else args.from_runtime or args.packages
+    print(f"Verified ({args.arch}) {target}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        run(ROOT, packages, extract, backend.verify_runtime, __doc__)
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        raise SystemExit(f"Windows REA: {exc}") from exc

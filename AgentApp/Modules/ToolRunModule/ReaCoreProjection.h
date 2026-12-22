@@ -10,13 +10,22 @@ namespace ReaOfficial {
 // Project specific fields of normalized_result. Never stringify an observation,
 // resource body, source path, signature, diagnostic, or arbitrary object.
 inline QStringList coreRows(const QString& id, const QJsonObject& result) {
-    const auto name = [](const QJsonValue& value) {
+    const auto name = [](const QJsonValue& value,bool nativeLabel=false) {
         static const QRegularExpression identifier(QStringLiteral(R"(\A[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}\z)"));
+        // Only a declaration's name may use decorated PE labels or Unicode.
+        // No path, token, control, payload or escaped representation.
+        static const QRegularExpression label(QStringLiteral(
+            R"(\A[\p{L}\p{N}_?@$][\p{L}\p{M}\p{N}_.+?@$ -]{0,159}\z)"));
+        static const QRegularExpression privateName(QStringLiteral(
+            R"((?:\A(?:id_rsa|id_ed25519|id_ecdsa)(?:\.|\z)|\.(?:pem|key|pfx|p12|jks|kdbx|ppk)\z|private.key))"),
+            QRegularExpression::CaseInsensitiveOption);
         static const QRegularExpression sensitive(QStringLiteral(
             R"(password|passwd|secret|credential|api[_-]?key|token|authorization|bearer|private[_-]?key|keystore|wallet|[a-z0-9+_-]{48,})"),
             QRegularExpression::CaseInsensitiveOption);
         const auto text = value.toString();
-        return text.size()<=64 && identifier.match(text).hasMatch() && !sensitive.match(text).hasMatch()
+        const bool valid=nativeLabel ? text.size()<=160 && label.match(text).hasMatch() && !privateName.match(text).hasMatch()
+                                     : text.size()<=64 && identifier.match(text).hasMatch();
+        return valid && !sensitive.match(text).hasMatch()
             ? text : QStringLiteral("[已省略]");
     };
     const auto size = [](const QJsonValue& value) -> qsizetype {
@@ -55,12 +64,14 @@ inline QStringList coreRows(const QString& id, const QJsonObject& result) {
             for (const auto& library : libraries) {
                 const auto item = library.toObject();
                 if (!item.value("functions").isArray()) return {};
-                const auto dll = name(item.value("name"));
+                const auto dll = name(item.value("name"),true);
                 const auto functions = item.value("functions").toArray();
                 rows << QStringLiteral("%1 · %2 · 函数 %3").arg(title,dll).arg(functions.size());
                 for (const auto& function : functions) {
                     const auto symbol = function.toObject().value("name");
-                    if (symbol.isString()) rows << dll+"!"+name(symbol);
+                    const auto ordinal=function.toObject().value("ordinal").toInteger(-1);
+                    if (symbol.isString()) rows << dll+"!"+name(symbol,true);
+                    else if (ordinal>=0) rows << dll+"!#"+QString::number(ordinal);
                 }
             }
         }
@@ -70,7 +81,9 @@ inline QStringList coreRows(const QString& id, const QJsonObject& result) {
         rows << QStringLiteral("导出项 %1").arg(symbols.size());
         for (const auto& symbol : symbols) {
             const auto value = symbol.toObject().value("name");
-            if (value.isString()) rows << QStringLiteral("导出 ")+name(value);
+            const auto ordinal=symbol.toObject().value("ordinal").toInteger(-1);
+            if (value.isString()) rows << QStringLiteral("导出 ")+name(value,true);
+            else if (ordinal>=0) rows << QStringLiteral("导出 #")+QString::number(ordinal);
         }
     } else if (id=="inspect_pe_resources") {
         if (!result.value("resources").isArray()) return {};
@@ -79,7 +92,7 @@ inline QStringList coreRows(const QString& id, const QJsonObject& result) {
             const auto field = value.toObject();
             const auto number = field.value("id").toInt(-1);
             if (field.value("kind")=="id" && number>=0) return QStringLiteral("#%1").arg(number);
-            return name(field.value("name"));
+            return name(field.value("name"),true);
         };
         rows << QStringLiteral("PE 资源项 %1").arg(resources.size());
         for (const auto& resource : resources) {
@@ -115,6 +128,12 @@ inline QStringList coreRows(const QString& id, const QJsonObject& result) {
         rows << name(result.value("format")).toUpper()+QStringLiteral(" · 架构 ")+name(result.value("architecture"))
              << QStringLiteral("依赖库 %1 · 有版本要求的文件 %2 · 导入项 %3").arg(libraries).arg(versions).arg(imports);
         if (requirements.value("status")=="unreadable") rows << QStringLiteral("未能完整读取版本要求");
+        for (const auto& field : QStringList{"needed","imports"}) {
+            for (const auto& value : result.value(field).toArray()) {
+                const auto symbol=value.toObject().value("name");
+                if (symbol.isString()) rows << field+"="+name(symbol,true);
+            }
+        }
     } else if (id=="inspect_dwarf_units") {
         const auto units = result.value("total_units").toInt(-1);
         const auto sections = size(result.value("sections"));

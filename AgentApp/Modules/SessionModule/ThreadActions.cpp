@@ -38,11 +38,12 @@ QSet<QString> SessionModule::ProtectedThreads() const {
         }
     };
     if (opening_ || paging_ || PermissionChanging()) protect(current_);
-    for (auto it = recoveries_.constBegin(); it != recoveries_.constEnd(); ++it)
-        if (!RecoveryFor(it.key()).isEmpty()) protect(it.key());
     for (const auto& root : unverifiedRoots_) protect(root);
+    // A scope mismatch makes recovery text unavailable, not disposable.
+    // Only the roots in this project (and their ancestors) are affected.
     for (auto it = threads_.constBegin(); it != threads_.constEnd(); ++it)
-        if (invalidRecoveries_.contains(it.key()) || !inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
+        if (recoveries_.contains(it.key()) || invalidRecoveries_.contains(it.key())
+            || !inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
             || !it->queued.isEmpty() || (it->queueRequest && !it->queueReady)) protect(it.key());
     for (const auto& discovery : discovering_) protect(discovery.parent);
     for (const auto& request : requests_)
