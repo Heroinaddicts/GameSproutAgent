@@ -164,7 +164,24 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
     const bool il = fields["view"]=="il";
     const bool instructions = il && (data.contains("method") || target.contains("method"));
     const auto offset = qMax(0,data.value("offset").toInt());
-    if (data.value("next_offset").toInt(-1) <= offset && data.value("truncated").toBool())
+    const auto coverage = data.value("source_coverage").toObject();
+    if (!coverage.isEmpty()) {
+        const auto status = coverage.value("status").toString();
+        const bool filtered = coverage.value("filtered").toBool();
+        QStringList notes;
+        notes << (status == "complete" ? (filtered ? QStringLiteral("筛选范围内覆盖完整") : QStringLiteral("来源覆盖完整")) :
+                  status == "partial" ? QStringLiteral("来源仅部分覆盖，未返回的内容不代表不存在") :
+                                        QStringLiteral("来源覆盖范围未知"));
+        if (filtered && status != "complete") notes << QStringLiteral("已应用筛选");
+        if (data.value("next_offset").toInt(-1) > offset) notes << QStringLiteral("仍有下一页");
+        QStringList unmatched;
+        for (const auto& value : coverage.value("unmatched_type_names").toArray())
+            if (!value.toString().isEmpty()) unmatched << value.toString();
+        if (!unmatched.isEmpty()) notes << QStringLiteral("未匹配的类型：") + unmatched.join(QStringLiteral("、"));
+        const int unresolved = coverage.value("unresolved_filter_rows").toInt();
+        if (unresolved > 0) notes << QStringLiteral("%1 项无法判定是否符合筛选").arg(unresolved);
+        html += "<p style='color:#865217'>" + notes.join(QStringLiteral(" · ")).toHtmlEscaped() + "</p>";
+    } else if (data.value("next_offset").toInt(-1) <= offset && data.value("truncated").toBool())
         html += QStringLiteral("<p style='color:#58705e'>部分内容已截断，可缩小筛选范围。</p>");
     const auto count = items.size();
     const auto directions = data.value("directions").toArray();
@@ -192,6 +209,9 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
             notes << (target["query"].toString().startsWith("available:",Qt::CaseInsensitive)
                 ? QStringLiteral("未找到匹配的本地预览。取消勾选“仅本地预览”可查阅技能、指南和资料。")
                 : QStringLiteral("未找到匹配的官方工具。请清除关键词，或改用工具名称、用途、分组或 ID 搜索。"));
+        } else if (!coverage.isEmpty()) {
+            notes << (coverage.value("filtered").toBool() ? QStringLiteral("当前筛选下本页没有匹配项。") :
+                                                             QStringLiteral("本页没有条目。"));
         } else notes << (il && !instructions ? QStringLiteral("未找到匹配的方法，请修改筛选条件。")
                                               : QStringLiteral("没有匹配的条目"));
     }

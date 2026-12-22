@@ -23,7 +23,7 @@ class SessionModule final : public ISessionModule {
     struct QueueChange {
         QString thread, action, permission;
         quint64 view;
-        QList<QueuedInput> before;
+        QString fingerprint, turn, lastFinished;
         QJsonObject params;
         Reply done;
         bool checking = true;
@@ -42,7 +42,12 @@ class SessionModule final : public ISessionModule {
         QString name, preview, parent, provider, status, activeTurn, lastFinished, interrupting;
         QJsonArray activeFlags;
         QList<QueuedInput> queued;
+        QString queueFingerprint;
         quint64 queueRequest = 0;
+        QSet<QString> reviews;
+        bool strictReview = false, authRecovery = false;
+        void clearReviews() { reviews.clear(); strictReview = authRecovery = false; }
+        QJsonObject activityFlags() const;
         bool queueReady = false, queueLoading = false;
         AgentActivity activity;
         quint64 lastEvent = 0;
@@ -52,12 +57,20 @@ class SessionModule final : public ISessionModule {
         bool direct = false;
         bool posting = false;
         bool fresh = false;
-        QJsonObject usage, modelReroute, readState;
+        QJsonObject usage, modelReroute, readState, effectiveSandbox;
         QString reviewer;
         quint64 readStamp = 0, readPending = 0;
         bool busy() const { return status == "active" || !activeTurn.isEmpty(); }
         void setStatus(const QJsonObject& native);
         QString title(const QString& id) const;
+    };
+    struct ReleaseCheck {
+        enum Phase { Loaded, Children, ArchivedChildren, Terminals, Queue, Identity, Unsubscribe };
+        QString id;
+        AgentProject project;
+        QSet<QString> cursors;
+        quint64 waitingView = 0;
+        Phase phase = Loaded;
     };
     struct QueuePage {
         QList<QueuedInput> rows;
@@ -72,6 +85,7 @@ class SessionModule final : public ISessionModule {
         QJsonValue effort;
         QByteArray service;
         QString root;
+        bool subscribed = true;
     };
     enum class OpenStage { Initial, QueueChecked, Interrupted, Recheck };
     struct Page {
@@ -138,15 +152,17 @@ class SessionModule final : public ISessionModule {
     void SetProfile(const QString& profileId) override;
     void RenameThread(const QString& threadId, const QString& name) override;
     void DeleteThread(const QString& threadId) override;
-    void SteerQueued(const QString& id, ICodexAdapterModule::Reply done) override;
+    void SteerQueued(const QString& threadId, const QString& turnId, const QString& id,
+                     const QString& entryFingerprint, Reply done) override;
     void SteerNow(const QString& text, const QJsonArray& skills, ICodexAdapterModule::Reply done) override;
-    void RemoveQueued(const QString& id) override;
-    void StartQueued(const QString& threadId, const QString& id) override;
+    void RemoveQueued(const QString& threadId, const QString& id, const QString& entryFingerprint) override;
+    void StartQueued(const QString& threadId, const QString& id, const QString& entryFingerprint) override;
     void SetPlanMode(bool enabled) override;
     void ReadQueue(const QString& id, const std::shared_ptr<QueuePage>& page = {}, QString cursor = {});
     void ApplyQueueChange(const std::shared_ptr<QueueChange>& change);
     void FinishQueueChange(const std::shared_ptr<QueueChange>& change, const QString& error);
-    void QueueAction(const QString& submission, bool start);
+    void QueueAction(const QString& threadId, const QString& id, const QString& fingerprint, bool start);
+    void CheckQueueChange(const QString& action, QJsonObject params, Reply done);
     QString Input(const QString& text, const QJsonArray& skills, QJsonArray& input) const;
     QJsonArray QueueRows(const Thread& thread) const;
     bool CanSteerEntry(const QueuedInput& entry) const;
@@ -156,6 +172,9 @@ class SessionModule final : public ISessionModule {
     void FinishSteer(const std::shared_ptr<Steering>& op, const QString& error,
                      SteerResult result = SteerResult::Finished);
     void LoadRecovery(const QString& id);
+    QJsonObject RecoveryIssue() const;
+    void IsolateRecovery(QJsonObject params, Reply done);
+    void Quarantine(const std::shared_ptr<QueueChange>& change);
     bool PrepareRecovery(const Steering& op);
     bool StoreRecovery(const QString& thread, const QJsonObject& record);
     QJsonObject RecoveryFor(const QString& thread) const;
@@ -213,6 +232,10 @@ class SessionModule final : public ISessionModule {
     void ModelChanged();
     void SettingsUpdated(const QString& id, const QJsonObject& settings);
     void ChangeSettings(const QString& permission, bool plan, bool reconcile, const QString& model = {});
+    void ConsiderRelease();
+    void ReattachForSettings();
+    bool WaitForUnsubscribe();
+    void ProbeRelease(const std::shared_ptr<ReleaseCheck>& check, QString cursor = {});
     void ClearView(const QString& threadId = {});
     void ListThreads(QString cursor = {}, QStringList ids = {}, QSet<QString> seen = {});
     void ListBranches(const std::shared_ptr<Listing>& listing);
@@ -255,18 +278,21 @@ class SessionModule final : public ISessionModule {
     QString recoveryWarning_, recoveryWarningThread_;
     QJsonObject recoveries_;
     QSet<QString> loadedRecoveries_, invalidRecoveries_;
-    QJsonObject selected_, fullAccess_, stoppedTurns_;
+    QJsonObject selected_, fullAccess_, customAccess_, stoppedTurns_;
     QSet<QString> readOnly_, namedEmpty_;
     bool preferencesReadable_ = true;
     AgentProject project_;
     QHash<QString, Thread> threads_;
     QHash<QString, LiveThread> live_;
+    QHash<QString, std::shared_ptr<ReleaseCheck>> releases_;
+    QHash<QString, QByteArray> recoveryEvidence_;
     QHash<QString, std::shared_ptr<Steering>> steering_;
     QHash<QString, std::shared_ptr<QueueChange>> queueChanges_;
     QSet<QString> acceptedSteers_;
     QHash<QString, QHash<QPair<QString, QString>, QJsonArray>> patches_;
     std::shared_ptr<HistoryRequest> history_;
     std::shared_ptr<HistoryRequest> nextSearch_;
+    QHash<QString, QJsonObject> searchHits_;
     QSet<QString> renaming_, deleting_, removed_, archived_;
     QHash<QString, Discovery> discovering_;
     QSet<QString> unverifiedRoots_;

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -14,8 +15,6 @@ from xml.parsers import expat
 LIMIT = 16 << 20
 EXTENSIONS = {"js": (".js", ".cjs", ".mjs"), "ts": (".ts",), "wasm": (".wasm", ".wat"),
               "python": (".py",), "java": (".java",), "android-java": (".java",), "android-res": (".xml",)}
-PROGRAMS = Path("C:/Program Files")
-UNITY = PROGRAMS / "Unity/Hub/Editor"
 TYPESCRIPT = "3ae902c92cc44dace175c0e69e13a4b0899f6983c6121d76b9ab8dd5795e7675"
 WABT = {
     "wasm-validate": "4939f4bcc66b8b0370685f656c1a33df068f5d1b245b75c94b10c74ffdd946a3",
@@ -25,26 +24,26 @@ WABT = {
 }
 
 
-def installed(base, pattern):
-    if os.name != "nt":
-        return None
-    for item in sorted(base.glob(pattern), reverse=True):
-        if item.is_file() and item.resolve() == item:
-            return item
-    return None
+HELPER = Path(__file__).absolute().parents[2] / "dotnet-engineering/scripts/host_tools.py"
+HOST = runpy.run_path(str(HELPER)) if HELPER.is_file() else None
+
+
+def registered(*names):
+    try:
+        if HOST:
+            return HOST["selected"](*names)
+    except (ValueError, KeyError, OSError, TypeError):
+        pass
+    # A detached or altered package has no authority to start external tools.
+    return dict.fromkeys(("python", *names))
 
 
 def tools():
     package = Path(__file__).resolve().parents[2]
     deployed = package.parent / "EngineeringTools" if package.name == "AgentSkills" else None
-    java = installed(UNITY, "*/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK/bin/javac.exe")
-    sdk = java.parents[2] / "SDK" if java else None
-    return {"python": Path(sys.executable), "node": installed(PROGRAMS / "Microsoft Visual Studio",
-            "*/*/MSBuild/Microsoft/VisualStudio/NodeJs/node.exe"),
+    return {**registered("node", "javac", "android.jar", "aapt2"),
             "typescript": verified(deployed, "typescript/lib/typescript.js", TYPESCRIPT),
-            **{name: verified(deployed, "wabt/bin/" + name + ".exe", digest) for name, digest in WABT.items()},
-            "javac": java, "android.jar": installed(sdk, "platforms/android-*/android.jar") if sdk else None,
-            "aapt2": installed(sdk, "build-tools/*/aapt2.exe") if sdk else None}
+            **{name: verified(deployed, "wabt/bin/" + name + ".exe", digest) for name, digest in WABT.items()}}
 
 
 def verified(folder, relative, digest):
@@ -190,7 +189,7 @@ def project_check(config, chain, work):
            "--disallow-code-generation-from-strings", "--max-old-space-size=512",
            "--allow-fs-read=" + str(tree), "--allow-fs-read=" + str(compiler.parent),
            "--eval", PROJECT_CHECK, compiler]
-    proc = subprocess.run(cmd, cwd=work, env={"SystemRoot": "C:\\Windows", "USERPROFILE": str(work)},
+    proc = subprocess.run(cmd, cwd=work, env={"SystemRoot": str(HOST["system_root"]()), "USERPROFILE": str(work)},
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
     if proc.returncode:
         raise ValueError("TypeScript project could not be checked with isolated inputs and no plugins")
@@ -209,7 +208,7 @@ def check(mode, path, data, chain, work):
         return "CPython"
     output = work / "compiled"
     payload = None
-    env = {"SystemRoot": "C:\\Windows", "TEMP": str(work), "TMP": str(work), "USERPROFILE": str(work)}
+    env = {"SystemRoot": str(HOST["system_root"]()), "TEMP": str(work), "TMP": str(work), "USERPROFILE": str(work)}
 
     def invoke(argv, content=None):
         proc = subprocess.run(argv, input=content or b"", cwd=work, env=env, capture_output=True, timeout=40)
@@ -289,6 +288,8 @@ def main():
     try:
         if Path(tempfile.gettempdir()).resolve().is_relative_to(Path.cwd()):
             raise ValueError("scratch must be outside the project")
+        if not chain["python"]:
+            raise ValueError("Incomplete Windows skill package. Run Setup.ps1")
         with tempfile.TemporaryDirectory(prefix="web-check-") as scratch:
             if args.mode == "ts-project":
                 result = project_check(args.file, chain, Path(scratch))

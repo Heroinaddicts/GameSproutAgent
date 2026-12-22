@@ -38,7 +38,7 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
                     QUrl(draft.baseUrl.trimmed(),QUrl::StrictMode), QUrl::StripTrailingSlash);
             });
         });
-        hint->setText(QStringLiteral("设置先保存在本机，新增服务或更换默认服务需经 Codex 确认。") +
+        hint->setText(QStringLiteral("保存时会向 Codex 核对配置，确认成功后才更新本机设置。") +
                       (detached ? QStringLiteral("移除服务或更改地址后，相关会话仍可查看历史，但无法再用原服务继续。")
                                 : QStringLiteral("仅修改模型时由 Codex 核对会话设置。更换密钥或上下文配置后需重新核对服务。")));
     };
@@ -284,7 +284,17 @@ void ModelSettingsDialog::readModels() {
 }
 
 void ModelSettingsDialog::save() {
+    if (!isEnabled()) return;
+    resetCatalog();
+    setEnabled(false);
+    error_->setText(QStringLiteral("正在向 Codex 核对模型服务，请稍候…"));
+    const auto finish = [guard=QPointer<ModelSettingsDialog>(this)](const QString& error) {
+        if (!guard) return;
+        guard->setEnabled(true);
+        if (error.isEmpty()) guard->accept();
+        else guard->error_->setText(error);
+    };
     QString error;
-    if (settings_.SaveModelSettings(draft_, error)) accept();
-    else error_->setText(error.isEmpty() ? QStringLiteral("无法保存模型配置。") : error);
+    if (!settings_.SaveModelSettings(draft_,error,finish))
+        finish(error.isEmpty() ? QStringLiteral("无法保存模型配置。") : error);
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include "PressBinding.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -15,6 +16,7 @@ class ISessionModule;
 class IToolRunModule;
 class QAction;
 class QComboBox;
+class QBoxLayout;
 class QCheckBox;
 class QDialog;
 class QLabel;
@@ -46,6 +48,7 @@ private:
     void editThread(bool deleting);
     void threadHistoryAction(const QString& action);
     void browseHistory(bool archived);
+    void showSearchHit(const QJsonObject& hit);
     void setReadState();
     enum class Catalog { Permissions, Skills, Terminals };
     void showCatalog(Catalog kind);
@@ -67,8 +70,10 @@ private:
     void submitDraft(const QString& text, const QJsonArray& skills, bool steer);
     bool selectedSkills(const QJsonObject& state, QJsonArray& selected);
     void confirmSteerSkill(bool immediate, const QString& text, std::function<void()> proceed);
-    void steerQueued();
+    void steerQueued(const QJsonObject& target);
+    QJsonObject queueTarget(bool head) const;
     void reviewRecovery();
+    void reviewRecoveryIssue();
     void editQueued();
     QDialog* sessionDialog(const char* name, const QString& title);
     bool dialogCurrent(const QDialog* dialog, const QJsonObject& state) const;
@@ -117,13 +122,14 @@ private:
     QPushButton* reconnect_ = nullptr;
     QPushButton *earlier_ = nullptr, *latest_ = nullptr, *stop_ = nullptr, *send_ = nullptr, *rea_ = nullptr;
     QPushButton *steer_ = nullptr, *steerNow_ = nullptr, *recover_ = nullptr, *removeQueued_ = nullptr;
-    QPushButton *startQueued_ = nullptr, *editQueued_ = nullptr;
+    QPushButton *startQueued_ = nullptr, *editQueued_ = nullptr, *reviewIssue_ = nullptr;
     QCheckBox* plan_ = nullptr;
     QComboBox* queue_ = nullptr;
     QWidget* queueBar_ = nullptr;
     ChatTranscript *history_ = nullptr, *thinking_ = nullptr;
     RequestPanel* requests_ = nullptr;
     QPlainTextEdit* input_ = nullptr;
+    QBoxLayout* composer_ = nullptr;
     QComboBox *model_ = nullptr, *permission_ = nullptr, *skill_ = nullptr;
     QPointer<ReaAnalysisDialog> preview_;
     QPointer<QDialog> recoveryDialog_;
@@ -131,9 +137,13 @@ private:
     QPointer<QDialog> historyDialog_;
     QPointer<QDialog> sessionDialog_;
     QJsonArray threads_, skills_, queued_, projected_, conversationRows_, summaryRows_;
-    QSet<QString> waiting_, collapsed_;
+    enum class Activity { Approval, Input, Optional, Authentication, Reviewing, StrictReview };
+    static QString activityLabel(Activity activity,bool compact=false);
+    QHash<QString,Activity> waiting_;
+    QSet<QString> collapsed_;
     QString projectId_, threadId_, profileId_, mode_, steerTurn_;
-    QString stopTurn_, pressedThread_, pressedTurn_, queuedThread_, queuedHead_;
+    PressBinding queuePress_{this};
+    QString stopTurn_, pressedThread_, pressedTurn_, queueFingerprint_, queueTurn_;
     bool projectsChanged_ = true, modelsChanged_ = true, canSend_ = false, compact_ = false;
     bool readOnly_ = false, subAgent_ = false;
     bool projectPending_ = false, canSteer_ = false, canReorder_ = false;

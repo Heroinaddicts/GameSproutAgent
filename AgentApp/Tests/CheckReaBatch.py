@@ -31,13 +31,15 @@ def check(app, base):
 
     python = [sys.executable, "-I", "-S", "-B"]
     tool = json.loads(run(*python, cpp, "probe"))
-    compiler = Path(tool["compiler"])
-    env["PATH"] = str(compiler.parent) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32")
+    compiler, linker = Path(tool["compiler"]), Path(tool["linker"])
+    assert compiler.is_absolute() and compiler.is_file() and compiler.name.lower() == "cl.exe"
+    assert linker.is_absolute() and linker.is_file() and linker.name.lower() == "link.exe"
+    assert compiler.parent.samefile(linker.parent)
     (work / "Example.c").write_text(
         "__declspec(dllexport) int Increment(int x) {return x+1;}\n"
         "__declspec(dllexport) int Twice(int x) {return x+x;}\n", encoding="ascii")
-    run(compiler, "/nologo", "/LD", "/Zl", "Example.c", "/link", "/NOENTRY", "/NODEFAULTLIB")
-    env["PATH"] = str(work)
+    run(compiler, "/nologo", "/c", "/Zl", "Example.c")
+    run(linker, "/NOLOGO", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/OUT:Example.dll", "Example.obj")
     (work / "Example.csproj").write_text(
         '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
         '<AssemblyName>Managed</AssemblyName></PropertyGroup></Project>')

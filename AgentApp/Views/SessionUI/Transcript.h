@@ -9,6 +9,7 @@ class ChatTranscript final : public FollowTextBrowser {
 public:
     ChatTranscript();
     void display(const QJsonArray& messages, bool switched, bool busy);
+    bool highlightHit(const QJsonObject& hit);
     std::function<void(const QString&, const QString&)> readOutput;
 
 private:

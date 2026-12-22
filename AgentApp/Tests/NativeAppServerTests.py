@@ -34,6 +34,7 @@ REMOVED = "withdrawn-control-input"
 QUEUED = "deferred-control-input"
 PROBE = "call-control-preview"
 TERMINAL_INPUT = "isolated-background-terminals"
+PROFILE_INPUT = "isolated-permission-profile"
 SLEEP = "Start-Sleep -Seconds 30" if os.name == "nt" else "/bin/sleep 30"
 TERMINAL_CALLS = ("call-sleep-first", "call-sleep-second")
 TOOL = {"type": "function", "name": "rea_inspect", "description": "Inspect a local test fixture",
@@ -122,6 +123,9 @@ class Responses(BaseHTTPRequestHandler):
                 key = item["call_id"]
                 assert key not in outputs, "duplicated tool output"
                 outputs[key] = item["output"]
+        if PROFILE_INPUT in text:
+            assert not outputs
+            return "profile-selection", answer("profile-reply")
         if TERMINAL_INPUT in text:
             assert {"exec_command", "write_stdin"} <= {t.get("name") for t in body["tools"]}
             assert list(outputs) == list(TERMINAL_CALLS[:len(outputs)])
@@ -516,6 +520,7 @@ def check_read_state(server, thread):
     marked = update(first, "unread")
     stale = server.rpc("thread/readState/update", threadId=thread, expectedRevision=first["revision"],
                        operation={"type": "read"})
+    assert "result" not in stale and stale["error"]["code"] == -32600
     assert stale["error"]["data"] == {"reason": "readStateConflict", "readState": marked}
     assert read() == marked
     return update(marked, "read")
@@ -537,6 +542,68 @@ def check_search(server, thread, turn, items):
         assert row["snippet"][span["start"]:span["end"]].lower() == "parent"
     assert not server.request("thread/searchOccurrences", threadId=thread, searchTerm="fixture-missing-file")["data"]
     print("Native history: matching visible messages and read state revisions verified", flush=True)
+
+
+def verify_profiles(exe, root, peer):
+    # Both names have the same legacy sandbox. Only activePermissionProfile
+    # can prove which one the native thread actually selected.
+    home, work = root / "profile-home", root / "profile-work"
+    home.mkdir()
+    work.mkdir()
+    (home / "config.toml").write_text(
+        "default_permissions = ':read-only'\n"
+        "[permissions.audit]\nextends = ':read-only'\n"
+        "[permissions.review]\nextends = ':read-only'\n", encoding="ascii")
+    options = thread_options(peer, work)
+    del options["sandbox"]
+    begin = len(peer.steps)
+
+    def check(result, selected):
+        thread = confirm(result, options)
+        assert result["activePermissionProfile"] == {"id": selected, "extends": ":read-only"}
+        assert result["thread"]["projectId"] == project
+        return thread
+
+    with native(exe, home, peer) as server:
+        project = server.request("project/create", name="Native profiles", roots=[{"path": str(work)}],
+                                 idempotencyKey="profile-fixture")["project"]["id"]
+        assert project
+        catalog = server.request("permissionProfile/list", cwd=str(work))
+        assert not catalog["nextCursor"]
+        allowed = {row["id"] for row in catalog["data"] if row["allowed"] is True}
+        assert {"audit", "review"} <= allowed
+        started = server.request("thread/start", **options, permissions="audit", projectId=project,
+                                 historyMode="paginated")
+        thread = check(started, "audit")
+        refused = server.rpc("thread/settings/update", threadId=thread, permissions="review",
+                             sandboxPolicy=dict(type="readOnly", networkAccess=False))
+        assert "result" not in refused and refused["error"]["code"] == -32600
+        mark = len(server.events)
+        assert server.request("thread/settings/update", threadId=thread, permissions="review",
+                              approvalPolicy="on-request") == {}
+        effective = notification(server, mark, "thread/settings/updated", thread)["threadSettings"]
+        assert effective["activePermissionProfile"] == {"id": "review", "extends": ":read-only"}
+        assert effective["sandboxPolicy"] == started["sandbox"]
+        assert effective["approvalPolicy"] == "on-request" and effective["approvalsReviewer"] == "user"
+        assert Path(effective["cwd"]).samefile(work) and len(peer.steps) == begin
+        mark = len(server.events)
+        turn = start_input(server, thread, PROFILE_INPUT)
+        finished = notification(server, mark, "turn/completed", thread)["turn"]
+        assert finished["id"] == turn["id"] and finished["status"] == "completed" and not finished.get("error")
+        check_queue(server, thread, [])
+        # A loaded thread ignores overrides. Its actual identity wins.
+        hot = server.request("thread/resume", **options, threadId=thread, permissions="audit", excludeTurns=True)
+        assert check(hot, "review") == thread
+    with native(exe, home, peer) as server:
+        # No permission override when reopening a persisted native selection.
+        restored = {k: v for k, v in options.items() if k != "approvalPolicy"}
+        cold = server.request("thread/resume", **restored, threadId=thread, excludeTurns=True)
+        assert check(cold, "review") == thread
+        fork = server.request("thread/fork", **options, threadId=thread, permissions="audit", excludeTurns=True)
+        assert check(fork, "audit") != thread and fork["thread"]["forkedFromId"] == thread
+        assert check(server.request("thread/resume", threadId=thread, excludeTurns=True), "review") == thread
+    assert peer.steps[begin:] == ["profile-selection"] and not list(work.iterdir())
+    print("Named permissions: start, settings, warm and cold resume, and isolated fork verified", flush=True)
 
 
 def check_catalogs(server, work):
@@ -627,6 +694,16 @@ def check_settings(server, thread, options):
     # before the next one. No inference is made at elevated access.
     update("default", "dangerFullAccess", approvalPolicy="never", sandboxPolicy=dict(type="dangerFullAccess"))
     update("default", "readOnly", approvalPolicy="on-request", sandboxPolicy=dict(type="readOnly", networkAccess=False))
+    # A successful unsubscribe can leave the thread loaded. Reattach to
+    # the original effective configuration before the same-provider switch.
+    released = server.request("thread/unsubscribe", threadId=thread)
+    assert released["status"] == "unsubscribed"
+    loaded = server.request("thread/loaded/list")
+    assert loaded["nextCursor"] is None and thread in loaded["data"]
+    check_queue(server, thread, [])
+    restored = server.request("thread/resume", threadId=thread, excludeTurns=True)
+    assert confirm(restored, options) == thread and restored["thread"]["status"]["type"] == "idle"
+    assert restored["thread"]["canAcceptDirectInput"] is True
     update("default", "readOnly", model="gpt-5.4")
     update("default", "readOnly", model=MODEL)
     assert server.peer.steps[begin:] == ["controls-plan"]
@@ -896,6 +973,7 @@ def main():
         service.start()
         try:
             verify(exe, Path(temp), peer)
+            verify_profiles(exe, Path(temp), peer)
             verify_controls(exe, Path(temp), peer)
             for retain in (False, True):
                 verify_interrupted(exe, Path(temp), peer, retain=retain)

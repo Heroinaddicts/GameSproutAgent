@@ -1,6 +1,8 @@
 """Test static Web checks and REA's isolated local module resolver on synthetic inputs."""
 import argparse
+from contextlib import chdir
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,43 @@ import struct
 import subprocess
 import sys
 import tempfile
+from unittest.mock import Mock
+
+
+def check_web_scratch(scripts, root):
+    """Real Windows delete locks, with a deterministic release at the first backoff."""
+    def imported(path):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    skill = imported(scripts / "rea_web.py")
+    skill.backend = imported(scripts.parents[1] / "dotnet-engineering/scripts/backend.py")
+    skill.web = imported(scripts / "web.py")
+    assert skill.wabt() == scripts.parents[2] / "EngineeringTools/wabt/bin"
+    skill.time = Mock()
+    with skill.scratch(root) as work:
+        lock = (work / "locked.dat").open("xb")
+        skill.time.sleep.side_effect = lambda delay: lock.close()
+    assert lock.closed and not work.exists()
+    skill.time.sleep.assert_called_once()
+
+    # A persistent lock must surface as a failure, never as a valid analysis.
+    skill.time = Mock()
+    lock = None
+    try:
+        with skill.scratch(root) as work:
+            lock = (work / "locked.dat").open("xb")
+    except skill.Refused as exc:
+        assert 0 < skill.time.sleep.call_count <= 8 and str(work) not in str(exc)
+    else:
+        raise AssertionError("Permanent cleanup failure was suppressed")
+    finally:
+        if lock:
+            lock.close()
+    assert work.parent == root and work.name.startswith("web-rea-")
+    shutil.rmtree(work)
 
 
 def completeness():
@@ -52,6 +91,9 @@ def exercise(app, root):
     project, home = root / "project space", root / "home"
     project.mkdir()
     home.mkdir()
+    with chdir(project):
+        check_web_scratch(scripts, home)
+    assert not list(home.iterdir())
     env = {key: value for key, value in os.environ.items() if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
     env.update({key: str(home) for key in ("TEMP", "TMP", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA")})
     env.update(PATH=str(project), NODE_OPTIONS="--require=absent", NODE_PATH=str(project),

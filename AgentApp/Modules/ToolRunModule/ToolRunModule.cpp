@@ -1,6 +1,7 @@
 #include "ToolRunModule.h"
 #include "IProjectModule.h"
 #include "ReaInspect.h"
+#include "../Shared/ReaGuidance.h"
 #include <QtConcurrent/QtConcurrentRun>
 #include <QThreadPool>
 #include <QThreadStorage>
@@ -45,8 +46,30 @@ struct ToolRunModule::Inspection {
 
 };
 
+struct ToolRunModule::Resolution {
+    QFuture<ReaRuntime::Runtime> result;
+    RuntimeCompletion done;
+};
+
+void ToolRunModule::ResolveReaRuntime(const QString& project,RuntimeCompletion done) {
+    if (!done) return;
+    if (!projects_ || project.isEmpty()) return done({},{});
+    auto job=std::make_shared<Resolution>();
+    job->done=std::move(done);
+    job->result=QtConcurrent::run(&verifier_,[project,root=ToolProcess::hostSettings().reaRoot] {
+        const auto engine=ReaRuntime::runtime(project,root);
+        const auto families=ReaRuntime::verifiedCatalog(engine).value("toolFamilies").toObject();
+        if (ReaGuidance::tools().isEmpty()) return ReaRuntime::Runtime{};
+        for (const auto& tool : ReaGuidance::tools())
+            if (!families.contains(tool.toString())) return ReaRuntime::Runtime{};
+        return engine;
+    });
+    resolutions_.append(job);
+}
+
 bool ToolRunModule::Initialize(AgentApp::AgentModuleApi* api) {
     ToolProcess::hostSettings(QCoreApplication::instance());
+    verifier_.setMaxThreadCount(1);
     for (int i=0;i<2;++i) workers_.append(std::make_shared<Worker>());
     return AgentGetModule(api, projects_, ProjectModule) != nullptr;
 }
@@ -156,6 +179,13 @@ void ToolRunModule::inspect(const QString& projectId, const QJsonObject& args,
 }
 
 void ToolRunModule::Update(AgentApp::AgentModuleApi*) {
+    const auto pending=resolutions_;
+    for (const auto& job : pending) {
+        if (!job->result.isFinished() || !resolutions_.removeOne(job)) continue;
+        const auto runtime=job->result.result();
+        if (runtime.current()) job->done(runtime.node,runtime.package);
+        else job->done({},{});
+    }
     const auto snapshot = inspections_;
     for (const auto& job : snapshot) {
         if (!job->result.isFinished() || !inspections_.removeOne(job)) continue;
@@ -182,6 +212,9 @@ void ToolRunModule::Update(AgentApp::AgentModuleApi*) {
 void ToolRunModule::Release(AgentApp::AgentModuleApi*) {
     if (projects_ && subscription_) projects_->Unsubscribe(subscription_);
     subscription_ = 0;
+    verifier_.clear();
+    verifier_.waitForDone();
+    resolutions_.clear();
     for (const auto& job : inspections_) job->invalidated.store(true);
     for (const auto& worker : workers_) if (!worker->session.isEmpty()) worker->revoke();
     for (const auto& worker : workers_) worker->pool.waitForDone();

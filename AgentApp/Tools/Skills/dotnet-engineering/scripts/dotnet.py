@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import runpy
+from functools import partial
 import subprocess
 import sys
 import sysconfig
@@ -28,7 +30,6 @@ X86 = machine(r"\CurrentVersion", "ProgramFilesDir (x86)")
 WINDOWS = machine(r" NT\CurrentVersion", "SystemRoot")
 HOST = {"win-arm64": "arm64", "win-amd64": "amd64", "win32": ""}[sysconfig.get_platform()]
 ROOT = Path.cwd().resolve()
-DOTNET = PF / "dotnet"
 # This skill can also be run without the installer. Only trust the two
 # pinned reference packages, including after a deployment has been moved.
 STANDARD_PACKAGES = {
@@ -60,39 +61,38 @@ def reference_feed():
     return dict(result, ready=True)
 
 
+def selection(*names):
+    helper = Path(__file__).absolute().with_name("host_tools.py")
+    return runpy.run_path(str(helper))["selected"](*names)
+
+
+def build_tools():
+    return selection("msbuild", "dotnet", "ildasm", "sdk", "roslyn", "nuget", "vstest")
+
+
 def installed(*paths):
-    for path in paths:
-        if path.is_file() and any(path.resolve().is_relative_to(base) for base in (PF, X86)):
-            return str(path.resolve())
-    return None
+    return next((str(p) for p in paths if p.is_file() and p.resolve(strict=True) == p), None)
 
 
-def inventory():
-    vs = sorted(PF.glob("Microsoft Visual Studio/*/*/MSBuild/Current/Bin"), reverse=True)
-    netfx = sorted((X86 / "Microsoft SDKs/Windows/v10.0A/bin").glob("NETFX * Tools"), reverse=True)
-    sdks = {}
-    for sdk in sorted((DOTNET / "sdk").glob("*")):
-        if sdk.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+[-.\w]*", sdk.name):
-            sdks[sdk.name] = {
-                "msbuild": installed(sdk / "MSBuild.dll"),
-                "roslyn": installed(sdk / "Roslyn/bincore/csc.dll"),
-                "nuget": installed(sdk / "NuGet.CommandLine.XPlat.dll"),
-                "vstest": installed(sdk / "vstest.console.dll"),
-                "apiCompat": installed(*sdk.glob("Sdks/Microsoft.NET.Sdk/tools/net*.*/Microsoft.DotNet.ApiCompat.Task.dll")),
-            }
+def inventory(chosen):
+    dotnet, sdk = chosen["dotnet"].parent, chosen["sdk"].parent
+    vs = chosen["msbuild"].parents[4]
+    sdks = {sdk.name: {
+        "msbuild": str(chosen["sdk"]), "roslyn": str(chosen["roslyn"]),
+        "nuget": str(chosen["nuget"]), "vstest": str(chosen["vstest"]),
+        "apiCompat": installed(*sdk.glob("Sdks/Microsoft.NET.Sdk/tools/net*.*/Microsoft.DotNet.ApiCompat.Task.dll")),
+    }}
     refs = X86 / "Reference Assemblies/Microsoft/Framework/.NETFramework"
     return {
-        "host": HOST, "dotnet": installed(DOTNET / "dotnet.exe"), "sdks": sdks,
+        "host": HOST, "dotnet": str(chosen["dotnet"]), "sdks": sdks,
         "netstandard20Feed": reference_feed(),
-        "ildasm": installed(*(sdk / arch / "ildasm.exe" for sdk in netfx
-                              if re.fullmatch(r"NETFX \d+\.\d+(?:\.\d+)? Tools", sdk.name)
-                              for arch in (("x64", "") if HOST else ("",)))),
-        "referencePacks": sorted(str(p) for p in (DOTNET / "packs").glob("*.Ref/*/ref/*") if any(p.glob("*.dll"))),
+        "ildasm": str(chosen["ildasm"]),
+        "referencePacks": sorted(str(p) for p in (dotnet / "packs").glob("*.Ref/*/ref/*") if any(p.glob("*.dll"))),
         "frameworkPacks": sorted(str(p.parent) for p in refs.glob("v*/mscorlib.dll") if p.is_file()),
-        "msbuild": installed(*(p / HOST / "MSBuild.exe" for p in vs)),
-        "frameworkRoslyn": installed(*(p / "Roslyn/csc.exe" for p in vs)),
-        "frameworkVstest": installed(*(p.parents[2] / "Common7/IDE/Extensions/TestPlatform" / name
-                                       for p in vs for name in (f"vstest.console.{HOST}.exe", "vstest.console.exe"))),
+        "msbuild": str(chosen["msbuild"]),
+        "frameworkRoslyn": installed(vs / "MSBuild/Current/Bin/Roslyn/csc.exe"),
+        "frameworkVstest": installed(*(vs / "Common7/IDE/Extensions/TestPlatform" / name
+                                       for name in (f"vstest.console.{HOST}.exe", "vstest.console.exe"))),
     }
 
 
@@ -204,8 +204,8 @@ def capture(command, home, env):
 
 
 def reconstruction(tool, members, tokens, snapshot, home, env):
-    options = ["/text", "/nobar", "/tokens", "/noca"]
-    listing = capture([tool, *options, snapshot], home, env).decode("mbcs")
+    options = ["/utf8", "/tokens", "/noca"]
+    listing = capture([tool, *options, snapshot], home, env).decode("utf-8-sig")
     # Extract whole ILDasm declarations by their printed MethodDef tokens.
     # Only REA interprets metadata and computes the per-build method locks.
     marker = re.compile(r"(?m)^([ \t]*)(?:\.method[ \t]+/\*(06[0-9a-fA-F]{6})\*/|\}[ \t]+// end of method[^\r\n]*)")
@@ -272,7 +272,7 @@ def inspection_environment(temp):
                 HOME=temp, APPDATA=temp, LOCALAPPDATA=temp)
 
 
-def prepare(args, found):
+def prepare(args):
     importing = args.action == "prepare-import"
     if (not args.project or not args.output or args.feed or args.baseline or args.sarif
             or bool(args.method) != importing or bool(args.evidence) == importing):
@@ -280,12 +280,13 @@ def prepare(args, found):
     target = data_path(args.project, {".dll", ".exe"})
     output = data_path(args.output, {".json"}, new=True)
     if importing:
-        if not found["ildasm"]:
-            raise PreparationError("Install the Microsoft .NET Framework SDK with ILDasm and check probe")
         if len(set(args.method)) != len(args.method) or not all(re.fullmatch("0x06[0-9a-f]{6}", t) for t in args.method):
             raise PreparationError("Specify distinct MethodDef tokens from this build")
     else:
         payload = observations(args.evidence)
+    # Both operations use the independently verified REA package. Only
+    # importing invokes ILDasm. Neither operation starts the .NET SDK.
+    chosen = selection("ildasm") if importing else selection()
     assembly = read_input(target, ASSEMBLY_LIMIT)
     digest = hashlib.sha256(assembly).hexdigest()
     with tempfile.TemporaryDirectory(prefix="managed-check-") as temp:
@@ -309,7 +310,7 @@ def prepare(args, found):
                 or source["normalized_result"]["artifact"]["sha256"] != digest):
             raise PreparationError("Unexpected REA input identity")
         if importing:
-            payload = reconstruction(found["ildasm"], source["normalized_result"], args.method, snapshot, home, env)
+            payload = reconstruction(chosen["ildasm"], source["normalized_result"], args.method, snapshot, home, env)
         if len(payload) > DOCUMENT_LIMIT:
             raise PreparationError("Select fewer items to fit the 4 MiB document limit")
         # Only the private CLI validation request contains the managed source.
@@ -340,15 +341,25 @@ def prepare(args, found):
     print(json.dumps(dict(ok=True, operation=action.replace("-", "_"), accepted=count)))
 
 
-def sdk_environment(home, packages):
+def sdk_environment(chosen, home, packages):
     temp = str(home)
+    dotnet = chosen["dotnet"].parent
+    # Resolve the CLI SDK from a neutral working directory. Never resolve a
+    # project-supplied SDK search path or consult the interactive CLI profile.
+    if any(os.path.lexists(p / "global.json") for p in (home, *home.parents)):
+        raise ValueError("Choose an isolated scratch directory without global.json")
     env = dict(SystemRoot=str(WINDOWS), WINDIR=str(WINDOWS), ProgramFiles=str(PF), ProgramW6432=str(PF),
-               PATH=f"{DOTNET};{WINDOWS / 'System32'}", DOTNET_ROOT=str(DOTNET),
+               PATH=f"{dotnet};{WINDOWS / 'System32'}", DOTNET_ROOT=str(dotnet),
+               DOTNET_MULTILEVEL_LOOKUP="0",
                TEMP=temp, TMP=temp, USERPROFILE=temp, HOME=temp, APPDATA=temp, LOCALAPPDATA=temp,
                DOTNET_CLI_HOME=temp, DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
                DOTNET_GENERATE_ASPNET_CERTIFICATE="false", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
                NUGET_PACKAGES=str(packages), NUGET_CERT_REVOCATION_MODE="offline", NUGET_XMLDOC_MODE="skip",
                MSBUILDDISABLENODEREUSE="1", MSBUILDUSESERVER="0", VSCMD_SKIP_SENDTELEMETRY="1")
+    if "sdk" in chosen:
+        sdks = str(chosen["sdk"].parent / "Sdks")
+        env.update(MSBuildSDKsPath=sdks, DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR=str(dotnet),
+                   DOTNET_MSBUILD_SDK_RESOLVER_SDKS_DIR=sdks)
     env["ProgramFiles(x86)"] = str(X86)
     return env, ["-p:UseSharedCompilation=false", "-p:NuGetAudit=false", "-nr:false", "-noAutoResponse"]
 
@@ -403,19 +414,28 @@ def main():
     parser.add_argument("--output", help="New JSON file for material, or a new directory for C# export or build")
     parser.add_argument("--references", help="Project directory of approved assembly references")
     args = parser.parse_args()
-    found = inventory()
     action = args.action
-    if action == "api-compare":
-        return rebuild_skill().compare_api(args, found, data_path, sdk_environment, check_artifact)
-    if action in ("reconstruct", "verify-build", "reconstruct-set", "verify-set"):
+    if action in ("api-compare", "reconstruct", "verify-build", "reconstruct-set", "verify-set"):
+        # ILSpyCmd and ApiCompat run as packaged DLLs. Verify the host and
+        # shared runtime here and the tool's complete tree in rebuild.probe.
+        # Compilation also uses the SDK, Roslyn and every targeting pack.
+        if action in ("verify-build", "verify-set"):
+            chosen = build_tools()
+            found = inventory(chosen)
+        else:
+            chosen = selection("dotnet")
+            found = {"dotnet": str(chosen["dotnet"])}
+        environment = partial(sdk_environment, chosen)
         rebuild = rebuild_skill()
+        if action == "api-compare":
+            return rebuild.compare_api(args, found, data_path, environment, check_artifact)
         group = rebuild_skill("multi") if action.endswith("-set") else None
-        return rebuild.run(args, found, data_path, sdk_environment, offline_restore, check_artifact, group)
+        return rebuild.run(args, found, data_path, environment, offline_restore, check_artifact, group)
     if args.references is not None:
         parser.error("--references applies only to reconstruct")
     if action in ("prepare-import", "prepare-observations"):
         try:
-            prepare(args, found)
+            prepare(args)
             return 0
         except PreparationError as exc:
             message = str(exc)
@@ -426,6 +446,7 @@ def main():
     if args.method or args.evidence or args.output:
         parser.error("--method, --evidence and --output apply only to document preparation")
     if action == "probe":
+        found = inventory(build_tools())
         rebuild = rebuild_skill()
         found["ilspycmd"] = rebuild.probe(found["dotnet"])
         found["apiCompat"] = rebuild.probe(found["dotnet"], api=True)
@@ -442,18 +463,30 @@ def main():
         parser.error("--feed is for restore, --baseline is required only for api")
     if args.sarif and (action != "build" or target.suffix.lower() != ".csproj"):
         parser.error("--sarif requires a single C# build")
+    chosen = build_tools()
+    found = inventory(chosen)
+    for folder in (target.parent, *target.parents[1:]):
+        config = folder / "global.json"
+        if os.path.lexists(config):
+            if not config.is_relative_to(ROOT) or config.resolve(strict=True) != config or config.stat().st_size > 65536:
+                raise ValueError("SDK selection is outside the approved project")
+            declared = json.loads(config.read_text(encoding="utf-8-sig"))
+            sdk_policy = declared.get("sdk", {}) if isinstance(declared, dict) else None
+            if (not isinstance(sdk_policy, dict) or set(sdk_policy) - {"version", "rollForward", "allowPrerelease"}
+                    or sdk_policy.get("version", next(iter(found["sdks"]))) not in found["sdks"]):
+                raise ValueError("This project's SDK selection does not match Setup.ps1")
     with tempfile.TemporaryDirectory(prefix="dotnet-check-") as temp:
         home = Path(temp)
         work = local("obj/agentapp-dotnet", new=True)
         work.mkdir(parents=True, exist_ok=True)
-        env, flags = sdk_environment(home, local("obj/agentapp-dotnet/packages", new=True))
+        env, flags = sdk_environment(chosen, home, local("obj/agentapp-dotnet/packages", new=True))
         if action == "msbuild":
             cmd = [need(found["msbuild"], "Visual Studio MSBuild"), target, "-t:Build",
                    "-p:Configuration=" + args.config, *flags]
         elif action == "framework-test":
             cmd = [need(found["frameworkVstest"], "Visual Studio Test Platform"), target]
         else:
-            dotnet = need(found["dotnet"], "machine .NET SDK")
+            dotnet = need(found["dotnet"], "verified .NET SDK")
             need(found["sdks"], ".NET SDK")
             if action == "restore":
                 cmd = offline_restore(found, target, home, local(args.feed) if args.feed else None, flags)
@@ -480,7 +513,7 @@ def main():
         if tests:
             results = local("obj/agentapp-dotnet/TestResults", new=True)
             cmd += ["/Logger:trx", f"/ResultsDirectory:{results}", "--", "RunConfiguration.TreatNoTestsAsError=true"]
-        result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, check=False)
+        result = subprocess.run(cmd, cwd=home, env=env, stdin=subprocess.DEVNULL, check=False)
         if not result.returncode and action == "api" and not marker.is_file():
             raise ValueError("SDK package validation did not run. Check ApiCompat targets and IsPackable")
         return result.returncode

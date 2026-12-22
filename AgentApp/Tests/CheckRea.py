@@ -56,10 +56,17 @@ def check_guidance(params, suite, root):
                for key in ("HOME", "TMP", "TEMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"))
 
 
-def incoming(root, threads, suite, queried):
+def incoming(root, threads, suite, queried, mark):
     # A list refresh can arrive while the peer awaits a tool reply or child metadata.
     for raw in sys.stdin.buffer:
         message = json.loads(raw)
+        method = message.get("method")
+        # Record only known RPC names. All transports and the host driver
+        # keep stdout reserved for the protocol.
+        if method in ("initialize", "initialized", "project/list", "project/create", "project/import",
+                      "config/read", "modelProvider/list", "config/batchWrite", "modelProvider/default/set",
+                      "thread/list", "thread/start", "thread/queue/list", "thread/queue/add", "mcpServerStatus/list"):
+            mark(method)
         if message.get("method") == "mcpServerStatus/list":
             assert suite != "offline", "REA status queried without a configured server"
             key = message["params"]["threadId"]
@@ -241,12 +248,16 @@ def inspect(root, suite, tools, messages, threads, progress):
     return evidence
 
 
-def serve(root):
+def serve(root, peer_progress):
+    def mark(name):
+        print(time.time_ns() // 1_000_000, "peer", name, file=peer_progress, flush=True)
+
+    mark("launch")
     suite = (root / "suite").read_text(encoding="ascii")
     tools = None
     threads = []
     queried = set()
-    messages = incoming(root, threads, suite, queried)
+    messages = incoming(root, threads, suite, queried, mark)
     for request in messages:
         method = request["method"]
         params = request.get("params", {})
@@ -259,6 +270,7 @@ def serve(root):
             result = {"data": [], "nextCursor": None}
         elif method == "thread/start":
             check_guidance(params, suite, root)
+            mark("catalog.verified")
             assert tools is None and (root / "preview.json").is_file()
             assert "_projectId" not in params and "_profileId" not in params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
@@ -288,8 +300,9 @@ def serve(root):
             item = dict(type="userMessage", id="rea-input", clientId=client, content=submission["input"])
             for event in ("item/started", "item/completed"):
                 send(method=event, params=dict(threadId=THREAD, turnId=TURN, item=item))
-            with (root / "tool-progress.log").open("x", encoding="utf-8") as progress:
-                evidence = inspect(root, suite, tools, messages, threads, progress)
+            mark("turn.started")
+            with (root / "tool-progress.log").open("x", encoding="utf-8") as tool_progress:
+                evidence = inspect(root, suite, tools, messages, threads, tool_progress)
             # The native child must get its own inventory, even when its parent
             # was started with read-only permissions and all three guidance tools.
             expected = set() if suite == "offline" else {THREAD, "child"}
@@ -297,10 +310,36 @@ def serve(root):
             with (root / "verified").open("x", encoding="ascii") as marker:
                 json.dump(evidence, marker)
             send(method="turn/completed", params=dict(threadId=THREAD, turn=dict(turn, status="completed")))
+            mark("turn.completed")
             continue
         else:
             raise AssertionError(method)
         send(id=request["id"], result=result)
+        if method == "thread/start":
+            mark("thread.replied")
+
+
+def report_stages(root, start_ms, failed):
+    # Wall clock correlates the host with the peer. Only the existing
+    # monotonic timers and subprocess timeout determine pass/fail.
+    stages = []
+    for source in ("view", "peer"):
+        path = root / f"rea-{source}.log"
+        try:
+            lines = path.read_bytes().decode("ascii", "replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            # A forced shutdown can leave a partial write.
+            match = re.fullmatch(r"(\d{1,16}) (view|peer) ([a-zA-Z./-]+)", line)
+            if match:
+                stamp, owner, name = match.groups()
+                if failed or owner == "view":
+                    stages.append((int(stamp) - start_ms, f"{owner}.{name}"))
+    stages.sort(key=lambda item: item[0])
+    timeline = " ".join(f"{ms:+}ms {name}" for ms, name in stages)
+    print("REA host stages", timeline or "(no view or peer marker)",
+          file=sys.stderr if failed else sys.stdout, flush=True)
 
 
 def check(args, root, suite):
@@ -318,6 +357,7 @@ def check(args, root, suite):
 
 
 def check_host(args, root, suite):
+    preparing = time.monotonic()
     env = {}
     ReaInspection.prepare(root, env, suite, args.agent)
     (root / "suite").write_text(suite, encoding="ascii")
@@ -327,10 +367,16 @@ def check_host(args, root, suite):
                  model="fixture-model", contextWindow=32768)
     (profile / "model-services.json").write_text(
         json.dumps(dict(version=2, defaultId=model["id"], profiles=[model])), encoding="ascii")
+    start_ms = time.time_ns() // 1_000_000
+    print(f"REA {suite} prepared in {time.monotonic() - preparing:.2f}s, "
+          f"starting host at {time.strftime('%H:%M:%S', time.localtime(start_ms / 1000))}", flush=True)
+    succeeded = False
     try:
         run(args, root, Path(__file__), env=env, timeout=HOST_SECONDS[suite])
+        succeeded = True
     finally:
         failure = root / "server-failure.txt"
+        report_stages(root, start_ms, not succeeded or failure.exists())
         if failure.exists():
             raise AssertionError(failure.read_text(encoding="utf-8"))
     evidence = json.loads((root / "verified").read_bytes())
@@ -347,7 +393,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         root = Path(os.environ["AGENT_FIXTURE_ROOT"])
         try:
-            serve(root)
+            with (root / "rea-peer.log").open("a", encoding="ascii") as peer_progress:
+                serve(root, peer_progress)
         except Exception:
             (root / "server-failure.txt").write_text(traceback.format_exc(), encoding="utf-8")
             raise

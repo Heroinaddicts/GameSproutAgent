@@ -1,4 +1,5 @@
 """Round-trip saved services through the desktop plugins and a private App Server peer."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,9 +57,15 @@ def verify(args, root):
             raise AssertionError("Missing native catalog lookup or write confirmation")
         if phase == "seed" and "config/batchWrite" not in operations:
             raise AssertionError("Native provider records were not registered")
-        if phase != "seed" and "config/batchWrite" in operations:
+        if phase in {"register-failure", "register-drift", "cleanup-drift"}:
+            assert operations == ["modelProvider/list"] * 2 + ["config/batchWrite", "modelProvider/list"]
+        elif phase != "seed" and "config/batchWrite" in operations:
             raise AssertionError("An unchanged or conflicting native provider was overwritten")
-        if phase != "seed" and operations.count("modelProvider/default/set") != int(phase == "rotated"):
+        if phase == "inspect-failure":
+            assert operations == ["modelProvider/list"] * 3
+        if phase.startswith("lookup-"):
+            assert operations == ["modelProvider/list"] * 2
+        if phase != "seed" and operations.count("modelProvider/default/set") != int(phase in {"rotated", "reject"}):
             raise AssertionError("Unexpected native default change")
         catalog = json.loads(catalog_path.read_bytes())
         if b"isolated-model-fixture-key-" in catalog_path.read_bytes():
@@ -71,6 +78,9 @@ def verify(args, root):
                 raise AssertionError("Native and desktop defaults disagree")
 
     launch("seed")
+    catalog = json.loads(catalog_path.read_bytes())
+    assert sorted(row["baseUrl"] for row in catalog["data"] if row["id"] != "openai") == [
+        "http://127.0.0.1:8082/v1", "https://fixture.invalid/openai/v1"]
     original = state.read_bytes()
     if os.name == "nt":
         insecure = json.loads(original)
@@ -97,14 +107,40 @@ def verify(args, root):
             state.write_bytes(original)
     launch("cold", ("thread/start", "remote"), ("thread/resume", "remote"),
            ("thread/start", "local"), ("thread/resume", "local"))
-    if (root / "catalog-queries").read_text(encoding="ascii").splitlines() != [
-            "remote-first", "remote-last", "default-capabilities", "local-only"]:
-        raise AssertionError("Unexpected model discovery requests or default-provider capability scope")
+    assert not (root / "catalog-queries").exists(), "A private bearer was bypassed during catalog lookup"
     launch("rotated", ("thread/resume", "remote"))
     launch("cleared", ("thread/start", "local"), ("thread/start", "remote"))
+    if (root / "catalog-queries").read_text(encoding="ascii").splitlines() != [
+            "remote-first", "remote-last", "local-only", "default-capabilities"]:
+        raise AssertionError("Unexpected model discovery requests or default-provider capability scope")
     catalog = json.loads(catalog_path.read_bytes())
     # A local selection request must not override a verified native choice on restart.
     saved = state.read_bytes()
+    launch("reject")
+    assert state.read_bytes() == saved, "Rejected settings replaced the previous local selection"
+    for phase in ("inspect-failure", "register-failure", "register-drift",
+                  "lookup-address", "lookup-auth", "lookup-duplicate", "lookup-missing"):
+        launch(phase)
+        assert state.read_bytes() == saved and json.loads(catalog_path.read_bytes()) == catalog
+    extended = json.loads(saved)
+    retained = {}
+    protected = json.loads(catalog_path.read_bytes())
+    for key in ("busy", "past", "other"):
+        url = f"https://{key}.invalid/v1"
+        provider = "agentapp_" + hashlib.sha256(json.dumps([key, url], separators=(",", ":")).encode()).hexdigest()
+        retained[key] = provider
+        extended["profiles"].append(dict(extended["profiles"][-1], id=key, name=key, baseUrl=url))
+        protected["data"].append(dict(id=provider, name=provider, baseUrl=url, canEdit=True,
+                                      settings=dict(type="customGateway", auth=dict(mode="none"))))
+    (root / "retain.json").write_text(json.dumps(retained), encoding="ascii")
+    state.write_bytes(json.dumps(extended).encode())
+    catalog_path.write_bytes(json.dumps(protected).encode())
+    launch("retained")
+    assert json.loads(catalog_path.read_bytes()) == protected and json.loads(state.read_bytes()) == json.loads(saved)
+    state.write_bytes(json.dumps(extended).encode())
+    launch("cleanup-drift")
+    assert json.loads(catalog_path.read_bytes()) == catalog and json.loads(state.read_bytes()) == json.loads(saved)
+    state.write_bytes(saved)
     catalog_path.write_bytes(json.dumps(dict(catalog, defaultProviderId="openai", canChangeDefault=False)).encode())
     launch("locked", ("thread/start", "local"), ("thread/start", "remote"))
     catalog_path.write_bytes(json.dumps(dict(catalog, defaultProviderId=providers["remote"])).encode())

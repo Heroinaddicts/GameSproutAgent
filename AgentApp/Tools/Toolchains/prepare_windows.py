@@ -34,6 +34,9 @@ def load(path):
 
 codex = load(HERE.parent / "Codex/deploy.py")
 tools = codex.build_tools
+platform_tools = load(HERE / "platform_tools.py")
+packages = load(HERE / "deploy.py")
+helper = load(HERE.parent / "Skills/dotnet-engineering/scripts/host_tools.py")
 
 
 def absolute(value):
@@ -55,12 +58,14 @@ def absolute(value):
 def options():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--mode", choices=("check", "prepare", "build"), default="check")
+    parser.add_argument("--androidjarsha256")
     parser.add_argument("--foundation-sha256")
     parser.add_argument("--foundation-hash-only", action="store_true")
     parser.add_argument("--arch", type=str.lower, default=HOST, choices=("arm64", "x64"))
     for flag in ("fetch", "with-llvm", "with-debug-sdk"):
         parser.add_argument("--" + flag, action="store_true")
-    for flag in ("packages", "builddir", "releasepackage", "git", "cmake", "qt", "visualstudio",
+    for flag in ("packages", "builddir", "releasepackage", "testcodexalternate", "git", "cmake", "qt", "visualstudio",
+                 "platformroot", "androidjar", "ninja",
                  "foundationdeps", "reasource", "backendsource", "rusttoolchain", "cargohome", "cargoconfig"):
         parser.add_argument("--" + flag, type=absolute)
     a = parser.parse_args()
@@ -84,6 +89,12 @@ def options():
     # The complete ARM64 distribution includes the matching LLVM payload.
     a.with_llvm = a.arch == "arm64"
     a.cargo_home = a.cargohome or a.packages / "rust/cargo"
+    a.platformroot = a.platformroot or a.packages / "agent-platform" / a.arch
+    a.programs = {}
+    if bool(a.androidjar) != bool(a.androidjarsha256) or (a.androidjarsha256 and
+            not re.fullmatch(r"[0-9a-fA-F]{64}", a.androidjarsha256)):
+        parser.error("Supply both -AndroidJar and -AndroidJarSha256 from a trusted Android platform release")
+    a.runtime = ROOT / "runtime/agent-tools"
     a.engineering = a.packages / "agent-engineering" / a.arch
     a.target = codex.WINDOWS_TARGETS[codex.PE_MACHINES[a.arch]]
     a.platform = "ARM64" if a.arch == "arm64" else "x64"
@@ -193,6 +204,7 @@ def windows_sdk(a):
         versions = [v for v in (kits / "Lib").glob("10.*") if re.fullmatch(r"10\.\d+\.\d+\.\d+", v.name)]
         for lib in sorted(versions, key=lambda p: tuple(map(int, p.name.split("."))), reverse=True):
             if tools.windows_sdk(kits, lib.name, HOST, a.arch):
+                a.kits = kits
                 a.sdk_version = lib.name
                 return lib
     raise ValueError(f"Install Windows SDK headers, resource compiler and {a.arch} libraries")
@@ -291,12 +303,33 @@ def foundation(a):
     return f"{prefix} ({pin})"
 
 
+def runtime_package(a, path):
+    package = codex.verify(path, codex.PE_MACHINES[a.arch])
+    if not codex.matches(package.data, codex.pinned_sha(), True, a.target):
+        raise ValueError(f"Expected a complete Release matching the locked Codex commit and target: {path}")
+    return package
+
+
+def alternate(a):
+    a.alternate = runtime_package(a, a.testcodexalternate)
+    return a.testcodexalternate
+
+
+def verify_selection(a, package, runtime):
+    if hasattr(a, "primary") and a.primary != package:
+        detail = ("different executable bytes" if a.primary.data["files"] != package.data["files"]
+                  else "same executable bytes, different manifest")
+        print(f"[DIFFERENT] -ReleasePackage is not installed ({detail}). Using the verified existing "
+              f"Codex at {runtime}. To deploy the selected package, use a fresh -BuildDir.", flush=True)
+    if hasattr(a, "alternate") and a.alternate.data["files"] == package.data["files"]:
+        raise ValueError("The alternate Codex package must have different executable bytes from the selected runtime")
+    return runtime
+
+
 def release(a, env):
     if a.releasepackage:
-        data = codex.verify(a.releasepackage, codex.PE_MACHINES[a.arch]).data
-        if not codex.matches(data, codex.pinned_sha(), True, a.target):
-            raise ValueError("Release package does not match the locked Codex commit, target or profile")
-        return f"verified {a.releasepackage} ({a.target}), Rust build not required"
+        a.primary = runtime_package(a, a.releasepackage)
+        return f"verified candidate {a.releasepackage} ({a.target}), Rust build not required"
     with (WORKSPACE / "rust-toolchain.toml").open("rb") as stream:
         channel = tomllib.load(stream)["toolchain"]["channel"]
     host = codex.WINDOWS_TARGETS[codex.PE_MACHINES[HOST]]
@@ -369,13 +402,13 @@ def managed_folders(a, create=False):
 def destinations(a):
     if ROOT not in a.builddir.parents or a.builddir == APP:
         raise ValueError("-BuildDir must be a dedicated directory inside this checkout for REA runtime discovery")
-    for path in (a.builddir, a.engineering, a.foundationdeps / "vcpkg", a.cargo_home, a.host,
+    for path in (a.builddir, a.engineering, a.runtime, a.platformroot, a.foundationdeps / "vcpkg", a.cargo_home, a.host,
                  a.builddir / "Launcher/engineering/Release/installed.json", a.builddir / "codex-release-target",
                  a.builddir / "CMakeFiles", a.builddir / "CMakeCache.txt", a.host.parent / "codex-runtime",
                  a.host.parent / "EngineeringTools"):
         absolute(str(path))
     if any(a.builddir.is_relative_to(path) for path in
-           (ROOT / "runtime", FOUNDATION, WORKSPACE.parent, a.engineering, a.foundationdeps, a.cargo_home)):
+           (ROOT / "runtime", FOUNDATION, WORKSPACE.parent, a.engineering, a.platformroot, a.foundationdeps, a.cargo_home)):
         raise ValueError("Use a dedicated build directory outside runtimes, dependencies and submodules")
     managed_folders(a)
     for folder in a.host.parents:
@@ -415,6 +448,11 @@ def package_steps(a, install=False):
                                     *(["--with-llvm"] if a.with_llvm else []))
 
 
+def skill_tools(a, env, prepare):
+    return platform_tools.catalog(a, packages, helper, codex, run, env, load(HERE.parent / "REA/install.py").ROOT,
+                                  load(HERE.parent / "REA/windows_backend.py").ROOT, prepare)
+
+
 def installed(a, env, check):
     for name, file in (("REA", "install.py"), ("Windows backend", "windows_backend.py")):
         destination = load(HERE.parent / "REA" / file).ROOT
@@ -424,18 +462,41 @@ def installed(a, env, check):
         else:
             print(f"[PENDING] {name} not installed; run Prepare")
     runtime = a.host.parent / "codex-runtime"
-    if os.path.lexists(runtime):
+    built = os.path.lexists(a.host)
+    header = a.builddir / "Launcher/codex/Release/CodexManifest.h"
+    if not built:
+        print("[PENDING] Release host not built; run Build to verify its embedded Codex identity")
+    if built or os.path.lexists(runtime) or os.path.lexists(header):
         def check_runtime():
-            data = codex.verify(runtime, codex.PE_MACHINES[a.arch]).data
-            if not codex.matches(data, codex.pinned_sha(), True, a.target):
-                raise ValueError("Installed Codex differs from the required Release; run Prepare")
+            package = runtime_package(a, runtime)
+            if built:
+                codex.digest(a.host, codex.PE_MACHINES[a.arch])
+                # The production host performs this check before loading any
+                # plugins, GUI, settings or application data.
+                run([a.host, "--verify-codex-runtime"], env, cwd=a.host.parent, capture=True)
+            codex.ordinary(absolute(str(header)))
+            expected = f'#define AGENTAPP_CODEX_MANIFEST_SHA256 "{package.manifest_sha256}"\n'
+            if header.read_bytes() != expected.encode("ascii"):
+                raise ValueError("Codex installation differs from the CMake build record")
+            verify_selection(a, package, runtime)
             return runtime
         check("Codex installation", check_runtime)
     else:
         print("[PENDING] Codex not deployed; run Prepare")
+    if built or (a.host.parent / "AgentSkills").exists():
+        def verify_skills():
+            if not {"dotnet", "compiler", "rc", "cmake"}.issubset(a.programs):
+                raise ValueError("Cannot verify skill deployment until the preflight errors above are resolved")
+            stamp = a.builddir / "Modules/CodexAdapterModule/skills/Release/AgentSkillsManifest.h"
+            record = a.builddir / "_prepare" / (skill_tools(a, env, False) + ".json")
+            return run(script("Skills/deploy.py", "--verify", "--app", a.host, "--stamp", stamp,
+                              "--tools", record), env, capture=True)
+        check("Skill deployment", verify_skills)
+    else:
+        print("[PENDING] Skills not deployed; run Prepare")
     stamp = a.builddir / "Launcher/engineering/Release/installed.json"
-    if os.path.lexists(a.host.parent / "EngineeringTools") or os.path.lexists(stamp):
-        flags = ["--stamp", stamp] if os.path.lexists(stamp) else []
+    if built or os.path.lexists(a.host.parent / "EngineeringTools") or os.path.lexists(stamp):
+        flags = ["--stamp", stamp]
         if a.with_llvm:
             flags.append("--with-llvm")
         check("Engineering installation", lambda: run(script("Toolchains/deploy.py", "--verify", "--arch", a.arch,
@@ -454,6 +515,9 @@ def build_environment(a, env, build_home):
     env["PATH"] = os.pathsep.join([env["PATH"], str(a.cmake.parent), str(Path(sys.executable).parent),
                                    str(system / "WindowsPowerShell/v1.0")])
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(min(os.cpu_count() or 1, 12))
+    # Every MSBuild worker must exit before its private TEMP is removed.
+    # The environment flag also covers CMake's compiler probes and sub-builds.
+    env["MSBUILDDISABLENODEREUSE"] = "1"
 
 
 def prepare(a, env):
@@ -466,6 +530,7 @@ def prepare(a, env):
 def build(a, env):
     for _, command in package_steps(a, install=True):
         run(command, env)
+    skill_hash = skill_tools(a, env, True)
     common = [f"-DCMAKE_GENERATOR_INSTANCE:STRING={a.visualstudio.as_posix()}",
               f"-DCMAKE_SYSTEM_VERSION:STRING={a.sdk_version}", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
               "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF"]
@@ -484,7 +549,8 @@ def build(a, env):
              "-DFOUNDATION_AUTO_INSTALL_THIRD_PARTY:BOOL=" + ("ON" if install else "OFF")], env)
         if install:
             run([a.cmake, "-S", FOUNDATION, "-B", folder, "-DFOUNDATION_AUTO_INSTALL_THIRD_PARTY:BOOL=OFF"], env)
-        run([a.cmake, "--build", folder, "--config", config, "--target", "Foundation", "--parallel"], env)
+        run([a.cmake, "--build", folder, "--config", config, "--target", "Foundation", "--parallel",
+             "--", "/nodeReuse:false"], env)
         codex.digest(destination / "Foundation.dll", codex.PE_MACHINES[a.arch])
         for file in ("Foundation.lib", f"Utils/{config.lower()}/FoundationUtils.lib"):
             codex.ordinary(destination / file)
@@ -501,13 +567,17 @@ def build(a, env):
                    "--windows-sdk-version", a.sdk_version, "--cmake", a.cmake, *flags), env)
     variables = [f"-DAGENTAPP_CODEX_{key.upper().replace('-', '_')}={path.as_posix() if path else ''}"
                  for key, path in source_options.items()]
+    variables.append(f"-DAGENTAPP_SKILL_TOOLS_SHA256:STRING={skill_hash}")
+    variables.append(f"-DAGENTAPP_TEST_CODEX_ALTERNATE:STRING={a.testcodexalternate.as_posix() if a.testcodexalternate else ''}")
     run([a.cmake, "--preset", f"windows-{a.arch}", "-B", a.builddir, *common, *variables,
          f"-DCMAKE_PREFIX_PATH:PATH={a.qt.as_posix()}", f"-DQt6_DIR:PATH={a.qt.as_posix()}/lib/cmake/Qt6",
          f"-DFOUNDATION_BIN_DIR:PATH={a.sdk.as_posix()}", f"-DAGENTAPP_FOUNDATION_DEBUG_BIN_DIR:PATH={a.sdk.as_posix()}/Debug",
          f"-DPython3_EXECUTABLE:FILEPATH={Path(sys.executable).as_posix()}",
          f"-DAGENTAPP_ENGINEERING_PACKAGES:STRING={a.engineering.as_posix()}"], env, cwd=APP)
-    targets = ["--target", "AgentAppCodexRelease", "AgentAppEngineeringTools"] if a.mode == "prepare" else []
-    run([a.cmake, "--build", a.builddir, "--config", "Release", *targets, "--parallel"], env)
+    targets = ["--target", "AgentAppCodexRelease", "AgentAppEngineeringTools", "AgentAppSkills"] if a.mode == "prepare" else []
+    run([a.cmake, "--build", a.builddir, "--config", "Release", *targets, "--parallel", "--", "/nodeReuse:false"], env)
+    runtime = a.host.parent / "codex-runtime"
+    verify_selection(a, runtime_package(a, runtime), runtime)
     print(f"Ready: {a.builddir} (Visual Studio 2026, {a.platform} Release)")
 
 
@@ -537,13 +607,25 @@ def main():
     check("Windows SDK", lambda: windows_sdk(a))
     check("CMake", lambda: cmake(a, env))
     check("Qt", lambda: qt(a, env))
+    if not {"Visual Studio", "Windows SDK", "CMake"}.intersection(errors):
+        check("C++ engineering", lambda: platform_tools.desktop(a, env, tools, absolute))
     check("Build tree", lambda: destinations(a))
     check("Foundation", lambda: foundation(a))
     check("Codex", lambda: release(a, env))
+    if a.testcodexalternate:
+        check("Codex alternate", lambda: alternate(a))
+        if (hasattr(a, "primary") and hasattr(a, "alternate") and "Build tree" not in errors
+                and not os.path.lexists(a.host.parent / "codex-runtime")):
+            check("Codex executable comparison", lambda: verify_selection(a, a.primary, a.releasepackage))
     if not a.releasepackage and a.arch == "arm64":
         check("Cargo ARM64 compiler", lambda: clang_cl(a))
     if a.with_llvm:
         check("LLVM requires Python 3.14+ with compression.zstd", lambda: __import__("compression.zstd").__name__)
+    check("Android boot class path", lambda: platform_tools.android(a, packages))
+    if not errors or a.mode == "check":
+        check("Platform archives", lambda: platform_tools.inputs(a, packages))
+        check(".NET SDK, packs and ILDasm", lambda: platform_tools.dotnet(
+            a, load(HERE / "dotnet_distribution.py"), codex, absolute))
     if not (errors and a.fetch):
         for label, command in package_steps(a):
             check(label + " source", lambda: run(command, env, capture=True))

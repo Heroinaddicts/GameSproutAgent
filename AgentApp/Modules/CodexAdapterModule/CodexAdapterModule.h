@@ -33,6 +33,9 @@ private:
     void Handshake();
     void Disconnected(QString reason);
     void Send(const QString& method, QJsonObject params, Reply reply);
+    void PrepareThread(const QString& method, QJsonObject params, Reply reply, const QByteArray& stamp);
+    void Dispatch(const QString& method, QJsonObject params, Reply reply,
+                  const QByteArray& expectedStamp = {}, const QJsonObject& server = {});
     void CheckSettings(const QString& threadId, Reply reply);
     void Receive(const QJsonObject& message);
     void Notify(const QString& method, const QJsonObject& params, QJsonValue id = QJsonValue::Undefined);
@@ -64,6 +67,7 @@ private:
         bool observed = false;
     };
     struct Binding {
+        enum class Subscription { Active, Releasing, Released };
         QString project, profile, provider, model, permission, cwd;
         QByteArray stamp, serviceStamp;
         QString pendingSandbox; // Hot resume awaiting a confirmed permission reduction.
@@ -72,7 +76,9 @@ private:
         std::shared_ptr<McpQuery> mcpQuery{};
         QJsonObject mcpStatus{};
         std::shared_ptr<SettingsChange> changing{};
-        qint64 settingsId = 0;
+        qint64 controlId = 0;
+        Subscription subscription = Subscription::Active;
+        bool subscribed() const { return subscription == Subscription::Active; }
 
         void confirmSettings() {
             if (changing && changing->accepted && changing->observed) {
@@ -96,6 +102,7 @@ private:
     quint64 nextSubscription_ = 0;
     QMap<quint64,Listener> listeners_;
     QMap<qint64,ClientRequest> pending_;
+    QMap<qint64,Reply> resolving_;
     QHash<QJsonValue,ServerRequest> incoming_;
     QHash<QString,Binding> bindings_;
 };

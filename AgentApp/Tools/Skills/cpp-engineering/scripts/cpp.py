@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import runpy
 import subprocess
 import sys
 import sysconfig
@@ -73,11 +74,13 @@ def packaged_llvm():
     include = root / "lib/clang/23/include"
     for directory in (root, root / "bin", root / "lib", root / "lib/clang", include.parent, include):
         direct(directory, directory=True)
-    programs = {"clang.exe", "clang-cl.exe"}
-    if {p.name for p in (root / "bin").iterdir()} != programs:
+    programs = {"clang.exe": CLANG_SHA256, "clang-cl.exe": CLANG_SHA256,
+                "clang-format.exe": "e4f34f11cc09701a5e8987c6f948de4ec51395969b4b82278aadcad3bc3af860",
+                "clang-tidy.exe": "b1d1abeb07aef6c1dcfce6185a570d2ea87af82abbbb4d52801ce4a33050e55d"}
+    if {p.name for p in (root / "bin").iterdir()} != programs.keys():
         raise ValueError("Unexpected LLVM executable directory")
     for name in programs:
-        if file_digest(root / "bin" / name).hex() != CLANG_SHA256:
+        if file_digest(root / "bin" / name).hex() != programs[name]:
             raise ValueError("LLVM executable SHA-256 mismatch")
     # Match every relative header name and byte digest from the pinned archive.
     pending, headers = [include], {}
@@ -96,51 +99,22 @@ def packaged_llvm():
     return root
 
 
-def tool(*paths):
-    return next((p for p in paths if p.is_file() and p.resolve() == p), None)
-
-
-def visual_studio():
-    for version in sorted(PF.glob("Microsoft Visual Studio/*/*/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"), reverse=True):
-        if not tool(version):
-            continue
-        vs = version.parents[3]
-        tag = version.read_text(encoding="utf-8-sig").strip()
-        if not re.fullmatch(r"\d+\.\d+\.\d+", tag):
-            continue
-        vc = vs / "VC/Tools/MSVC" / tag
-        compiler = tool(vc / "bin" / ("Host" + ARCH) / ARCH / "cl.exe")
-        host = {"arm64": "arm64", "x64": "amd64", "x86": ""}[ARCH]
-        msbuild = tool(vs / "MSBuild/Current/Bin" / host / "MSBuild.exe")
-        if compiler and msbuild and tool(vc / "lib" / ARCH / "libcmt.lib"):
-            return vs, vc, compiler, msbuild
-    return None, None, None, None
-
-
 def inventory(*, check_clang):
-    vs, vc, compiler, msbuild = visual_studio()
-    kits = X86 / "Windows Kits/10"
-    sdk = next((p.name for p in sorted((kits / "Lib").glob("10.*"), reverse=True)
-                if tool(p / "um" / ARCH / "kernel32.lib") and tool(p / "ucrt" / ARCH / "ucrt.lib")
-                and tool(kits / "Include" / p.name / "um/Windows.h")
-                and tool(kits / "bin" / p.name / ARCH / "rc.exe")), None)
-    bins = [PF / "CMake/bin"]
-    llvm = [PF / "LLVM/bin"]
-    ninja = [PF / "Ninja/ninja.exe"]
-    if vs:
-        cm = vs / "Common7/IDE/CommonExtensions/Microsoft/CMake"
-        bins.append(cm / "CMake/bin")
-        ninja.append(cm / "Ninja/ninja.exe")
-        llvm.append(vs / "VC/Tools/Llvm" / ARCH / "bin")
-    bundle = packaged_llvm() if check_clang else None
-    compilers = [bundle / "bin"] if bundle else llvm
-    cmake = tool(*(p / "cmake.exe" for p in bins))
-    return dict(host=ARCH, vs=vs, vc=vc, compiler=compiler, msbuild=msbuild, sdk=sdk, kits=kits,
-                cmake=cmake, ctest=tool(cmake.with_name("ctest.exe")) if cmake else None,
-                ninja=tool(*ninja), clang=tool(*(p / "clang.exe" for p in compilers)),
-                clangCl=tool(*(p / "clang-cl.exe" for p in compilers)), llvmPackage=bundle,
-                clangFormat=tool(*(p / "clang-format.exe" for p in llvm)),
-                clangTidy=tool(*(p / "clang-tidy.exe" for p in llvm)))
+    helper = Path(__file__).absolute().parents[2] / "dotnet-engineering/scripts/host_tools.py"
+    names = ["compiler", "linker", "msbuild", "cmake", "ctest", "ninja", "rc"]
+    if ARCH == "x64" and check_clang:
+        names.extend(["clang", "clangCl", "clangFormat", "clangTidy"])
+    chosen = runpy.run_path(str(helper))["selected"](*names)
+    vc, kits = chosen["compiler"].parents[3], chosen["rc"].parents[3]
+    vs = vc.parents[3]
+    sdk = chosen["rc"].parents[1].name
+    bundle = packaged_llvm() if check_clang and ARCH == "arm64" else None
+    if ARCH == "arm64":
+        chosen.update(clang=None, clangCl=None, clangFormat=None, clangTidy=None)
+    if bundle:
+        chosen.update(clang=bundle / "bin/clang.exe", clangCl=bundle / "bin/clang-cl.exe",
+                      clangFormat=bundle / "bin/clang-format.exe", clangTidy=bundle / "bin/clang-tidy.exe")
+    return dict(host=ARCH, vs=vs, vc=vc, sdk=sdk, kits=kits, llvmPackage=bundle, **chosen)
 
 
 def local(value, new=False):
@@ -225,9 +199,7 @@ def compiler_arguments(database, source, found):
     # project inputs into arguments for the machine-verified frontend.
     compiler = Path(argv[0])
     if compiler.is_absolute():
-        if compiler.drive.lower() != ROOT.drive.lower() and compiler.drive.lower() != PF.drive.lower():
-            raise ValueError("Unrecognized tool location")
-        if compiler.resolve(strict=True) not in (found["compiler"], found["clang"], found["clangCl"]):
+        if compiler not in (found["compiler"], found["clang"], found["clangCl"]) or compiler.resolve(strict=True) != compiler:
             raise ValueError("Use the verified project compiler")
     elif (len(compiler.parts) != 1 or compiler.suffix.lower() not in ("", ".exe")
           or compiler.stem.lower() not in ("cl", "clang", "clang++", "clang-cl", "gcc", "g++", "cc", "c++")):
@@ -299,7 +271,8 @@ def environment(found, scratch):
         paths += [found["compiler"].parent, found["msbuild"].parent, kits / "bin" / sdk / ARCH]
         inc = [vc / "include"] + [kits / "Include" / sdk / p for p in ("ucrt", "shared", "um", "winrt")]
         lib = [vc / "lib" / ARCH] + [kits / "Lib" / sdk / p / ARCH for p in ("ucrt", "um")]
-        env.update(INCLUDE=";".join(map(str, inc)), LIB=";".join(map(str, lib)))
+        env.update(WindowsSdkDir=str(kits) + os.sep, WindowsSDKVersion=sdk + os.sep,
+                   INCLUDE=";".join(map(str, inc)), LIB=";".join(map(str, lib)))
     env["PATH"] = ";".join(map(str, paths))
     return env
 
@@ -307,8 +280,7 @@ def environment(found, scratch):
 def generator(found, env):
     data = subprocess.check_output([found["cmake"], "-E", "capabilities"], env=env)
     for item in json.loads(data)["generators"]:
-        match = re.fullmatch(r"Visual Studio (\d+) (\d+)", item["name"])
-        if match and found["vs"].parent.name in match.groups():
+        if item["name"] == "Visual Studio 18 2026":
             return item["name"]
     raise ValueError("This CMake does not advertise the installed Visual Studio generator")
 
@@ -350,7 +322,7 @@ def main():
     action = args.action
     if args.compile_commands and action not in ("syntax", "tidy"):
         parser.error("--compile-commands applies to syntax and tidy")
-    found = inventory(check_clang=action in ("probe", "syntax"))
+    found = inventory(check_clang=action in ("probe", "syntax", "tidy", "format-check"))
     if action == "probe":
         print(json.dumps(found, default=str, indent=2))
         return 0
@@ -399,7 +371,7 @@ def main():
                             f"-DCMAKE_C_COMPILER={found['compiler']}", f"-DCMAKE_CXX_COMPILER={found['compiler']}"]
                 else:
                     cmd += ["-G", generator(found, env), "-A", PLATFORM,
-                            f"-DCMAKE_GENERATOR_INSTANCE:PATH={found['vs'].as_posix()}"]
+                            f"-DCMAKE_SYSTEM_VERSION={found['sdk']}", f"-DCMAKE_GENERATOR_INSTANCE:PATH={found['vs'].as_posix()}"]
             else:
                 check_cache(path, found, env, config)
                 if action == "build":

@@ -39,6 +39,11 @@ def main():
             raise AssertionError("Missing native approvals, interruption or history RPC")
         if not (root / "replacement-created").is_file():
             raise AssertionError("Failed to create an independent thread after deleting its predecessor's service")
+        assert (root / "provider-in-use").is_file(), "removed model service was not checked for live references"
+        provider = json.loads((root / "ui-bindings.json").read_bytes())["other"]["modelProvider"]
+        catalog = json.loads((root / "peer-providers.json").read_bytes())
+        assert any(row["id"] == provider and row["baseUrl"] == "http://127.0.0.1:9/other"
+                   for row in catalog["data"]), "removed a provider still used by the second thread"
         if not (root / "child-declined").is_file():
             raise AssertionError("Child approval did not reach the native peer")
         if not (root / "descendants-loaded").is_file():
@@ -49,13 +54,14 @@ def main():
             raise AssertionError("Missing native permission revocation after reconnect")
         for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue", "thinking",
                       "access", "resume-access", "guide-start", "guide-failed", "steer-receipt", "immediate", "output",
-                      "catalog-late", "stale-order", "noncurrent", "select-parent"):
+                      "catalog-late", "stale-order", "noncurrent", "select-parent",
+                      "approve-held", "auth-recovery", "auto-review", "answer-held", "replace-diff", "held-guide", "held-edit"):
             if not (root / (guard + "-released")).is_file():
                 raise AssertionError(f"Missing UI guard for pending {guard}")
         if not (root / "initial-page").exists() or not (root / "output-requested").exists():
             raise AssertionError("Missing native resume page or deferred tool output")
         for operation in ("read-marked","queue-edited","body-found","disable-skill","enable-skill",
-                          "terminal-ended","terminals-cleaned"):
+                          "terminal-ended","terminals-cleaned","hit-located","markdown-located","custom-selected","custom-reset"):
             assert (root / operation).is_file(), f"Missing native operation: {operation}"
         if not (root / "deleted").is_file() or not (root / "project" / "SKILL.md").is_file():
             raise AssertionError("Expected one confirmed native deletion and preservation of project files")
@@ -75,7 +81,7 @@ def main():
         evidence.mkdir(exist_ok=True)
         for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
                      "activities.png", "activities-narrow.png", "thinking-narrow.png", "immediate-narrow.png",
-                     "inventory.png","skills.png","profiles.png","terminals.png"):
+                     "inventory.png","skills.png","profiles.png","terminals.png","search-hit.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")
@@ -87,6 +93,7 @@ def main():
         launch(args, root, b"ui-replay-queue")
         assert (root / "model-changed").is_file() and (root / "model-change-released").is_file()
         assert (root / "stale-stop-protected").is_file() and (root / "advance-released").is_file()
+        assert (root / "held-start-released").is_file() and (root / "held-remove-released").is_file()
         assert (root / "start-queued.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         print(shutil.copyfile(root / "start-queued.png", evidence / "start-queued.png"))
     for recorded in (False, True):
@@ -112,7 +119,10 @@ def main():
         (root / "damaged-record").touch()
         store.write_bytes(b"{")
         launch(args, root, b"ui-replay-damaged")
-        assert store.read_bytes() == b"{", "corrupt recovery overwritten"
+        isolated = list(store.parent.glob("quarantine-input-*.json"))
+        assert not store.exists() and len(isolated) == 1 and isolated[0].read_bytes() == b"{", "corrupt recovery not preserved"
+        assert (root / "isolate-recovery.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        print(shutil.copyfile(root / "isolate-recovery.png", evidence / "isolate-recovery.png"))
     for recorded, edited in ((True, False), (True, True), (False, False)):
         with tempfile.TemporaryDirectory(prefix="reconnect-", dir=args.scratch) as tmp:
             root = Path(tmp).resolve()

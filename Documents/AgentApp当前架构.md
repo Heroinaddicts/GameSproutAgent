@@ -27,7 +27,7 @@ flowchart LR
 
 ### 立即引导和待发项转引导
 
-已排队的消息可以通过 `thread/queue/update` 编辑正文，或通过 `thread/queue/reorder` 调整同一线程的完整顺序。[会话层](../AgentApp/Modules/SessionModule/SessionInput.cpp)提交前重读队列，核对视图、权限、消息身份、正文和技能。只编辑能够完整保留输入结构的消息。内核没有内容修订条件，外部客户端同时更改队列时仍有竞态，最终顺序以原生队列回读为准。
+已排队的消息可以通过 `thread/queue/update` 编辑正文，或通过 `thread/queue/reorder` 调整同一线程的完整顺序。[会话层](../AgentApp/Modules/SessionModule/SessionInput.cpp)按下操作时固定线程、原生待发 ID 和完整条目指纹。编辑和排序还核对整队指纹，转引导另核对活动回合。启动、撤回、编辑、排序及转引导前均重新分页读取队列，检查权限和目标，检测到变化就取消本次操作。指纹包含原生元数据、附件和技能，不发送给内核。只编辑能够完整保留输入结构的消息。内核没有内容修订条件，外部客户端同时更改队列时仍有竞态，最终顺序以原生队列回读为准。
 
 [会话输入](../AgentApp/Modules/SessionModule/SessionInput.cpp)提供两个引导入口。工作台在确认操作时核对项目、线程、活动回合、服务和权限。两者都以 `threadId`、`expectedTurnId`、`clientUserMessageId` 和原生 `input` 向 `turn/steer` 提交一次。输入可带技能字段，回合中途不会新加载选中技能的说明。
 
@@ -36,7 +36,7 @@ flowchart LR
 
 在普通入队、直接引导或撤回待发项转引导前，会话层把原输入、消息身份及适用的目标回合写入[输入恢复记录](../AgentApp/Modules/SessionModule/SteerRecovery.cpp)，写入失败停止操作。`submission` 标记普通发送，`direct` 标记直接引导，`unknown` 和 `withdrawn` 分别标记撤回未确认和已确认。记录只用于核实与取回。普通入队响应、队列通知和原生用户消息可能乱序，按线程、消息 ID、正文与技能核对。队列项可在读取前已被消费，队列为空不能证明消息丢失。受理也不代表任务已完成。
 
-每个线程独立使用 `input-recovery-<线程 ID 的 UTF-8 SHA256 小写十六进制>.json`。核实根会话后再加载，核对线程、原生项目、目录及映射身份。无法读取、记录损坏或归属不符时保留原件，保护对应会话的发送、归档和删除，不向其他项目显示原输入。其他会话不共用这份记录。
+每个线程独立使用 `input-recovery-<线程 ID 的 UTF-8 SHA256 小写十六进制>.json`。核实根会话后再加载，核对线程、原生项目、目录及映射身份。无法读取、记录损坏或归属不符时保留原件，保护对应会话的发送、归档和删除，不向其他项目显示原输入。其他会话不共用这份记录。用户可核对历史和待发队列，明确确认后隔离损坏或归属不符的原件。会话层重新核对当前视图、队列、文件和项目身份，在应用私有目录内保留独立的 `quarantine-input-<随机 ID>.json`。文件无法安全核对时保持原状。隔离不提交消息，也不恢复原件中的输入。
 
 `turn/steer` 返回目标回合号只确认已受理。`steerConfirming` 表示仍待核对原生用户消息。按原线程、回合、`userMessage.clientId`、正文和技能核对，支持消息先于受理回执到达。重连时重新读取原生历史，涉及撤回时再核对队列。恢复记录不驱动派发，不会把消息转交其他回合或清除新草稿。
 
@@ -69,7 +69,9 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 [会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除和归档前独立分页核对根与后代，包含未加载的持久线程。对可持有待发项的线程用[只读队列核验](../AgentApp/Modules/Shared/NativeQueueCheck.h)查询 `thread/queue/list`。一条记录或仍有下一页就足以阻止整组操作，无需为查询而恢复会话。有在途操作、待审批、身份变化或无法确认队列为空时停止。原生删除按根处理整棵派生树，客户端在确认删除后清理选择。
 
-[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 保存选择、权限偏好和需要按 ID 核实的已命名空会话提示。完全访问只在明确选择且内核确认后记入原线程的 `fullAccess` 绑定摘要，核对项目、根目录及文件系统标识、线程、服务和模型。恢复时以 Codex 原生接受的沙箱和审批策略为准。界面分别显示核对中、未确认和已生效的权限。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 区分待审批和等待用户输入，按原生状态显示错误和恢复结果。
+[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 保存选择、权限偏好和需要按 ID 核实的已命名空会话提示。完全访问只在明确选择且内核确认后记入原线程的 `fullAccess` 绑定摘要，核对项目、根目录及文件系统标识、线程、服务和模型。恢复时以 Codex 原生接受的沙箱和审批策略为准。界面分别显示核对中、未确认和已生效的权限。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 分别标出待审批和等待用户输入，提问是否阻塞取原始 `isBlocking`。自动审核、严格审核和认证恢复按线程与活动回合投影，自动审核还按审核 ID 区分。只发布状态，不显示这些通知中的服务正文。
+
+离开空闲根会话后，[会话层](../AgentApp/Modules/SessionModule/ThreadRelease.cpp)用 `thread/loaded/list` 核对已加载线程。仅在原生归属及空闲状态已核实、普通及归档后代都为空、没有待答请求、未决输入、后台终端和待发项时，才调用 `thread/unsubscribe`。退订只针对本连接，其他客户端仍可能保持加载。重新选中时先等在途退订返回，再核实身份并恢复订阅。内核的 `thread/closed` 通知会清除当前连接的活动状态。
 
 带待发项的完全访问会话冷启动时，还要核实中断凭据。工作台仅在本机发起停止、收到同一活动回合的中断终态且原授权有效时保存 `stoppedTurns`。恢复前检查根线程尚未加载、原授权仍匹配、队列未变，且原生最近回合的 ID、`interrupted` 状态和完成时间均可核实。新回合开始或授权变化会清除对应凭据。详见[队列恢复限制](AgentApp原生队列转引导评估.md)。
 
@@ -79,9 +81,9 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 [历史操作](../AgentApp/Modules/SessionModule/HistoryActions.cpp)根据原生状态、项目和待处理请求统一判定可用操作，提交前复核。搜索和归档列表限定项目 ID，其他操作调用 `thread/archive`、`thread/unarchive`、`thread/fork` 和 `thread/compact/start`。分支按只读创建。`forkedFromId` 表示历史来源，不参与 Agent 树挂接。
 
-阅读标记取自 `thread/list.readStates`、`thread/read.readState` 和 `thread/readState/changed`。工作台只为已有原生修订的持久根提供标记操作，向 `thread/readState/update` 传用户看到的 `expectedRevision`。修订是不可排序的标识。晚到查询不能覆盖较新的通知，冲突后重读元数据，等用户重新确认。切换页面不会自动写入标记。
+阅读标记取自 `thread/list.readStates`、`thread/read.readState` 和 `thread/readState/changed`。工作台只为已有原生修订的持久根提供标记操作，向 `thread/readState/update` 传用户看到的 `expectedRevision`。修订是不可排序的标识。晚到查询不能覆盖较新的通知，冲突后使用内核返回的最新修订，缺少可用修订时重新读取，等用户重新确认。切换页面不会自动写入标记。
 
-标题查找使用项目范围的 `thread/list`。正文使用 `thread/searchOccurrences`，它只按线程查询。客户端先核对项目根和线程归属，按原生游标读取可见用户消息及助手回复，保留命中片段、回合和条目 ID。每批最多 64 页或 100 条命中。线程归属无法核实时跳过并计入页数，明确提示结果不完整。继续搜索时，会话层核对项目、列表代次和关键词，重查当前根的归属，接续原生游标及未查线程。界面只能回传本批的一次性标识。选中结果可打开会话，未接入正文位置跳转。
+标题查找使用项目范围的 `thread/list`。正文使用 `thread/searchOccurrences`，它只按线程查询。客户端先核对项目根和线程归属，按原生游标读取可见用户消息及助手回复，保留命中片段、回合和条目 ID。每批最多 64 页或 100 条命中。线程归属无法核实时跳过并计入页数，明确提示结果不完整。继续搜索时，会话层核对项目、列表代次和关键词，重查当前根的归属，接续原生游标及未查线程。界面回传当前查询的原始命中行。会话层复核命中标识、项目、线程与游标，用原生回合和条目查询定位正文。
 
 [运行控制](../AgentApp/Modules/SessionModule/NativeControls.cpp)先核实所选根会话，使用 `thread/backgroundTerminals/list` 查询该线程的后台终端。单项终止同时核对进程和条目标识，再调用 `thread/backgroundTerminals/terminate`。清理全部终端须单独明确确认，使用 `thread/backgroundTerminals/clean`。这些操作不枚举操作系统进程。更多候选能力见[原生扩展能力评估](AgentApp原生扩展能力评估.md)。
 
@@ -124,7 +126,7 @@ Windows 上的 [.NET 工程技能](../AgentApp/Tools/Skills/dotnet-engineering/S
 ### 模型与数据
 
 计划步骤来自 `turn/plan/updated`，每条通知描述该回合的完整计划。切换计划模式时另核对 `collaborationMode` 的实际模式和模型。审批人取自原生 `approvalsReviewer`，未核实时不猜测。模型重路由只采信当前线程、当前回合的 `model/rerouted`，保留实际的来源模型、目标模型和原因，不能据此改写用户保存的默认模型。
-会话和适配器共用[权限映射](../AgentApp/Modules/Shared/NativePermissions.h)、[服务身份](../AgentApp/Modules/Shared/NativeProvider.h)和[原生错误分类](../AgentApp/Modules/Shared/NativeErrors.h)。权限以线程返回的实际沙箱和审批设置为准。工作区可写还要核对项目绝对目录、可写根、网络和临时目录策略。普通发送沿用有效设置，避免从界面标签重建时丢失原有限制。`permissionProfile/list` 只能列出可选择的配置。设置更新的空回复无法单独证明权限已生效。若实际设置未能核实，结束等待，禁止输入并提示重新打开核对。
+会话和适配器共用[权限映射](../AgentApp/Modules/Shared/NativePermissions.h)、[服务身份](../AgentApp/Modules/Shared/NativeProvider.h)和[原生错误分类](../AgentApp/Modules/Shared/NativeErrors.h)。权限以线程返回的实际沙箱和审批设置为准。工作区可写还要核对项目绝对目录、可写根、网络和临时目录策略。普通发送沿用有效设置，避免从界面标签重建时丢失原有限制。`permissionProfile/list` 只能列出可选择的配置。用户明确选择命名配置时按项目核对原生许可目录，使用 `permissions` 传递原始配置 ID。会话偏好中的 `customAccess` 记录该 ID、线程授权摘要及实际沙箱摘要。自动恢复时只核对内核保存的配置，不传权限覆盖值。ID、项目、模型、有效范围或审批人无法确认时禁止沿用授权。工作台读取实际沙箱的网络设置。设置更新的空回复无法单独证明权限已生效。若实际设置未能核实，结束等待，禁止输入并提示重新打开核对。
 
 设置请求已受理却缺少 `thread/settings/updated` 时，超时只触发核验。仅对本次连接已核实加载、空闲且可直接输入的项目根线程，先用 `thread/read` 复核身份和状态，再用 `thread/queue/list` 确认队列为空。条件持续满足时才用仅含 `threadId`、`excludeTurns` 的 `thread/resume` 读取实际设置，不附加模型、权限或目录覆盖。不得为核实设置而唤醒冷线程或消费待发项。
 

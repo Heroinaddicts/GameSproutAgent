@@ -24,17 +24,19 @@ QString parentId(const QJsonObject& native) {
     return parent.isEmpty() ? spawn["parent_thread_id"].toString() : parent;
 }
 
-// Revisions are opaque. Order pending snapshots by request and live receipts
-// by arrival so that an older request cannot undo a newer notification.
+bool validReadState(const QJsonObject& state) {
+    const auto position = state["firstUnread"];
+    const auto unread = position.toObject();
+    return !state["revision"].toString().trimmed().isEmpty()
+        && (position.isNull() || unread["type"] == "threadStart"
+            || (unread["type"] == "turn" && !unread["turnId"].toString().isEmpty()));
+}
+
+// A request started before a notification cannot undo it on completion.
 void readReceipt(auto& thread, quint64 stamp, const QJsonObject& state) {
     if (thread.readStamp >= stamp) return;
     thread.readStamp = stamp;
-    const auto position = state["firstUnread"];
-    const auto unread = position.toObject();
-    const bool valid = thread.projectRoot && !thread.child && !state["revision"].toString().isEmpty()
-        && (position.isNull() || unread["type"] == "threadStart"
-            || (unread["type"] == "turn" && !unread["turnId"].toString().isEmpty()));
-    thread.readState = valid ? state : QJsonObject{};
+    thread.readState = thread.projectRoot && !thread.child && validReadState(state) ? state : QJsonObject{};
 }
 } // namespace
 
@@ -65,6 +67,68 @@ bool SessionModule::CanSetRead(const QString& id) const {
 
 void SessionModule::HistoryNativeAction(const QString& action, QJsonObject params, Reply done) {
     if (!done) return;
+    if (action == "thread/turns/list") {
+        const auto hit = searchHits_.value(params["hitId"].toString());
+        const auto id = hit["id"].toString();
+        const auto turn = hit["turnId"].toString();
+        const auto item = hit["itemId"].toString();
+        const auto stale = QStringLiteral("搜索命中已变化或无法核实，请重新搜索。");
+        if (id.isEmpty() || hit != params || !CanHistory("search", {}, {}) || !CheckRoot()
+            || !treeVerified_ || listingPending_ || !threads_.value(id).projectRoot
+            || deleting_.contains(id) || archived_.contains(id) || removed_.contains(id))
+            return done({}, stale);
+        auto op = std::make_shared<HistoryRequest>();
+        op->action = action;
+        op->value = id;
+        op->project = project_.id;
+        op->generation = listing_;
+        op->done = std::move(done);
+        history_ = op;
+        const auto current = [this, op, id, stale, view = view_] {
+            if (!HistoryCurrent(op)) return false;
+            if (view_ == view && op->generation == listing_ && !rootUnavailable_
+                && threads_.value(id).projectRoot && !archived_.contains(id) && !removed_.contains(id)) return true;
+            FinishHistory(op, {}, stale);
+            return false;
+        };
+        // An occurrence cursor is inclusive. Verify its anchor without
+        // resetting the live transcript or moving its earlier-page cursor.
+        Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
+            [=, this](const QJsonObject& meta, const QString& failure) {
+                if (!current()) return;
+                const auto row = meta["thread"].toObject();
+                if (!failure.isEmpty() || row["id"] != id || row["ephemeral"] != false || !ProjectRootThread(row))
+                    return FinishHistory(op, {}, stale);
+                Request("thread/turns/list", {{"threadId", id}, {"cursor", hit["turnCursor"]}, {"limit", 1},
+                                              {"sortDirection", "desc"}, {"itemsView", "notLoaded"}},
+                    [=, this](const QJsonObject& page, const QString& error) {
+                        if (!current()) return;
+                        const auto turns = page["data"].toArray();
+                        if (!error.isEmpty() || turns.size() != 1 || turns.first().toObject()["id"] != turn)
+                            return FinishHistory(op, {}, stale);
+                        Request("thread/items/read", {{"threadId", id}, {"turnId", turn}, {"itemIds", QJsonArray{item}}},
+                            [=, this](const QJsonObject& result, const QString& problem) {
+                                if (!current()) return;
+                                const auto data = result["data"].toArray();
+                                const auto entry = data.size() == 1 ? data.first().toObject() : QJsonObject{};
+                                const auto message = entry["item"].toObject();
+                                if (!problem.isEmpty() || entry["turnId"] != turn || message["id"] != item
+                                    || (message["type"] != "agentMessage" && message["type"] != "userMessage")
+                                    || !CheckRoot()) return FinishHistory(op, {}, stale);
+                                Transcript preview;
+                                preview.item(turn, message, true);
+                                if (preview.rows().size() != 1) return FinishHistory(op, {}, stale);
+                                const auto content = preview.rows().first().toObject();
+                                // Codex indexes rendered Markdown and normalized whitespace.
+                                // Its UTF-16 offsets apply to the occurrence snippet only.
+                                FinishHistory(op, {{"threadId", id}, {"turnId", turn}, {"itemId", item},
+                                    {"role", content["role"]}, {"text", content["text"]}, {"snippet", hit["snippet"]},
+                                    {"snippetMatchRange", hit["snippetMatchRange"]}}, {});
+                            });
+                    });
+            });
+        return Notify();
+    }
     if (action == "thread/searchOccurrences") {
         const auto term = params.value("searchTerm").toString().trimmed();
         const auto cursor = params.value("cursor").toString();
@@ -82,6 +146,7 @@ void SessionModule::HistoryNativeAction(const QString& action, QJsonObject param
             op->pages = 0;
         } else {
             nextSearch_.reset();
+            searchHits_.clear();
             op = std::make_shared<HistoryRequest>();
             op->action = action;
             op->project = project_.id;
@@ -121,10 +186,17 @@ void SessionModule::HistoryNativeAction(const QString& action, QJsonObject param
         if (it == threads_.end() || it->readPending != stamp || !it->projectRoot || rootUnavailable_)
             return FinishHistory(op, {}, QStringLiteral("会话归属已变化，请重新核对。"));
         it->readPending = 0;
-        if (error.isEmpty()) {
-            readReceipt(*it, stamp, result["readState"].toObject());
+        const auto state = result["readState"].toObject();
+        if (error.isEmpty() && validReadState(state)) {
+            readReceipt(*it, stamp, state);
             if (!it->readState.isEmpty())
                 return FinishHistory(op, {{"readState", it->readState}}, {});
+        }
+        if (!error.isEmpty() && result["reason"] == "readStateConflict" && validReadState(state)
+            && (it->readStamp > stamp || state["revision"] != it->readState["revision"])) {
+            readReceipt(*it, stamp, state);
+            return FinishHistory(op, {{"readState", it->readState}},
+                                 QStringLiteral("阅读状态已变化，请核对后重新操作。"));
         }
         // A conflict requires a new user action. Re-read metadata once; never
         // resume a thread or issue another update to resolve the conflict.
@@ -150,6 +222,8 @@ void SessionModule::Refresh() {
 
 void SessionModule::RefreshListing(bool force) {
     const auto projectId = projects_->ActiveProjectId();
+    if (projectId != project_.id) ConsiderRelease();
+    searchHits_.clear();
     nextSearch_.reset();
     ++listing_;
     ++skillsRequest_;
@@ -581,6 +655,7 @@ void SessionModule::SelectThread(const QString& threadId) {
 }
 
 void SessionModule::OpenSelection() {
+    if (WaitForUnsubscribe()) return;
     SaveSelection();
     profile_ = ProfileFor(threads_.value(current_).provider);
     if (threads_.value(current_).child) {

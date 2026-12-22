@@ -58,6 +58,8 @@ def transfer_cases(args, root, peer):
     path.write_text(json.dumps(wrong), encoding="utf-8")
     before = path.read_bytes()
     assert launch("transfer-scope") == wrong["record"] and path.read_bytes() == before
+    assert not launch("transfer-isolate")
+    assert before in [p.read_bytes() for p in path.parent.glob("quarantine-input-*.json")]
     path.write_bytes(crash)
     assert not launch("transfer-submit-queued")
     path.write_bytes(crash)
@@ -121,8 +123,11 @@ def access_cases(args, root, peer):
                            ("access-damaged", b'{"version":1,"threadId":"primary","record":{"state":null}}')):
         recovery.write_bytes(damaged)
         launch(phase)
-        assert recovery.read_bytes() == damaged
-    recovery.unlink()
+        if phase == "access-unreadable":
+            assert recovery.read_bytes() == damaged
+        else:
+            isolated, = recovery.parent.glob("quarantine-input-*.json")
+            assert not recovery.exists() and isolated.read_bytes() == damaged
     damaged = recovery_path(root, "elsewhere")
     damaged.write_bytes(b'{"record":')
     launch("access-stop")
@@ -133,8 +138,50 @@ def access_cases(args, root, peer):
     assert "stoppedTurns" not in json.loads(path.read_bytes())
     assert damaged.read_bytes() == b'{"record":'
     damaged.unlink()
+    detached = root / "detached-project"
+    try:
+        launch("access-release-restrict")
+        assert json.loads(path.read_bytes())["readOnly"] == ["primary"]
+    finally:
+        if detached.exists():
+            if project.exists():
+                project.rmdir()
+            detached.rename(project)
+    path.write_bytes(saved)
     launch("access-downgrade")
     assert json.loads(path.read_bytes())["readOnly"] == ["primary"]
+    launch("access-release")
+    launch("access-release-model")
+    calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+    # The first three release probes and the selected thread's resume can overlap.
+    actions = [row["action"] for row in calls if row["kind"] == "release"]
+    assert [op for op in actions if op.startswith("resume-")] == [
+        "resume-primary", "resume-secondary", "resume-primary", "resume-secondary", "resume-primary"]
+    assert [op for op in actions if not op.startswith("resume-")] == [
+        "child-held", "terminal-held", "unsubscribing", "unsubscribed"]
+    assert actions[-2:] == ["unsubscribed", "resume-primary"]
+    restrictions = [row["action"] for row in calls if row["kind"] == "release-restrict"]
+    assert restrictions[0] == "resume-primary"
+    assert sorted(restrictions[1:3]) == ["resume-secondary", "unsubscribed"]
+    assert restrictions[3:] == ["reattach", "read-only", "resume-primary"]
+    changes = [row["action"] for row in calls if row["kind"] == "release-model"]
+    assert changes[0] == "resume-primary"
+    assert sorted(changes[1:3]) == ["resume-secondary", "unsubscribed"]
+    assert changes[3:] == ["secondary-replacement", "reattach", "primary-replacement", "primary-fixture-model"]
+    launch("access-custom")
+    grant = json.loads(path.read_bytes())["customAccess"]["primary"]
+    assert grant["permission"] == "profile:sample" and len(bytes.fromhex(grant["binding"])) == 32
+    launch("access-custom-cold")
+    named = path.read_bytes()
+    for phase in ("access-custom-error", "access-custom-disconnect"):
+        launch(phase)
+        assert json.loads(path.read_bytes())["customAccess"]["primary"] == grant
+    for phase in ("access-custom-disabled", "access-custom-deleted"):
+        launch(phase)
+        restricted = json.loads(path.read_bytes())
+        assert "customAccess" not in restricted and restricted["readOnly"] == ["primary"]
+        path.write_bytes(named)
+    launch("access-custom-changed")
     path.write_bytes(saved)
     launch("access-cold")
     assert "fullAccess" not in json.loads(path.read_bytes())
@@ -147,6 +194,8 @@ def access_cases(args, root, peer):
     launch("access-dropped")
     assert "fullAccess" not in json.loads(path.read_bytes())
     calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+    assert [r["state"] for r in calls if r["kind"] == "catalog"] == [
+        "failed", "disconnected", "access-custom-disabled", "access-custom-deleted"]
     assert [(r["kind"], r["action"], r["permission"]) for r in calls if r["kind"].startswith("access-")] == [
         ("access-replaced", "thread/resume", "read-only"),
         ("access-corrupt", "thread/resume", "read-only"),
@@ -157,6 +206,9 @@ def access_cases(args, root, peer):
         ("access-stop-resume", "thread/queue/start", "danger-full-access"),
         ("access-downgrade", "thread/resume", "danger-full-access"),
         ("access-downgrade", "thread/settings/update", "read-only"),
+        ("access-custom", "thread/resume", "read-only"),
+        ("access-custom-disabled", "thread/resume", "read-only"),
+        ("access-custom-deleted", "thread/resume", "read-only"),
         ("access-cold", "thread/resume", "danger-full-access"),
         ("access-cold", "thread/resume", "danger-full-access"),  # only the profile label changed
         ("access-cold", "thread/queue/add", "danger-full-access"),

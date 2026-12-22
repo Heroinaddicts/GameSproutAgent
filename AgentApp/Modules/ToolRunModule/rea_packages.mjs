@@ -24,7 +24,7 @@ async function packageView(data, request, artifact, format, add) {
             const compiler = display(info.build_info.go_version, /^go\d{1,3}(?:\.\d{1,4}){1,2}(?:(?:beta|rc)\d{1,4})?$/);
             if (add("Go compiler · " + compiler))
                 add(format.toUpperCase() + " · " + info.architecture + " · " + info.bits + "-bit");
-            return { summary: "Go · 编译版本与架构" };
+            return { summary: "Go · 编译版本与架构", goModuleComplete: info.build_info.module.complete };
         }
         if (format !== "zip") return unsupported;
         const { zipEndOfCentralDirectoryCandidates } = await import("./dist/domain/zipEndOfCentralDirectory.js");
@@ -45,7 +45,8 @@ async function packageView(data, request, artifact, format, add) {
             const { identity, dependency_groups: groups } = nuget;
             if (!identity?.id || !identity.version) throw Error();
             const dependencies = groups.reduce((n, group) => n + group.dependencies.length, 0);
-            const result = { summary: "NuGet · 清单声明 " + dependencies + " 项依赖" };
+            const result = { summary: "NuGet · 清单声明 " + dependencies + " 项依赖",
+                zipListingStatus: nuget.coverage.status };
             if (!add("NuGet " + display(identity.id, identifier) + " · Version " + display(identity.version, version)))
                 return result;
             for (const group of groups) {
@@ -67,7 +68,7 @@ async function packageView(data, request, artifact, format, add) {
         });
         const { vsix_identity: identity, package_identity: pkg } = report;
         if (!identity?.id || !identity.version) throw Error();
-        const result = { summary: "VSIX · 扩展清单" +
+        const result = { zipListingStatus: report.coverage.status, summary: "VSIX · 扩展清单" +
             (report.identity_disagreements.length ? " · 两份清单的标识信息不一致" : "") };
         if (!add("VSIX " + display(identity.id, identifier) + " · Version " + display(identity.version, version)))
             return result;

@@ -80,7 +80,7 @@ async function inspect() {
     const items = [];
     const directions = view === "compare" ? [] : undefined;
     let truncated = false, matched = 0, next;
-    let summary;
+    let summary, goModuleComplete, zipListingStatus;
     function add(value, direction) {
         if (!value) return true;
         const line = clean(value);
@@ -117,26 +117,13 @@ async function inspect() {
     }
     if (managed || typeof formatView === "function" || typeof packageView === "function") {
         const result = managed
-            ? await managedView(data, request, other, add, artifact)
+            ? await managedView(data, request, other, add)
             : typeof packageView === "function" ? await packageView(data, request, artifact, format, add)
-            : await formatView(data, request, artifact, format, add, header.value?.universalSlice);
+            : await formatView(data, request, artifact, format, add, header.value?.universalSlice, label);
         if (result.ok === false) return result;
         summary = result.summary;
-    } else if (view === "overview") {
-        add(label);
-        add("SHA-256 " + artifact.sha256);
-        let image;
-        if (format === "pe") {
-            const { readPeImage } = await import("./dist/domain/native/peImage.js");
-            image = readPeImage(data);
-        } else if (format === "elf") {
-            const { readElfImage } = await import("./dist/domain/native/elfImage.js");
-            image = readElfImage(data, "rea_inspect");
-        }
-        if (image) {
-            add(image.bits + "-bit · " + image.byte_order + " endian · " + image.sections.length + " sections");
-            for (const section of image.sections) if (!add(section.name)) break;
-        }
+        goModuleComplete = result.goModuleComplete;
+        zipListingStatus = result.zipListingStatus;
     } else if (view === "strings") {
         // Project the package's printable-ASCII decoder into bounded, literal matches.
         // Skip credential-shaped rows and long opaque payloads before filtering.
@@ -152,7 +139,8 @@ async function inspect() {
             start = end + 1;
         }
     } else throw Error();
-    return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"), items, directions, truncated, next_offset: next };
+    return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"),
+        items, directions, truncated, goModuleComplete, zipListingStatus, next_offset: next };
 }
 
 try {

@@ -121,6 +121,37 @@ void ChatTranscript::paintEvent(QPaintEvent* event) {
     QTextBrowser::paintEvent(event);
 }
 
+bool ChatTranscript::highlightHit(const QJsonObject& hit) {
+    for (qsizetype i=0; i<rows_.size(); ++i) {
+        const auto row = rows_.at(i).toObject();
+        if (row["turnId"] != hit["turnId"] || row["id"] != hit["itemId"] ||
+            row["role"] != hit["role"] || row["text"] != hit["text"]) continue;
+        const auto snippet = hit["snippet"].toString();
+        const auto range = hit["snippetMatchRange"].toObject();
+        const int first = range["start"].toInt(-1), last = range["end"].toInt(-1);
+        if (first < 0 || first >= last || last > snippet.size()) return false;
+        QTextCursor cursor(document());
+        cursor.setPosition(starts_.at(i));
+        if (!cursor.movePosition(QTextCursor::NextBlock)) return false;
+        const auto start = cursor.position();
+        cursor.setPosition(i+1 < starts_.size() ? starts_.at(i+1)-1 : document()->characterCount()-1,
+                           QTextCursor::KeepAnchor);
+        const auto text = cursor.selectedText().replace(QChar::ParagraphSeparator,'\n');
+        const int pos = text.indexOf(snippet);
+        // The protocol reports offsets in the snippet, not in the Markdown document.
+        if (pos < 0 || text.indexOf(snippet,pos+1) >= 0) return false;
+        cursor.setPosition(start+pos+first);
+        cursor.setPosition(start+pos+last,QTextCursor::KeepAnchor);
+        const auto guard = AdjustLayout();
+        PauseFollowing();
+        setTextCursor(cursor);
+        ensureCursorVisible();
+        setFocus();
+        return true;
+    }
+    return false;
+}
+
 void ChatTranscript::display(const QJsonArray& messages, bool switched, bool busy) {
     const bool streaming = busy && !messages.isEmpty() && messages.last().toObject().value("role") == "assistant";
     if (!switched && messages == rows_ && streaming == streaming_) return;

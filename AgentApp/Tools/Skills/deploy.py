@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import runpy
+import sys
 import tempfile
 
 
@@ -14,7 +16,7 @@ MANIFEST = "manifest.json"
 SKILLS = {
     "asset-engineering": ("asset.py", "platforms.py"),
     "cpp-engineering": ("cpp.py",),
-    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py", "ReaRuntime.def",
+    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py", "ReaRuntime.def", "host_tools.py",
                            "evidence.py", "multi.py", "batch.py", "rea_mcp.py", "rea_mcp.mjs"),
     "web-engineering": ("web.py", "rea_web.py"),
 }
@@ -43,7 +45,7 @@ def read(path):
     return data
 
 
-def inventory(root, *, source=False, installed_stamp=None):
+def inventory(root, *, source=False, installed_stamp=None, tools=None):
     """Read only declared inputs. The installed catalog must contain exactly those files."""
     def check(folder, names):
         if not stat.S_ISDIR(direct(folder).st_mode):
@@ -60,13 +62,16 @@ def inventory(root, *, source=False, installed_stamp=None):
     # validate the exact file set authenticated by that build's own stamp.
     # Never take a path from a manifest, and always stage the full source set.
     recorded = None
-    if installed_stamp and os.path.lexists(installed_stamp):
+    if not source:
         manifest = read(root / MANIFEST)
-        anchor(installed_stamp, manifest, verify=True)
+        if installed_stamp:
+            anchor(installed_stamp, manifest, verify=True)
         catalog = json.loads(manifest)
         if not isinstance(catalog, dict) or not isinstance(catalog.get("files"), dict):
             raise ValueError(f"Invalid skill manifest: {root}")
-        recorded = catalog["files"]
+        if installed_stamp:
+            recorded = catalog["files"]
+        tools = catalog.get("toolchain")
     files = {}
     for name, scripts in SKILLS.items():
         check(root / name, {"SKILL.md", "scripts"})
@@ -78,7 +83,12 @@ def inventory(root, *, source=False, installed_stamp=None):
             relative = f"{name}/scripts/{script}"
             files[relative] = read(root / relative)
     hashes = {key: hashlib.sha256(data).hexdigest() for key, data in files.items()}
-    files[MANIFEST] = json.dumps({"schema": "agentapp-skills-v1", "files": hashes}, sort_keys=True).encode("utf-8")
+    data = {"schema": "agentapp-skills-v1", "files": hashes}
+    if os.name == "nt":
+        if not tools:
+            raise ValueError("Missing verified Windows tool selection")
+        data["toolchain"] = tools
+    files[MANIFEST] = json.dumps(data, sort_keys=True).encode("utf-8")
     if not source and read(root / MANIFEST) != files[MANIFEST]:
         raise ValueError(f"Unexpected or modified content in {root}; leaving it untouched")
     return files
@@ -140,16 +150,40 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True, help="Absolute launcher path (may be pre-link)")
     parser.add_argument("--stamp", type=Path, help="Absolute build path of AgentSkillsManifest.h")
+    parser.add_argument("--tools", type=Path, help="Absolute preparation record named by SHA-256")
     parser.add_argument("--verify", action="store_true", help="Compare the installation to the source without writing")
     args = parser.parse_args()
     try:
         if args.stamp and (not args.stamp.is_absolute() or ".." in args.stamp.parts
                            or args.stamp.name != "AgentSkillsManifest.h"):
             raise ValueError("--stamp must be an absolute path to AgentSkillsManifest.h")
-        package = inventory(SOURCE, source=True)
+        tools = None
+        if os.name == "nt":
+            if args.tools:
+                if not args.tools.is_absolute() or args.tools.resolve(strict=True) != args.tools:
+                    raise ValueError("Expected a direct, absolute tool selection path")
+                payload = read(args.tools)
+                if args.tools.name != hashlib.sha256(payload).hexdigest() + ".json":
+                    raise ValueError("Changed Windows tool selection. Run Setup.ps1 again")
+                tools = json.loads(payload)
+                # Direct VS/CMake builds must recheck the actual SDK and
+                # platform files, even without a fresh Setup invocation.
+                helper = runpy.run_path(str(SOURCE / "dotnet-engineering/scripts/host_tools.py"))
+                helper["verify"](tools, tools["files"])
+            elif args.verify and args.stamp:
+                manifest = read(args.app.parent / "AgentSkills" / MANIFEST)
+                anchor(args.stamp, manifest, True)
+                tools = json.loads(manifest)["toolchain"]
+            else:
+                raise ValueError("Specify the verified Windows tool selection from Setup.ps1")
+            python = tools["files"]["python"]
+            if (Path(python["path"]) != Path(sys.executable) or
+                    python["sha256"] != hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()):
+                raise ValueError("Windows skill interpreter differs from Setup.ps1")
+        package = inventory(SOURCE, source=True, tools=tools)
         target = deploy(args.app, package, args.verify, args.stamp)
         if args.stamp:
             anchor(args.stamp, package[MANIFEST], args.verify)
         print("Verified skills package:", target)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.exit(1, f"Skill deployment failed: {exc}\n")

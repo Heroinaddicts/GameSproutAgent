@@ -1,6 +1,7 @@
 """Audit the Windows Release registration, then optionally its completed CTest JUnit."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -45,6 +46,9 @@ Agent.Tests.WindowsReleaseContract
 Agent.Tests.ReleaseRuntime
 Agent.Tests.ReleaseHost
 """.split())
+HOST = "Agent.Tests.ReleaseHost"
+ALTERNATE = "AGENTAPP_TEST_CODEX_ALTERNATE"
+MAPPED = "Agent.Desktop.MappedProject"
 
 
 def check_names(stage, names, expected):
@@ -57,14 +61,16 @@ def check_names(stage, names, expected):
 
 
 def check_plan(tests, cache):
+    tests = list(tests)
     expected = set(REQUIRED)
     if cache.get("AGENTAPP_TEST_MAPPED_PARENT"):
-        expected.add("Agent.Desktop.MappedProject")
+        expected.add(MAPPED)
     check_names("Registration", (row["name"] for row in tests), expected)
+    alternate = Path(cache.get(ALTERNATE, ""))
+    if not alternate.is_absolute():
+        raise ValueError(f"{ALTERNATE} is required for Windows Release acceptance (Setup.ps1 -TestCodexAlternate)")
     options = {"Agent.Tools.EngineeringSkills": "--require-tools",
                "Agent.Tests.CodexDeployment": "--verifier"}
-    if cache.get("AGENTAPP_TEST_CODEX_ALTERNATE"):
-        options["Agent.Tests.ReleaseHost"] = "--alternate"
     for row in tests:
         name, cmd = row["name"], row.get("command")
         if not cmd or cmd[0] == "NOT_AVAILABLE":
@@ -73,10 +79,44 @@ def check_plan(tests, cache):
             raise ValueError(f"{name} is disabled")
         if name in options and options[name] not in cmd:
             raise ValueError(f"{name} requires {options[name]}")
+        if name == HOST:
+            if cmd.count("--alternate") != 1 or any(arg.startswith("--alternate=") for arg in cmd):
+                raise ValueError(f"{HOST} requires exactly one --alternate")
+            i = cmd.index("--alternate") + 1
+            if i == len(cmd) or Path(cmd[i]) != alternate:
+                raise ValueError(f"{HOST} --alternate does not match {ALTERNATE}")
     return expected
 
 
-def check_execution(suite, expected):
+def package_receipt(original, alternate):
+    def manifest(folder):
+        raw = (folder / "manifest.json").read_bytes()
+        data = json.loads(raw)
+        if data["build"]["profile"] != "release" or data["build"]["kind"] != "cargo":
+            raise ValueError(f"Expected a Cargo Release package at {folder}")
+        # Validate both sets of bytes on each audit, including when a previously
+        # recorded JUnit file is being checked after the build has been moved.
+        files = data["files"]
+        if not files or set(p.name for p in folder.iterdir()) != {*files, "manifest.json"}:
+            raise ValueError(f"Incomplete or unexpected runtime contents at {folder}")
+        for name, expected in files.items():
+            program = folder / name
+            if not program.is_file() or program.is_symlink():
+                raise ValueError(f"Not a local program: {program}")
+            with program.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError(f"Runtime digest mismatch: {program}")
+        return data, hashlib.sha256(raw).hexdigest()
+
+    first, accepted = manifest(original)
+    second, rejected = manifest(alternate)
+    if (first["source_sha"] != second["source_sha"] or first["build"]["target"] != second["build"]["target"]
+            or set(first["files"]) != set(second["files"]) or first["files"] == second["files"]):
+        raise ValueError("Expected two same-commit, same-target packages with distinct program digests")
+    return dict(source=first["source_sha"], original=accepted, rejected=rejected)
+
+
+def check_execution(suite, expected, receipt):
     if suite.tag != "testsuite":
         raise ValueError("Expected the CTest JUnit testsuite")
     cases = suite.findall("testcase")
@@ -85,6 +125,10 @@ def check_execution(suite, expected):
         if (case.get("status") != "run" or case.get("result") in ("skipped", "suppressed")
                 or any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))):
             raise ValueError(f"{case.get('name')} did not pass")
+        if case.get("name") == HOST:
+            line = case.findtext("system-out", "").partition("\n")[0]
+            if not line or json.loads(line) != receipt:
+                raise ValueError("ReleaseHost did not verify this pair of runtime packages")
     if (suite.get("tests") != str(len(expected)) or suite.get("errors", "0") != "0"
             or any(suite.get(k) != "0" for k in ("disabled", "skipped", "failures"))):
         raise ValueError("JUnit totals do not represent a complete successful run")
@@ -109,10 +153,19 @@ def main():
     if not ctest.is_absolute() or not ctest.is_file():
         parser.error("Provide an absolute path to ctest.exe")
     raw = subprocess.check_output([ctest, "--test-dir", args.build, "-C", "Release", "--show-only=json-v1"])
-    expected = check_plan(json.loads(raw)["tests"], cache)
-    print(f"Windows Release registration verified: {len(expected)}")
+    tests = json.loads(raw)["tests"]
+    expected = check_plan(tests, cache)
+    host = next(row["command"] for row in tests if row["name"] == HOST)
+    if host.count("--app") != 1 or host[-1] == "--app":
+        raise ValueError(f"{HOST} requires an installed application")
+    app = Path(host[host.index("--app") + 1])
+    if not app.is_absolute() or not app.is_file():
+        raise ValueError(f"Missing Release application at {app}")
+    receipt = package_receipt(app.parent / "codex-runtime", Path(cache[ALTERNATE]))
+    print(f"Windows Release registration verified: {len(REQUIRED)} required, {len(expected)} total")
+    print(f"Optional {MAPPED}: " + ("registered" if MAPPED in expected else "not configured"))
     if args.junit:
-        check_execution(ET.parse(args.junit).getroot(), expected)
+        check_execution(ET.parse(args.junit).getroot(), expected, receipt)
         print(f"Windows Release JUnit verified: {len(expected)} passed, zero skipped or disabled")
 
 

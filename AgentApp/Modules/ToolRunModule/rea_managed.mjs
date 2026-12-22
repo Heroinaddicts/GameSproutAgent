@@ -1,56 +1,8 @@
 // Compiled into the same module as rea_inspect.mjs. Both inputs are snapshots.
 // No paths, assembly loading, method bodies, constant values or resource payloads.
-async function managedView(data, request, other, add, artifact) {
+async function managedView(data, request, other, add) {
     const { view } = request;
     const unsupported = { ok: false, code: "UNSUPPORTED_FORMAT" };
-    async function inventory() {
-        if (data[0] !== 0x4d || data[1] !== 0x5a) return unsupported;
-        const { inspectManagedArtifactBytes } = await import("./dist/dotnet/ManagedArtifactInspector.js");
-        const report = inspectManagedArtifactBytes(data, artifact);
-        const { pe, metadata, assembly, module: mod, references, resources } = report;
-        if (report.classification.status === "not-managed") return unsupported;
-        const rows = metadata.table_row_counts;
-        const types = rows.TypeDef ?? 0, methods = rows.MethodDef ?? 0, fields = rows.Field ?? 0;
-        if (!pe.cli || !mod?.name || rows.Module !== 1 || (rows.Assembly ?? 0) !== Number(!!assembly) ||
-            (assembly && !assembly.name) || metadata.status === "malformed") {
-            if (report.coverage.issues.some(issue => issue.code === "resource-limit"))
-                return { ok: false, code: "PARSE_LIMIT" };
-            if (report.coverage.issues.some(issue => issue.code === "unsupported-metadata")) return unsupported;
-            throw Error();
-        }
-        const scope = metadata.status === "complete" ? "" : " · 元数据覆盖不完整";
-        if (view === "assembly") {
-            const totals = types + " 个类型定义 · " + methods + " 个方法 · " + fields + " 个字段";
-            const lines = [
-                assembly ? "Assembly " + assembly.name + " · Version " + assembly.version +
-                    " · Culture " + (assembly.culture ?? "neutral") : "Module only",
-                "Module " + mod.name + (mod.mvid ? " · MVID " + mod.mvid : ""),
-                "Metadata " + metadata.version + " · CLI " + pe.cli.runtime_version,
-                "PE " + pe.architecture + " · CLI flags 0x" + pe.cli.flags.toString(16),
-                "TypeDef " + types + " · MethodDef " + methods + " · Field " + fields,
-                "AssemblyRef " + (rows.AssemblyRef ?? 0) + " · ManifestResource " + (rows.ManifestResource ?? 0)
-            ];
-            for (const line of lines) if (!add(line)) break;
-            return { summary: ".NET · " + totals + scope };
-        }
-        if (view === "references") {
-            if (references.length !== (rows.AssemblyRef ?? 0)) throw Error();
-            for (const ref of references) {
-                if (!ref.name) throw Error();
-                if (!add(ref.token + " " + ref.name + " · Version " + ref.version +
-                    " · Culture " + (ref.culture ?? "neutral"))) break;
-            }
-            return { summary: ".NET · " + references.length + " 个程序集引用" + scope };
-        }
-        if (resources.length !== (rows.ManifestResource ?? 0)) throw Error();
-        for (const res of resources) {
-            if (!res.name || (!res.embedded && !res.implementation_token)) throw Error();
-            const location = res.embedded ? "embedded" : "linked " + res.implementation_token;
-            if (!add(res.token + " " + res.visibility + " " + res.name + " · " + location)) break;
-        }
-        return { summary: ".NET · " + resources.length + " 项清单资源 · 仅资源声明" + scope };
-    }
-
     async function declarations({ bytes, layout, count, budget, issues, defs, parsed, ownerFor }) {
         const { metadataSignature, memberTargetIdentity } =
             await import("./dist/domain/managed/managedMemberInspectorCore.js");
@@ -143,7 +95,6 @@ async function managedView(data, request, other, add, artifact) {
     }
 
     try {
-        if (["assembly", "references", "resources"].includes(view)) return await inventory();
         const left = await managedDeclarations(data);
         if (!left) return unsupported;
         if (view === "types" || view === "fields") return await declarations(left);

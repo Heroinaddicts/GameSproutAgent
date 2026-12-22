@@ -4,6 +4,7 @@
 #include "ISessionModule.h"
 #include "Widgets.h"
 #include "InputComposition.h"
+#include "Transcript.h"
 
 #include <QAction>
 #include <QDir>
@@ -301,6 +302,44 @@ void Workspace::threadHistoryAction(const QString& action) {
     box->open();
 }
 
+void Workspace::showSearchHit(const QJsonObject& hit) {
+    const auto id = hit.value("threadId").toString();
+    if (id.isEmpty() || sessionDialog_) return;
+    search_->clear();
+    if (id != threadId_) sessions_.SelectThread(id);
+    render();
+    if (threadId_ != id || !current(sessions_.Snapshot()) || history_->highlightHit(hit)) return;
+
+    // The actual message may be outside the loaded page or Markdown may have
+    // changed character positions. Show the native snippet and item together.
+    auto* dialog = sessionDialog("searchHitDialog",QStringLiteral("搜索命中 · ") + selectedTitle_);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* excerpt = new QPlainTextEdit;
+    excerpt->setObjectName("searchHitSnippet");
+    excerpt->setAccessibleName(QStringLiteral("命中片段"));
+    excerpt->setPlainText(hit.value("snippet").toString());
+    excerpt->setReadOnly(true);
+    excerpt->setMaximumHeight(100);
+    layout->addWidget(excerpt);
+    auto cursor = excerpt->textCursor();
+    const auto range = hit.value("snippetMatchRange").toObject();
+    cursor.setPosition(range["start"].toInt());
+    cursor.setPosition(range["end"].toInt(),QTextCursor::KeepAnchor);
+    excerpt->setTextCursor(cursor);
+    layout->addWidget(label("sectionTitle",hit["role"] == "user" ? QStringLiteral("你的消息") : QStringLiteral("助手回复")));
+    auto* text = new QPlainTextEdit;
+    text->setObjectName("searchHitMessage");
+    text->setReadOnly(true);
+    text->setPlainText(hit["text"].toString());
+    layout->addWidget(text,1);
+    auto* close = button("closeSearchHit",QStringLiteral("关闭"));
+    layout->addWidget(close,0,Qt::AlignRight);
+    connect(close,&QPushButton::clicked,dialog,&QDialog::accept);
+    dialog->resize(560,410);
+    dialog->open();
+    excerpt->setFocus();
+}
+
 void Workspace::browseHistory(bool archived) {
     const auto snapshot = sessions_.Snapshot();
     if (projectPending_ || !projects_.ProjectsReady() || projectId_.isEmpty() ||
@@ -404,10 +443,11 @@ void Workspace::browseHistory(bool archived) {
                     if (id.isEmpty()) continue;
                     const auto title = row.value("title").toString().simplified();
                     auto caption = title.isEmpty() || title == id ? QStringLiteral("新会话") : title;
-                    const auto snippet = row.value("snippet").toString().simplified();
+                    const auto snippet = row.value("snippet").toString();
                     if (body && !snippet.isEmpty()) caption += "\n" + snippet;
                     auto* item = new QListWidgetItem(caption,results);
                     item->setData(Qt::UserRole,id);
+                    if (body) item->setData(Qt::UserRole+1,row);
                     item->setToolTip(caption.toHtmlEscaped());
                 }
                 const auto next = body ? reply.value("nextCursor").toString() : QString{};
@@ -427,10 +467,48 @@ void Workspace::browseHistory(bool archived) {
     connect(query,&QLineEdit::returnPressed,dialog,[load] { load(false); });
     connect(search,&QPushButton::clicked,dialog,[load] { load(false); });
     connect(more,&QPushButton::clicked,dialog,[load] { load(true); });
-    connect(open,&QPushButton::clicked,dialog,[this,dialog,valid,results,status,open,archived] {
+    connect(open,&QPushButton::clicked,dialog,[this,dialog,valid,results,status,open,archived,scope,query,more,search] {
         const auto state = sessions_.Snapshot();
         if (!valid() || !results->currentItem() || !current(state) || !canNavigate(state)) return;
         const auto id = results->currentItem()->data(Qt::UserRole).toString();
+        if (!archived && scope->currentIndex() == 1) {
+            const auto hit = results->currentItem()->data(Qt::UserRole+1).toJsonObject();
+            if (hit["hitId"].toString().isEmpty() || hit["id"] != id) return;
+            const auto enable = [results,open,scope,query,more,search](bool enabled) {
+                results->setEnabled(enabled);
+                open->setEnabled(enabled && results->currentItem());
+                scope->setEnabled(enabled);
+                query->setEnabled(enabled);
+                more->setEnabled(enabled);
+                search->setEnabled(enabled);
+            };
+            enable(false);
+            status->setText(QStringLiteral("正在核对命中的会话和消息…"));
+            sessions_.NativeAction("thread/turns/list",hit,
+                [this,valid,dialog,status,enable,hit,source=threadId_](QJsonObject result,QString error) {
+                    if (!valid()) return;
+                    enable(true);
+                    const auto state = sessions_.Snapshot();
+                    if (!current(state) || source != threadId_ || !canNavigate(state) ||
+                        !state["ready"].toBool() || state["rootUnavailable"].toBool()) {
+                        dialog->reject();
+                        return;
+                    }
+                    if (!error.isEmpty()) { status->setText(error); return; }
+                    const auto range = result.value("snippetMatchRange").toObject();
+                    const int a = range["start"].toInt(-1), b = range["end"].toInt(-1);
+                    if (result.value("threadId") != hit["id"] || result.value("turnId") != hit["turnId"] ||
+                        result.value("itemId") != hit["itemId"] || result.value("snippet") != hit["snippet"] ||
+                        result.value("snippetMatchRange") != hit["snippetMatchRange"] ||
+                        a < 0 || a >= b || b > result.value("snippet").toString().size()) {
+                        status->setText(QStringLiteral("无法核对命中位置，请重新搜索。"));
+                        return;
+                    }
+                    dialog->accept();
+                    showSearchHit(result);
+                });
+            return;
+        }
         if (!archived) {
             search_->clear();
             dialog->accept();
@@ -488,7 +566,7 @@ void Workspace::updateTree(const QJsonArray& threads, bool creating) {
             if (child && thread.value("status") == "active") running.insert(id);
             const auto title = name.isEmpty() || name == id ? (child ? QStringLiteral("Agent") : QStringLiteral("新会话")) : name;
             const bool unread = thread.value("unread").toBool();
-            auto status = waiting_.contains(id) ? QStringLiteral("待审批") :
+            auto status = waiting_.contains(id) ? activityLabel(waiting_.value(id),true) :
                 thread.value("operationPending").toBool() ? QStringLiteral("处理中") : threadState(thread.value("status").toString());
             if (unread && status.isEmpty()) status = QStringLiteral("未读");
             auto* row = new QTreeWidgetItem(QStringList{title, status});
@@ -523,7 +601,8 @@ void Workspace::updateTree(const QJsonArray& threads, bool creating) {
                 for (int i = 0; i < parent->childCount(); ++i) {
                     auto* child = parent->child(i);
                     const auto id = child->data(0,Qt::UserRole).toString();
-                    if (waiting_.contains(id)) ++waitingAgents_;
+                    if (waiting_.contains(id) && (waiting_.value(id) == Activity::Approval || waiting_.value(id) == Activity::Input))
+                        ++waitingAgents_;
                     else if (running.contains(id)) ++runningAgents_;
                     pending.append(child);
                 }

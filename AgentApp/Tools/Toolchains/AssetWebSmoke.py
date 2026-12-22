@@ -15,12 +15,11 @@ def smoke(package, folder):
     for item in ("ffmpeg/bin/ffprobe.exe", "ffmpeg/bin/ffmpeg.exe", "wabt/bin/wasm-validate.exe",
                  "directxtex/texdiag.exe", "directxtex/texconv.exe",
                  "wabt/bin/wasm-objdump.exe", "wabt/bin/wasm2wat.exe",
-                 "wabt/bin/wat2wasm.exe", "gltf-validator/index.js", "gltf-validator/gltf_validator.dart.js",
-                 "gltf-validator/package.json"):
+                 "wabt/bin/wat2wasm.exe"):
         target = folder / "EngineeringTools" / item
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(package / item, target)
-    for component in ("dxc", "typescript"):
+    for component in ("dxc", "typescript", "gltf-validator"):
         shutil.copytree(package / component, folder / "EngineeringTools" / component)
     root = folder / "项目 space"
     root.mkdir()
@@ -62,7 +61,9 @@ def smoke(package, folder):
         "app.py": b'raise RuntimeError("must not execute")', "broken.py": b'def :',
         "a.wasm": b'\0asm\1\0\0\0', "module.wat": b'(module)', "bad.wasm": b'invalid',
         "Card.java": b'public class Card {}', "Bad.java": b'class Bad { int a = "text"; }',
-        "Label.java": b'public class Label { android.view.View label; }',
+        "Label.java": b'public class Label { android.view.View label; android.os.ProfilingManager profile; }',
+        "Desktop.java": b'class Desktop { java.awt.Frame desktopOnly; }',
+        "res/values/invalid.xml": b'<resources><string name="bad name">Invalid</string></resources>',
         "res/values/strings.xml": b'<resources><string name="ok">OK</string></resources>',
     }.items():
         path = root / name
@@ -116,7 +117,8 @@ def smoke(package, folder):
                        ("java", "Card.java"), ("android-java", "Label.java"), ("android-res", "res/values/strings.xml"),
                        ("python", "app.py")):
         verify("web", 0, mode, file)
-    for mode, file in (("js", "broken.js"), ("python", "broken.py"), ("java", "Bad.java"), ("wasm", "bad.wasm")):
+    for mode, file in (("js", "broken.js"), ("python", "broken.py"), ("java", "Bad.java"), ("android-java", "Desktop.java"),
+                       ("android-res", "res/values/invalid.xml"), ("wasm", "bad.wasm")):
         verify("web", 1, mode, file)
     assert "TS2322" in verify("web", 1, "ts", "broken.ts")["diagnostic"]
     (folder / "EngineeringTools").rename(folder / "missing")

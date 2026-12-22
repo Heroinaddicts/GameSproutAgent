@@ -120,7 +120,8 @@ struct Collection {
     QJsonObject view(const QJsonObject& request) const {
         QJsonObject spec{{"kind",kind},{"collection",collection},
                          {"offset",request.value("offset")},{"limit",request.value("limit")}};
-        if (!columns.isEmpty() && (kind=="managed-members" || kind=="model-artifact"))
+        if (!columns.isEmpty() && (kind=="managed-members" || kind=="model-artifact" ||
+            kind=="inventory" || kind=="elf-dependencies" || kind=="go"))
             spec["fields"]=QJsonArray::fromStringList(columns);
         if (request.contains("declaring_types")) spec["declaring_types"]=request.value("declaring_types");
         const auto query=request.value("query").toString();
@@ -143,8 +144,9 @@ inline const QList<Collection>& collections() {
         {"resources","资源声明",".NET 程序集","inspect_managed_artifact","managed","resources",{"name","visibility","data_length"}},
         {"attributes","特性声明",".NET 程序集","inspect_managed_artifact","managed","attributes",{"type_name","value_length"}},
         {"occurrences","归档条目类型","REA 支持的容器或程序","inspect_artifact","inventory","occurrences",{"entry_kind","artifact_format","declared_size"}},
-        {"exports","原生导出名","PE、ELF","inspect_native_exports","native-exports","exports",{"name","ordinal"}},
-        {"needed","依赖库","ELF","inspect_elf_dependencies","elf-dependencies","needed",{"name"}},
+        {"exports","原生导出名","PE、ELF","inspect_native_exports","native-exports","exports",{"name","ordinal"},true},
+        {"needed","依赖库","ELF","inspect_elf_dependencies","elf-dependencies","needed",{"name"},true},
+        {"elf_imports","导入符号","ELF","inspect_elf_dependencies","elf-dependencies","imports",{"name"},true},
         {"go_dependencies","Go 依赖版本","含 Go 构建信息的程序","inspect_go_binary","go","dependencies",{"version"}},
         {"rust_packages","Rust 包","含 Rust 包清单的程序","inspect_rust_binary","rust","packages",{"name","version"}},
         {"nodes","设备树节点","FDT","inspect_devicetree","devicetree","nodes",{"source_index","property_count"}},
@@ -168,6 +170,13 @@ inline const Collection* selection(const QString& query) {
     for (const auto& c : collections())
         if (c.selector==name && (query==name || (c.named && !query.section(':',1).trimmed().isEmpty()))) return &c;
     return nullptr;
+}
+
+// These local presentations read exactly the same official parent. They keep
+// token, culture and substring search distinct from a collection's exact names.
+inline QString previewProducer(const QString& view) {
+    if (view=="assembly" || view=="references" || view=="resources") return "inspect_managed_artifact";
+    return view;
 }
 
 inline constexpr int MaxFilterNames = 32;

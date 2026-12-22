@@ -25,10 +25,10 @@ Agent 使用同一个 `rea_inspect` 工具。用 `{"view":"catalog"}` 查可用�
 
 | 用途 | 取数方式 |
 | --- | --- |
-| 概览、节表、ELF 注记 | 使用 REA 格式识别、节和目录读取器。ELF 注记只读取 GNU Build ID，不展开其余私有注记 |
+| 概览、节表、ELF 注记 | 概览和节表共用 REA 的 PE、ELF 节目录及名称脱敏。概览可识别普通文本和原始文件，显示文件大小、摘要和节名。ELF 注记只读取 GNU Build ID |
 | 字符串 | 使用 REA 的可打印 ASCII 解码，过滤敏感行、长串并按字面匹配 |
-| 程序集、引用、托管资源 | 直接从 REA 的 inspectManagedArtifactBytes 投影，省去逐表重新读取。不展示资源数据 |
-| 类型、字段、IL、公开 API 对比 | 共用 REA 的声明、归属、嵌套和解析预算。保留字段可见性、嵌套类型与重载次数。IL 按所选方法读取，字符串字面量只显示令牌 |
+| 程序集、引用、托管资源 | 与 `inspect_managed_artifact` 共用同一份官方证据。程序集使用摘要，引用和资源按 `inspect_analysis_view` 原生集合翻页。保留本次构建的元数据令牌、区域性和资源声明，不展示资源数据 |
+| 类型、字段、IL、公开 API 对比 | 继续使用 REA SDK 的声明、归属、嵌套和解析预算。原生集合的名称可能只含内层类型名。此处保留外层限定名、字段可见性和重载次数。IL 按所选方法读取，字符串字面量只显示令牌 |
 | 压缩包目录、包与编译信息 | ZIP 只向 REA 配套读取器提供有界中央目录，按官方规则读取 Unicode 名称及 ZIP64 大小。包摘要使用原生 NuGet、VSIX、Go 解析器，按清单内容选取，并过滤路径、描述及编译参数 |
 | WebAssembly | 复用 REA 的模块头和有界整数读取器，仅查看节布局。完整的 WABT 工程检查交给专用技能 |
 | 可用视图、官方目录 | 由客户端分别投影已注册视图和已核验的官方工具目录，显示本机可用范围 |
@@ -132,11 +132,18 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 
 | 输入 | `query` 中可用的集合 |
 | --- | --- |
-| .NET 方法、类型、字段、成员引用、导出类型、调用和字段访问 | `methods`（默认）、`types`、`fields`、`member_refs`、`exported_types`、`call_edges`、`field_accesses`，均可追加 `:精确名称` |
+| .NET 方法、类型、字段、成员引用、导出类型、调用和字段访问 | `methods`（默认）、`types`、`fields`、`member_refs`、`exported_types`、`call_edges`、`field_accesses`，均可追加 `:精确名称`。另有 `unresolved_definitions` 显示无法解析的定义 |
 | .NET 引用、资源、特性声明 | `references`、`resources`、`attributes` |
-| 容器、导出、ELF 依赖、Go、Rust、设备树 | `occurrences`、`exports`、`needed`、`go_dependencies`、`rust_packages`、`nodes` |
+| 导出、ELF 依赖及导入 | `exports`、`needed`、`elf_imports`，均可追加 `:精确名称` |
+| 容器、Go、Rust、设备树 | `occurrences`、`go_dependencies`、`rust_packages`、`nodes` |
 | LabVIEW、模型、Python、OpenAPI | `labview_blocks`、`labview_sections`、`tensors`、`code_objects`、`operations` |
 | 分块字节熵、GPU、BEAM、IL2CPP、APK 签署声明 | `entropy_blocks`、`gpu_objects`、`beam_chunks`、`il2cpp_sections`、`signers` |
+
+原生详情把精确名称交给 REA 匹配，例如 `exports:ExampleExport`。普通视图的 `query` 在脱敏后的显示行中做不区分大小写的子串检索。导出、ELF 依赖、程序集引用和资源清单沿用同一受限服务中的原生页。无筛选时直接跳到所需行，子串检索按每批最多 128 项读取，仍受同一调用的时间与传输预算约束。ELF 的版本计数按官方摘要中的版本要求条数展示。
+
+`source_coverage.status` 说明原生来源的覆盖程度，取值为 `complete`、`partial` 或 `unknown`。`filtered` 表示应用了筛选，`unmatched_type_names` 按原始类型去重后逐项脱敏，因此相同的占位符可以代表不同的未匹配类型。`unresolved_filter_rows` 统计无法判定的行。只有 `next_offset` 表示还有下一页。方法参数超过 24 个或张量维度超过 32 个时，列表用省略号标记截短，`truncated` 为真，来源覆盖和翻页位置仍按原始结果报告。
+
+Go 的完整性仅指构建记录，运行时依赖仍未知。EVTX 的 `scope=record-headers` 只覆盖记录头，不解码事件正文。NuGet 和 VSIX 的 `scope=zip-listing` 仅描述 ZIP 条目清单对归档成员范围的覆盖情况，不能据此推断依赖完整。筛选到单条记录时仍保留这些范围。ELF 名称不可读时用 `?` 保留该行。来源有缺口时，`truncated` 同样为真，即使当前页为空，也不能据此判定目标不存在。
 
 方法声明显示 REA 解出的参数和返回类型。字段值、特性正文、原始记录和证据 ID 不随回执发送。四种应用图沿用同一服务中的文件证据。托管图展示静态成员关系，移动应用图展示打包组件与运行时类别线索，仅支持项目内已有的 APK、IPA、ZIP、HAP、HSP 和 App Pack 文件，无法证明运行时行为。
 
@@ -287,6 +294,8 @@ $installer = 'AgentApp/Tools/REA/install.py'
 **待分析项目不得包含所用的 REA 运行时。** Windows 正式宿主从应用目录逐级向上查找本地的 `runtime/rea/`，不会从待分析项目、系统 PATH 或环境变量选择 Node 和 REA。请让应用和配套运行时位于待分析项目外。macOS 使用应用包的 `Resources/rea/`。只有离线验收使用的 `AgentAppTestHost` 可以通过 `AGENTAPP_REA_ROOT` 指定独立测试运行包，正式应用忽略此变量。
 
 安装器按目录层级依照文件名排序，逐文件将相对路径的 UTF-8 字节、零分隔符、文件 SHA-256 二进制摘要送入 SHA-256，核对整个包。已存在的文件只校验，校验失败即停止。重复运行不覆盖已有运行时。`--verify` 离线核验已安装的 Node 和完整包，不下载、不运行包内代码。
+
+Windows 客户端在后台核对同一份 Node 架构摘要与完整文件树。核验前开始监听运行目录变化，根目录身份或内容变化会使已核验结果及相关页面、留存证据失效。线程指南还须通过固定目录摘要和三项工具名核对。运行包不可核实时拒绝本地分析和指南注册。目录中的技能和索引项仍需各自的后端与授权。
 
 ## 离线验收
 

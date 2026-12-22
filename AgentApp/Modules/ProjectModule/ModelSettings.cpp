@@ -141,12 +141,34 @@ void ProjectModule::LoadModelSettings() {
 void ProjectModule::SetCatalogConnection(ICodexAdapterModule* adapter) {
     nativeCatalog_.reset();
     modelSettingsError_ = modelCatalogError_;
+    if (!pendingModels_.profiles.isEmpty()) {
+        pendingModels_ = {};
+        if (context_) Post(std::exchange(modelSave_, {}), QStringLiteral("连接已变化，无法确认模型设置，请重新核对。"));
+        else modelSave_ = {};
+    }
     if (!adapter) return;
-    nativeCatalog_ = std::make_shared<NativeCatalog>(*adapter, [this](const QString& error) {
-        modelSettingsError_ = error;
-        notifyModels(modelListeners_);
-    });
+    nativeCatalog_ = std::make_shared<NativeCatalog>(*adapter, [this](QString error) { CatalogConfirmed(error); });
     if (modelCatalogError_.isEmpty()) nativeCatalog_->Sync(modelSettings_,false);
+}
+
+void ProjectModule::CatalogConfirmed(QString error) {
+    if (pendingModels_.profiles.isEmpty()) {
+        modelSettingsError_ = error;
+        return notifyModels(modelListeners_);
+    }
+    const auto finish = [this](QString failure, QString notice) {
+        modelSettingsError_ = failure.isEmpty() ? notice : failure;
+        pendingModels_ = {};
+        Post(std::exchange(modelSave_, {}), failure);
+        notifyModels(modelListeners_);
+    };
+    // The old public definitions are still needed if local persistence fails.
+    // Retire only identities from the previously published profile set.
+    const auto previous = modelSettings_;
+    if (!error.isEmpty() || !PublishModelSettings(pendingModels_, error))
+        return nativeCatalog_->Recheck([finish,error] { finish(error, {}); });
+    nativeCatalog_->Published();
+    nativeCatalog_->Retire(previous, namedEmpty_, [finish](QString notice) { finish({}, notice); });
 }
 
 AgentModelSettings ProjectModule::ModelSettings() const {
@@ -192,18 +214,25 @@ void ProjectModule::ListModels(const QString& profileId, std::function<void(QJso
     AgentModelProfile profile;
     QString error;
     if (!ResolveModelProfile(profileId,profile,error)) return done({},error);
+    if (!profile.apiKey.isEmpty())
+        return done({},QStringLiteral("此服务使用会话专用密钥，Codex 模型目录无法使用该密钥。请手动填写模型 ID。"));
+    if (!pendingModels_.profiles.isEmpty())
+        return done({},QStringLiteral("正在核对服务设置，请保存完成后再读取。"));
     nativeCatalog_->ListModels(NativeProvider::ProviderId(profile),std::move(done));
 }
 
-bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QString& error) {
+bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QString& error, Completion done) {
+    error.clear();
     if (modelSettingsNewer_) {
         error = modelSettingsError_;
         return false;
     }
     auto next = settings;
     if (!validateSettings(next, error)) return false;
-    QJsonArray profiles;
-    QJsonObject keys;
+    if (!nativeCatalog_ || !adapter_ || !adapter_->Ready() || !pendingModels_.profiles.isEmpty()) {
+        error = QStringLiteral("请等待 Codex 连接和当前保存完成后再试。");
+        return false;
+    }
     for (const auto& p : std::as_const(next.profiles)) {
         // Editing the URL of a configured service must never silently send
         // its stored bearer to a different endpoint, even under a new label.
@@ -215,6 +244,17 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
                 }
             }
         }
+    }
+    pendingModels_ = std::move(next);
+    modelSave_ = std::move(done);
+    nativeCatalog_->Sync(pendingModels_,true);
+    return true;
+}
+
+bool ProjectModule::PublishModelSettings(AgentModelSettings next, QString& error) {
+    QJsonArray profiles;
+    QJsonObject keys;
+    for (const auto& p : std::as_const(next.profiles)) {
         QJsonObject row{{"id", p.id}, {"name", p.name}, {"baseUrl", p.baseUrl}, {"model", p.model},
                         {"contextWindow", p.contextWindow}};
         if (!p.apiKey.isEmpty())
@@ -239,7 +279,5 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     modelSettings_ = std::move(next);
     modelCatalogError_.clear();
     modelSettingsError_.clear();
-    if (nativeCatalog_) nativeCatalog_->Sync(modelSettings_,true);
-    notifyModels(modelListeners_);
     return true;
 }

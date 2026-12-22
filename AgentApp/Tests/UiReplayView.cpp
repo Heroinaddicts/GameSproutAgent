@@ -91,20 +91,22 @@ class UiReplayView final : public AgentApp::IAgentView {
                  ExplicitProfile, DefaultProfile, GuideStarting, GuideFailed, GuideReady, InventoryHere, InventoryHidden, InventoryAll,
                  InventorySkill, InventoryPreview, Compose, EditModel, ModelPending, ModelConfirmed,
                  SubmissionPending, SubmissionReconnect, SubmissionRestored, SubmissionReview, SubmissionRecovered,
-                 Receipt, Thinking, Approve, SessionChoice, ConfirmSession, Ask, Answer, Form, Submit, MissingDiff, Diff, Decline, Result,
+                 Receipt, Thinking, AuthRecovery, AutomaticReview, HoldRequest, Approve, SessionChoice, ConfirmSession,
+                 OptionalQuestion, Ask, Answer, Form, Submit, MissingDiff, HoldDiff, Diff, Decline, Result,
                  Plan, Running, QueueReceipt, FirstQueued, DirectNarrow, DirectPending, DirectAccepted,
                  KeepDraft, AskDirect, ConfirmDirect, SkillDirected, DirectFailed, DirectReview, QueueSkill,
                  DirectDisconnect, DirectReconnect, DirectResumed, ReviewUnconfirmed, RecoveredDirect,
-                 EditAgain, SelectQueued, DeniedEdit, ReopenQueue, StaleOrder, ChangeText, SavedEdit, RevertedEdit,
+                 EditAgain, SelectQueued, ReplacedGuide, ReplacedEdit, DeniedEdit, ReopenQueue, StaleOrder, ChangeText, SavedEdit, RevertedEdit,
                  MovedUp, MovedDown, KeepQueued, AskAgain, ConfirmGuide,
                  AwaitReceipt, Steered, RecoverQueued, RecoverMessage, ProtectDraft, ReviewAgain, Restore, Dequeued, Stop, Interrupted,
-                 ColdRecovery, ColdChild, ColdReturn, ColdReview, ColdRestored, Damaged, DamagedChild, DamagedReturn,
-                 StopFirst, SendAfterStop, WaitForStart, StartedQueue, HoldStop, Advanced, StopVerified,
+                 ColdRecovery, ColdChild, ColdReturn, ColdReview, ColdRestored, Damaged, DamagedChild, DamagedReturn, Isolated,
+                 StopFirst, SendAfterStop, WaitForStart, ReplacedHead, RestoredHead, StartedQueue, HoldStop, Advanced, StopVerified,
                  Child, Inspect, InspectWide, InspectNarrow, OpenNarrow, Parent, OtherUnread, OtherRead,
                  Returning, Deferred, LoadingOutput, Older, Narrow,
                  MarkedUnread, MarkedRead, LateCatalog, OpenSkills, AwaitSkills, UnavailableSkill, EnabledSkill, OpenProfiles,
-                 Profiles, OpenTerminals, Terminals, TerminateOne, CleanTerminals, EmptyTerminals, OpenSearch, Search,
-                 SearchResults, PartialBody, MoreBody, SearchBody, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady,
+                 Profiles, OpenTerminals, CustomReady, Terminals, TerminateOne, CleanTerminals, EmptyTerminals, OpenSearch, Search,
+                 SearchResults, PartialBody, MoreBody, SearchBody, Located, MarkdownResults, MarkdownLocation,
+                 Archived, ArchivesReady, Fork, ForkConfirm, ForkReady,
                  ConfirmAccess, ChangingAccess, AccessGranted, ChooseOther, Other, RemoveService,
                  Reconnect, Confirm, Restored, RestoringAccess, AccessRestored, RevokeAccess, ReturnOther,
                  Replace, Replaced, Rename, Renamed,
@@ -126,6 +128,24 @@ class UiReplayView final : public AgentApp::IAgentView {
         return widget;
     }
     void press(const char* name) { click(get<QPushButton>(name)); }
+    void holdButton(const char* name,bool keyboard) {
+        auto* button=get<QPushButton>(name);
+        check(button->isEnabled() && button->isVisible(),QStringLiteral("cannot press ") + name);
+        if (keyboard) {
+            button->setFocus();
+            QKeyEvent event(QEvent::KeyPress,Qt::Key_Space,Qt::NoModifier);
+            QApplication::sendEvent(button,&event);
+        } else pointer(button,QEvent::MouseButtonPress,button->rect().center());
+        check(button->isDown(),QStringLiteral("press was not held on ") + name);
+    }
+    void releaseCancelled(const char* name,bool keyboard) {
+        auto* button=get<QPushButton>(name);
+        check(!button->isDown(),QStringLiteral("stale activation on ") + name);
+        if (keyboard) {
+            QKeyEvent event(QEvent::KeyRelease,Qt::Key_Space,Qt::NoModifier);
+            QApplication::sendEvent(button,&event);
+        } else pointer(button,QEvent::MouseButtonRelease,button->rect().center());
+    }
     void releaseReply(const QString& stage) {
         QFile marker(root_.filePath(stage + "-released"));
         check(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly), "cannot acknowledge pending RPC");
@@ -268,6 +288,9 @@ public:
                 phase_ = ColdRecovery;
                 break;
             }
+            // Settings can be opened offline, but a native save requires client/ready.
+            // Navigation is enabled after that connection has returned its project list.
+            if (!get<QPushButton>("newProjectButton")->isEnabled()) return;
             check(!send->isEnabled() && tree->topLevelItemCount() == 0, "not an isolated empty project list");
             for (auto* name : {"newThreadButton","newThreadWithModelButton","renameProjectButton",
                                "removeProjectButton","renameThreadButton","deleteThreadButton"})
@@ -291,11 +314,17 @@ public:
             url->setText("http://127.0.0.1:9/other");
             get<QLineEdit>("modelId")->setText("fixture-other");
             press("modelSave");
-            check(!get<QDialog>("modelSettingsDialog")->isVisible(), "model settings rejected");
+            check(get<QDialog>("modelSettingsDialog")->isVisible(), "model dialog closed before native readback");
+            check(!get<QPushButton>("modelSave")->isEnabled(), "native model save not accepted or unlocked early");
+            check(get<QLabel>("modelError")->text().contains(QStringLiteral("核对")), "missing native model save progress");
             phase_ = Ready;
             break;
         }
         case Ready:
+            if (auto* dialog=window_->findChild<QDialog*>("modelSettingsDialog"); dialog && dialog->isVisible()) {
+                check(!dialog->isEnabled(),"model save rejected by native catalog");
+                return;
+            }
             if (!get<QPushButton>("newProjectButton")->isEnabled()) return;
             press("newProjectButton");
             phase_ = Spare;
@@ -578,6 +607,20 @@ public:
                   !permission->isEnabled() && !plan->isEnabled() && !text.contains(QStringLiteral("从待发队首开始。")),
                   "stopped queue auto-started or enabled unsafe settings changes");
             capture("start-queued");
+            holdButton("startQueuedButton",false);
+            releaseReply("held-start");
+            phase_ = ReplacedHead;
+            break;
+        case ReplacedHead:
+            if (!startQueued->isEnabled() || !queue->currentText().contains(QStringLiteral("队首临时变更"))) return;
+            releaseCancelled("startQueuedButton",false);
+            holdButton("removeQueuedButton",true);
+            releaseReply("held-remove");
+            phase_ = RestoredHead;
+            break;
+        case RestoredHead:
+            if (!startQueued->isEnabled() || !queue->currentText().contains(QStringLiteral("从待发队首开始"))) return;
+            releaseCancelled("removeQueuedButton",true);
             releaseReply("allow-start");
             click(startQueued);
             phase_ = StartedQueue;
@@ -626,10 +669,31 @@ public:
                   !text.contains(QStringLiteral("正在核对")) && !text.contains("not-public-fixture") &&
                   !summary.contains("not-public-fixture"), "public summary leaked or sidebar width is incorrect");
             releaseReply("thinking");
+            phase_ = AuthRecovery;
+            break;
+        case AuthRecovery:
+            if (!get<QLabel>("sessionStatus")->text().contains(QStringLiteral("鉴权"))) return;
+            check(get<QLabel>("agentActivityState")->text().contains(QStringLiteral("鉴权")), "authentication hidden");
+            releaseReply("auth-recovery");
+            phase_ = AutomaticReview;
+            break;
+        case AutomaticReview:
+            if (!get<QLabel>("sessionStatus")->text().contains(QStringLiteral("自动审核"))) return;
+            check(!get<QWidget>("requestPanel")->isVisible(),"automatic review requested a manual response");
+            releaseReply("auto-review");
+            phase_ = HoldRequest;
+            break;
+        case HoldRequest:
+            if (!get<QWidget>("requestPanel")->isVisible() ||
+                !get<QTextBrowser>("requestDetails")->toPlainText().contains("git status")) return;
+            holdButton("approveButton",false);
+            releaseReply("approve-held");
             phase_ = Approve;
             break;
         case Approve:
-            if (!get<QWidget>("requestPanel")->isVisible()) return;
+            if (!get<QWidget>("requestPanel")->isVisible() ||
+                !get<QTextBrowser>("requestDetails")->toPlainText().contains("git log -3")) return;
+            releaseCancelled("approveButton",false);
             check(actions.contains("git status --short") && actions.contains(QStringLiteral("检查工作区变化")) &&
                   actions.contains(QStringLiteral("已整理最近三次提交")) && !erase->isEnabled(),
                   "missing plan, visible progress or concurrent operation");
@@ -654,12 +718,23 @@ public:
             auto* box = get<QMessageBox>("confirmSessionApproval");
             check(box->defaultButton() == box->button(QMessageBox::Cancel),"session grant not opt-in");
             click(box->button(QMessageBox::Yes));
+            phase_ = OptionalQuestion;
+            break;
+        }
+        case OptionalQuestion: {
+            if (!get<QLabel>("requestTitle")->text().contains(QStringLiteral("不阻塞"))) return;
+            check(get<QLabel>("sessionStatus")->text().contains(QStringLiteral("可选问题")), "optional question blocked the turn");
+            holdButton("approveButton",true);
+            releaseReply("answer-held");
             phase_ = Ask;
             break;
         }
         case Ask:
             if (!get<QWidget>("requestPanel")->isVisible() ||
-                !get<QLabel>("requestTitle")->text().contains(QStringLiteral("回答"))) return;
+                !get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("发布说明的风格"))) return;
+            releaseCancelled("approveButton",true);
+            check(!window_->findChild<QDialog*>("userInputDialog") &&
+                  get<QLabel>("sessionStatus")->text().contains(QStringLiteral("等待你的回答")),"replacement question opened automatically");
             press("approveButton");
             phase_ = Answer;
             break;
@@ -691,13 +766,23 @@ public:
             check(details.contains(QStringLiteral("暂不能授权")) && !details.contains("unrelated") &&
                   !get<QPushButton>("approveButton")->isVisible() && get<QPushButton>("declineButton")->isEnabled(),
                   "missing patch allowed approval or borrowed a different item's diff");
+            holdButton("declineButton",false);
             releaseReply("diff");
+            phase_ = HoldDiff;
+            break;
+        }
+        case HoldDiff: {
+            if (!get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("待重新核对"))) return;
+            releaseCancelled("declineButton",false);
+            holdButton("approveButton",true);
+            releaseReply("replace-diff");
             phase_ = Diff;
             break;
         }
         case Diff: {
             const auto details = get<QTextBrowser>("requestDetails")->toPlainText();
-            if (!get<QPushButton>("approveButton")->isVisible()) return;
+            if (!get<QPushButton>("approveButton")->isVisible() || !details.contains(QStringLiteral("初稿"))) return;
+            releaseCancelled("approveButton",true);
             check(details.contains(QStringLiteral("docs/发布说明.md")) && details.contains(QStringLiteral("-草稿")) &&
                   details.contains(QStringLiteral("+发布说明 <b>初稿</b>")) && !details.contains("unrelated"),
                   "file approval omitted or mixed native changes");
@@ -927,6 +1012,22 @@ public:
                 phase_ = KeepQueued;
                 break;
             }
+            holdButton("steerQueuedButton",false);
+            releaseReply("held-guide");
+            phase_ = ReplacedGuide;
+            break;
+        case ReplacedGuide:
+            if (!steer->isEnabled() || !queue->currentText().contains(QStringLiteral("待发内容已变"))) return;
+            releaseCancelled("steerQueuedButton",false);
+            check(!window_->findChild<QMessageBox*>("confirmSkillSteer"),"stale queue item prompted a steer");
+            holdButton("manageQueuedButton",true);
+            releaseReply("held-edit");
+            phase_ = ReplacedEdit;
+            break;
+        case ReplacedEdit:
+            if (!steer->isEnabled() || !queue->currentText().contains(QStringLiteral("请保留原有顺序"))) return;
+            releaseCancelled("manageQueuedButton",true);
+            check(!window_->findChild<QDialog*>("queuedMessageDialog"),"stale queue item opened editor");
             press("manageQueuedButton");
             check(get<QLabel>("queuedEditorSkills")->text().contains("$summary"),"queue editor omitted skill");
             get<QPlainTextEdit>("queuedEditor")->setPlainText(QStringLiteral("不要保存"));
@@ -1102,6 +1203,10 @@ public:
                   !recover->isVisible() && !immediate->isEnabled(),"damaged recovery hidden or offered for automatic reuse");
             input->setPlainText(draft_);
             check(!send->isEnabled(),"damaged recovery allowed duplicate input");
+            press("reviewRecoveryIssue");
+            check(!get<QPushButton>("isolateRecovery")->isEnabled() &&
+                  get<QLabel>("recoveryIssueInfo")->text().contains(QStringLiteral("损坏")), "unsafe isolation default");
+            press("cancelRecoveryIsolation");
             select("worker");
             phase_ = DamagedChild;
             break;
@@ -1112,10 +1217,25 @@ public:
             select("primary");
             phase_ = DamagedReturn;
             break;
-        case DamagedReturn:
+        case DamagedReturn: {
             if (!text.contains(QStringLiteral("变更清单")) || permission->currentIndex() < 0) return;
             check(!send->isEnabled() && input->toPlainText() == draft_ &&
                   get<QLabel>("sessionStatus")->text().contains(QStringLiteral("损坏")), "reopening bypassed recovery warning");
+            press("reviewRecoveryIssue");
+            auto* historyCheck = get<QCheckBox>("recoveryHistoryChecked");
+            auto* queueCheck = get<QCheckBox>("recoveryQueueChecked");
+            click(historyCheck,QPoint(8,historyCheck->height()/2));
+            check(!get<QPushButton>("isolateRecovery")->isEnabled(),"isolation skipped the queue check");
+            click(queueCheck,QPoint(8,queueCheck->height()/2));
+            check(get<QDialog>("recoveryIssueDialog")->grab().save(root_.filePath("isolate-recovery.png")),
+                  "recovery screenshot failed");
+            press("isolateRecovery");
+            phase_ = Isolated;
+            break;
+        }
+        case Isolated:
+            if (get<QPushButton>("reviewRecoveryIssue")->isVisible() || !send->isEnabled()) return;
+            check(input->toPlainText() == draft_ && !recover->isVisible(),"isolation consumed draft or restored corrupt input");
             phase_ = Finished;
             std::puts("ui-replay-damaged");
             std::fflush(stdout);
@@ -1216,6 +1336,7 @@ public:
         case InspectNarrow:
             check(window_->width() <= 800 && window_->height() <= 600, "long command expanded workbench");
             check(!sidebar->isVisible(),"activities should collapse in a narrow window");
+            check(get<QTextBrowser>("messageHistory")->width() > 400, "collapsed sidebar left unused space");
             capture("activities-narrow");
             press("toggleAgentSidebar");
             phase_ = OpenNarrow;
@@ -1391,20 +1512,36 @@ public:
             auto* list = get<QListWidget>("nativeCatalogList");
             if (!list->isEnabled()) return;
             auto* apply = get<QPushButton>("applyNativeCatalog");
-            check(list->count()==4 && !apply->isEnabled() && list->item(0)->text().contains("build-review"),
-                  "custom profile incorrectly mapped");
+            check(list->count()==4 && apply->isEnabled() && list->item(0)->text().contains("build-review"),
+                  "allowed native profile unavailable");
             list->setCurrentRow(1);
             check(!apply->isEnabled(), "disallowed profile offered");
             list->setCurrentRow(3);
             check(apply->isEnabled() && permission->currentData() == "workspace-write",
                   "reading native profiles changed access or hid read-only profile");
+            list->setCurrentRow(0);
             captureDialog("profiles");
-            press("closeNativeCatalog");
+            press("applyNativeCatalog");
+            auto* box = get<QMessageBox>("confirmPermissionProfile");
+            check(box->defaultButton() == box->button(QMessageBox::Cancel) &&
+                  box->informativeText().contains(QStringLiteral("联网")) &&
+                  permission->currentData() == "workspace-write", "named profile applied before explicit confirmation");
+            click(box->button(QMessageBox::Yes));
+            phase_ = CustomReady;
+            break;
+        }
+        case CustomReady: {
+            if (permission->currentData() != "profile:build-review" || !permission->isEnabled()) return;
+            const auto review = get<QLabel>("sessionReviewer")->text();
+            check(review.contains(QStringLiteral("由你审批")) && review.contains(QStringLiteral("可联网")),
+                  "custom permission hid effective sandbox or reviewer");
+            permission->setCurrentIndex(permission->findData("workspace-write"));
             phase_ = Terminals;
             break;
         }
         case Terminals:
-            if (window_->findChild<QDialog*>("nativeCatalogDialog")) return;
+            if (window_->findChild<QDialog*>("nativeCatalogDialog") || permission->currentData() != "workspace-write" ||
+                !permission->isEnabled()) return;
             context(row("primary"));
             menuAction("backgroundTerminalsAction");
             phase_ = TerminateOne;
@@ -1501,12 +1638,44 @@ public:
                   results->item(0)->text().contains(QStringLiteral("新增标签筛选")), "native search omitted snippet");
             results->setCurrentRow(0);
             press("openHistoryButton");
+            phase_ = Located;
+            break;
+        }
+        case Located:
+            if (window_->findChild<QDialog*>("projectHistoryDialog")) return;
+            check(get<QTextBrowser>("messageHistory")->textCursor().selectedText() == QStringLiteral("标签筛选"),
+                  "search did not select the precise match in the selected session");
+            check(tree->currentItem() == row("primary") && input->toPlainText() == draft_,
+                  "search lost the selected thread or draft");
+            context(project(QStringLiteral("春禾手记")));
+            menuAction("searchHistoryAction");
+            get<QComboBox>("historySearchScope")->setCurrentIndex(1);
+            get<QLineEdit>("historySearchText")->setText(QStringLiteral("请检查权限"));
+            press("historySearchButton");
+            phase_ = MarkdownResults;
+            break;
+        case MarkdownResults:
+            if (!get<QLineEdit>("historySearchText")->isEnabled()) return;
+            check(get<QListWidget>("historyResults")->count() == 1, "missing normalized search result");
+            get<QListWidget>("historyResults")->setCurrentRow(0);
+            press("openHistoryButton");
+            phase_ = MarkdownLocation;
+            break;
+        case MarkdownLocation: {
+            if (window_->findChild<QDialog*>("projectHistoryDialog")) return;
+            auto* snippet = get<QPlainTextEdit>("searchHitSnippet");
+            check(snippet->textCursor().selectedText() == QStringLiteral("请检查权限") &&
+                  get<QPlainTextEdit>("searchHitMessage")->toPlainText().count(QStringLiteral("请**检查**权限")) == 2 &&
+                  tree->currentItem() == row("primary") && input->toPlainText() == draft_,
+                  "native UTF-16 match lost, guessed, or substituted for original Markdown");
+            check(get<QDialog>("searchHitDialog")->grab().save(root_.filePath("search-hit.png")),
+                  "search hit screenshot failed");
+            press("closeSearchHit");
             phase_ = Archived;
             break;
         }
         case Archived:
-            check(tree->currentItem() == row("primary") && input->toPlainText() == draft_,
-                  "search lost the selected thread or draft");
+            if (window_->findChild<QDialog*>("searchHitDialog")) return;
             context(project(QStringLiteral("春禾手记")));
             menuAction("archivedThreadsAction");
             phase_ = ArchivesReady;
@@ -1603,6 +1772,7 @@ public:
             break;
         }
         case Reconnect:
+            if (window_->findChild<QDialog*>("modelSettingsDialog")) return;
             if (get<QComboBox>("sessionModelProfile")->currentIndex() >= 0) return;
             press("reconnectButton");
             phase_ = Confirm;

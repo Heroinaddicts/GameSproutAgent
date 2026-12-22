@@ -123,6 +123,11 @@ if(WIN32)
     target_link_libraries(ModelSettingsView PRIVATE crypt32)
 endif()
 add_desktop_test(Agent.Desktop.Session SessionView CheckSession.py 120)
+if(WIN32)
+    # The full session suite launches 44 fresh hosts with independent package checks.
+    # Keep the per-launch deadline enforced by DesktopFixture.
+    set_property(TEST Agent.Desktop.Session PROPERTY TIMEOUT 300)
+endif()
 add_desktop_test(Agent.Desktop.UiReplay UiReplayView UiReplay.py 180)
 add_desktop_test(Agent.Desktop.RealClient RealClientView CheckRealClient.py 180)
 add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 180)
@@ -163,6 +168,9 @@ if(WIN32 AND TARGET AgentAppEngineeringTools)
             FIXTURES_REQUIRED agent_engineering_skills LABELS "integration;engineering"
             RESOURCE_LOCK engineering PROCESSORS 2 TIMEOUT 240)
     endforeach()
+    # DotNetCpp checks 90 tool invocations, including two independent C++ generators.
+    # Each invocation retains its separate 90-second deadline.
+    set_property(TEST Agent.Tools.DotNetCpp PROPERTY TIMEOUT 360)
 endif()
 # Three sequential host launches in CheckRea.py, plus setup and diagnostics.
 math(EXPR rea_timeout "110 + 110 + (64 * 5 + 80) + 30")
@@ -211,6 +219,8 @@ endforeach()
 set(alternate_runtime_args)
 if(NOT "${AGENTAPP_TEST_CODEX_ALTERNATE}" STREQUAL "")
     list(APPEND alternate_runtime_args --alternate "${AGENTAPP_TEST_CODEX_ALTERNATE}")
+elseif(WIN32)
+    message(STATUS "Windows Release acceptance requires AGENTAPP_TEST_CODEX_ALTERNATE (Setup.ps1 -TestCodexAlternate).")
 endif()
 # CTest automatically includes a required fixture even for a single -R selection.
 # Single-config builds also need the check when ctest is invoked without -C.

@@ -59,13 +59,17 @@ private:
     void LoadModelSettings();
     AgentModelSettings ModelSettings() const override;
     QString ModelSettingsLoadError() const override { return modelSettingsError_; }
-    bool SaveModelSettings(const AgentModelSettings& settings, QString& error) override;
+    bool SaveModelSettings(const AgentModelSettings& settings, QString& error, Completion done) override;
+    bool PublishModelSettings(AgentModelSettings next, QString& error);
+    void CatalogConfirmed(QString error);
     bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const override;
     void ListModels(const QString& profileId, std::function<void(QJsonObject, QString)> done) override;
     quint64 SubscribeModelSettings(std::function<void()> listener) override;
     void UnsubscribeModelSettings(quint64 token) override { modelListeners_.remove(token); }
     QHash<quint64, std::function<void()>> modelListeners_;
     AgentModelSettings modelSettings_;
+    AgentModelSettings pendingModels_;
+    Completion modelSave_;
     QString modelCredentialFile_;
     bool modelSettingsNewer_ = false;
     QString modelSettingsError_;

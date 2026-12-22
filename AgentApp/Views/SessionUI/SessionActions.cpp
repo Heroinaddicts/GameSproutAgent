@@ -4,7 +4,9 @@
 #include "Widgets.h"
 
 #include <QDialog>
+#include <QCheckBox>
 #include <QPlainTextEdit>
+#include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -25,6 +27,69 @@ bool Workspace::dialogCurrent(const QDialog* dialog,const QJsonObject& state) co
     return dialog && sessionDialog_ == dialog && dialog->isVisible() && sessionSubscription_ &&
         !projectPending_ && current(state) && state.value("ready").toBool() && !state.value("rootUnavailable").toBool() &&
         dialog->property("projectId").toString() == projectId_ && dialog->property("threadId").toString() == threadId_;
+}
+
+void Workspace::reviewRecoveryIssue() {
+    const auto state = sessions_.Snapshot();
+    const auto issue = state.value("recoveryIssue").toObject();
+    const auto token = issue.value("token").toString();
+    if (!current(state) || issue.isEmpty() || threadId_.isEmpty() || sessionDialog_ || projectPending_) return;
+    auto* dialog = sessionDialog("recoveryIssueDialog",QStringLiteral("人工核对输入记录"));
+    dialog->setProperty("issueToken",token);
+    auto* layout = new QVBoxLayout(dialog);
+    layout->setSpacing(12);
+    auto* info = label("recoveryIssueInfo", (issue.value("kind") == "scope" ?
+        QStringLiteral("恢复记录与当前会话归属不符，不能查看或取回其内容。") :
+        QStringLiteral("恢复记录损坏，无法判断消息是否已送达。")) +
+        QStringLiteral("请先检查本会话的历史和待发队列，避免重复发送。隔离将保留异常记录，不会发送消息。"));
+    info->setWordWrap(true);
+    layout->addWidget(info);
+    auto* history = new QCheckBox(QStringLiteral("我已核对会话历史"));
+    auto* queue = new QCheckBox(QStringLiteral("我已核对待发队列"));
+    history->setObjectName("recoveryHistoryChecked");
+    queue->setObjectName("recoveryQueueChecked");
+    layout->addWidget(history);
+    layout->addWidget(queue);
+    auto* note = label("recoveryIssueStatus");
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    auto* actions = new QHBoxLayout;
+    auto* close = button("cancelRecoveryIsolation",QStringLiteral("返回核对"));
+    auto* isolate = button("isolateRecovery",QStringLiteral("隔离异常记录"));
+    actions->addStretch();
+    actions->addWidget(close);
+    actions->addWidget(isolate);
+    layout->addLayout(actions);
+    const auto update = [this,dialog,issue,token,history,queue,note,isolate] {
+        if (!dialog->isVisible() || dialog->property("submitted").toBool()) return;
+        const auto now = sessions_.Snapshot();
+        const bool allowed = dialogCurrent(dialog,now) && !token.isEmpty() && now.value("recoveryIssue") == issue &&
+                             issue.value("canIsolate").toBool();
+        isolate->setEnabled(allowed && history->isChecked() && queue->isChecked());
+        note->setText(allowed ? QString{} : QStringLiteral("当前暂不能隔离，请核对连接、会话及队列状态后再打开。"));
+    };
+    connect(history,&QCheckBox::toggled,dialog,update);
+    connect(queue,&QCheckBox::toggled,dialog,update);
+    connect(refresh_,&QTimer::timeout,dialog,update);
+    connect(close,&QPushButton::clicked,dialog,&QDialog::reject);
+    connect(isolate,&QPushButton::clicked,dialog,[this,dialog,update,isolate,history,queue,token,note] {
+        update();
+        if (!isolate->isEnabled()) return;
+        dialog->setProperty("submitted",true);
+        for (auto* item : {history,queue}) item->setEnabled(false);
+        isolate->setEnabled(false);
+        note->setText(QStringLiteral("正在核对并隔离…"));
+        sessions_.NativeAction("isolateRecovery",{{"threadId",threadId_},{"token",token},
+            {"historyChecked",true},{"queueChecked",true}},
+            [self=QPointer<Workspace>(this),guard=QPointer<QDialog>(dialog),note](QJsonObject,QString error) {
+                if (!self || !guard || !self->dialogCurrent(guard,self->sessions_.Snapshot())) return;
+                if (error.isEmpty()) guard->accept();
+                else note->setText(error);
+            });
+    });
+    dialog->resize(430,245);
+    dialog->open();
+    update();
 }
 
 void Workspace::editQueued() {
@@ -97,16 +162,17 @@ void Workspace::editQueued() {
         if (dialog->isVisible() && !dialog->property("submitted").toBool() && queued_ != expected &&
             sessions_.Snapshot().value("queueReady").toBool()) stale();
     });
-    const auto send = [this,dialog,editor,save,up,down,status,expected=queued_,pos,id,stale](int delta) {
+    const auto send = [this,dialog,editor,save,up,down,status,expected=queued_,pos,id,stale,
+                       target=queueTarget(false)](int delta) {
         const auto now = sessions_.Snapshot();
         if (!dialogCurrent(dialog,now)) return;
-        if (!now.value("queueReady").toBool() || now.value("queued").toArray() != expected ||
+        if (target.isEmpty() || queueTarget(false) != target || now.value("queued").toArray() != expected ||
             queue_->currentData().toString() != id ||
             (delta ? !now.value("canReorderQueued").toBool() : !expected.at(pos).toObject().value("canEdit").toBool())) {
             stale();
             return;
         }
-        QJsonObject params{{"threadId",threadId_}};
+        QJsonObject params{{"threadId",threadId_},{"queueFingerprint",target["queueFingerprint"]}};
         if (!delta) {
             if (!save->isEnabled()) return;
             params.insert("queuedSubmissionId",id);
@@ -131,9 +197,15 @@ void Workspace::editQueued() {
                 else status->setText(error);
             });
     };
-    connect(save,&QPushButton::clicked,dialog,[send] { send(0); });
-    connect(up,&QPushButton::clicked,dialog,[send] { send(-1); });
-    connect(down,&QPushButton::clicked,dialog,[send] { send(1); });
+    const auto selection = [this,editor] {
+        auto entry = queueTarget(false);
+        if (!entry.isEmpty()) entry.insert("editRevision",editor->document()->revision());
+        return entry;
+    };
+    queuePress_.bind(save,selection,[send](const QJsonObject&) { send(0); });
+    queuePress_.bind(up,selection,[send](const QJsonObject&) { send(-1); });
+    queuePress_.bind(down,selection,[send](const QJsonObject&) { send(1); });
+    connect(dialog,&QDialog::finished,this,[this] { queuePress_.cancel(); });
     dialog->resize(488,340);
     dialog->open();
 }

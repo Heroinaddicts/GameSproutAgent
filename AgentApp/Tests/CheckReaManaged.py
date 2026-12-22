@@ -142,7 +142,7 @@ def inputs(runtime, work, script):
 
 
 def prepare_documents(project, script, supported):
-    """Exercise the installed Windows skill; synthetic coverage also runs without ILDasm."""
+    """The installed Windows skill must produce real IL in addition to the independent fixture."""
     with tempfile.TemporaryDirectory(dir=project.parent, prefix="skill-") as home:
         env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
         env.update({k: home for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR")})
@@ -158,18 +158,16 @@ def prepare_documents(project, script, supported):
         reply = invoke("prepare-observations", INTEROP, "--evidence", "Service/Synthetic.json", "--output", OBSERVATIONS)
         assert reply == dict(ok=True, operation=VERIFY, accepted=1)
         evidence.unlink()
-        if invoke("probe")["ildasm"]:
-            command = ("prepare-import", ASSEMBLY, "--method", "0x06000001", "--output", IL)
-            assert invoke(*command) == dict(ok=True, operation=IMPORT, accepted=1)
-            data = (project / IL).read_bytes()
-            item, = json.loads(data)["methods"]
-            assert item["reconstruction"]["kind"] == "decompiled-il" and item["reconstruction"]["text"].strip()
-            assert invoke(*command, status=1)["ok"] is False and (project / IL).read_bytes() == data
-            return IL
-        assert invoke("prepare-import", ASSEMBLY, "--method", "0x06000001", "--output", IL, status=1)["ok"] is False
-        assert not (project / IL).exists()
-        print("ILDasm unavailable, confirmed refusal. Testing REA import with locked fixture.", flush=True)
-        return MATERIAL
+        tools = invoke("probe")
+        for key in ("ildasm", "dotnet"):
+            assert tools[key] and Path(tools[key]).is_absolute() and Path(tools[key]).is_file(), key
+        command = ("prepare-import", ASSEMBLY, "--method", "0x06000001", "--output", IL)
+        assert invoke(*command) == dict(ok=True, operation=IMPORT, accepted=1)
+        data = (project / IL).read_bytes()
+        item, = json.loads(data)["methods"]
+        assert item["reconstruction"]["kind"] == "decompiled-il" and item["reconstruction"]["text"].strip()
+        assert invoke(*command, status=1)["ok"] is False and (project / IL).read_bytes() == data
+        return IL
 
 
 def prepare(root, runtime, agent):
@@ -215,7 +213,7 @@ def exercise(root, inspect, reject):
     document = project / MATERIAL
     original_doc = document.read_bytes()
     material = (root / "material").read_text(encoding="ascii")
-    assert material in (MATERIAL, IL)
+    assert material == (IL if os.name == "nt" else MATERIAL)
     protected = {p: (digest(p.read_bytes()), p.stat().st_mtime_ns) for p in project.rglob("*") if p.is_file()
                  and p not in (source, document)}
 
@@ -324,7 +322,8 @@ def exercise(root, inspect, reject):
 
 def verify(completed, root):
     expected = {"supported", "unsupported", "mixed", "unsupported-page", "unsupported-tail", "inference", "edited"}
-    if (root / "material").read_text(encoding="ascii") == IL:
+    if os.name == "nt":
+        assert (root / "material").read_text(encoding="ascii") == IL
         expected.add("prepared-il")
     assert completed.keys() == {"rea-" + key for key in expected}
     for _, body in completed.values():

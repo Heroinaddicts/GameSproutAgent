@@ -348,7 +348,7 @@ def unpack_llvm(stream, accept):
     except ImportError as exc:
         raise ValueError("LLVM deployment requires Python 3.14+ with compression.zstd") from exc
     options = {zstd.DecompressionParameter.window_log_max: 30}
-    drivers = {"bin/clang.exe", "bin/clang-cl.exe"}
+    drivers = {"bin/clang.exe", "bin/clang-cl.exe", "bin/clang-format.exe", "bin/clang-tidy.exe"}
     selected = set()
     with zstd.ZstdFile(stream, options=options) as source, \
             tarfile.open(fileobj=source, mode="r|", stream=True, bufsize=1024 * 1024) as archive:
@@ -365,8 +365,8 @@ def unpack_llvm(stream, accept):
             selected.add(name.casefold())
             with archive.extractfile(member) as data:
                 accept("llvm/" + name, data)
-    if not drivers <= selected or len(selected) != 308:
-        raise ValueError("Expected both Clang drivers and the complete LLVM 23 resource headers")
+    if not drivers <= selected or len(selected) != 310:
+        raise ValueError("Expected Clang drivers, format, tidy and the complete LLVM 23 resource headers")
 
 
 @contextmanager

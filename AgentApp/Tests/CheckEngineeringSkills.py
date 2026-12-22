@@ -1,5 +1,6 @@
 """Verify packaged skill bytes, startup discovery inputs and local dependency probes."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -45,6 +46,12 @@ def package(app, stamp, folder):
     header = Path(shutil.copy2(stamp, folder / stamp.name))
     shadow = shutil.copytree(base, folder / "AgentSkills")
     verify(host, header, True)
+    if os.name == "nt":
+        changed = json.loads(manifest)
+        changed["toolchain"]["files"]["python"]["path"] = str(folder / "python.exe")
+        (shadow / "manifest.json").write_text(json.dumps(changed, sort_keys=True), encoding="utf-8")
+        verify(host, header, False)
+        (shadow / "manifest.json").write_bytes(manifest)
     for relative in sorted(scripts):
         script = shadow / relative
         before = script.read_bytes()
@@ -117,13 +124,104 @@ def native_inputs(base, copy, work, env):
     print("Windows native backend", "verified" if installed else "absent and refused", flush=True)
 
 
+def check_entry_point(skills, folder, work, env):
+    # Run the actual PowerShell instructions with a quote, spaces and square
+    # brackets in the script path. Paths from the local machine stay out of prompts.
+    copy = shutil.copytree(skills, folder / "test ' [skill]" / "AgentSkills")
+    manifest = json.loads((copy / "manifest.json").read_bytes())
+    files = manifest["toolchain"]["files"]
+    script = copy / "web-engineering/scripts/web.py"
+    snippets = set()
+    for name in ENGINEERING_SKILLS:
+        doc = (copy / name / "SKILL.md").read_text(encoding="utf-8")
+        assert str(sys.executable).casefold() not in doc.casefold()
+        snippets.add(doc[doc.index("$manifest = "):doc.index("& $python ")])
+    snippet, = snippets
+    code = "$ErrorActionPreference = 'Stop'\n$check = '" + str(script).replace("'", "''") + "'\n"
+    code += snippet + "& $python -I -S -B $check probe\nexit $LASTEXITCODE"
+    command = [files["image"]["path"], "-NoProfile", "-NonInteractive", "-EncodedCommand",
+               base64.b64encode(code.encode("utf-16le")).decode("ascii")]
+    result = subprocess.run(command, env=env, cwd=work, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr[-400:]
+    assert Path(json.loads(result.stdout)["python"]).samefile(sys.executable)
+    files["python"]["sha256"] = "0" * 64
+    (copy / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    result = subprocess.run(command, env=env, cwd=work, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=15)
+    assert result.returncode and not result.stdout
+
+
+def check_dotnet_dependencies(skills, folder, env):
+    """Both the VS deployment target and the skill must reject replaced SDK dependencies."""
+    deploy = Path(__file__).resolve().parents[1] / "Tools/Skills/deploy.py"
+    record = json.loads((skills / "manifest.json").read_bytes())["toolchain"]
+    sdk = Path(record["files"]["dotnet"]["path"]).parent
+    groups = {Path(group["path"]): group for group in record["groups"]}
+    # Exercise the actual selection mechanism with small disposable directories.
+    # Preserve every tool entry and group assignment used by dotnet.py.
+    record["groups"] = []
+    fixtures = []
+    for relative, name, member in (("shared/Microsoft.NETCore.App", "coreclr.dll", "dotnet"),
+                                   ("packs", "System.Runtime.dll", "sdk")):
+        group = groups[sdk / relative]
+        assert member in group["members"]
+        path = folder / "sdk-check" / relative / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"initial")
+        digest = hashlib.sha256(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest()).hexdigest()
+        record["groups"].append(dict(group, path=str(path.parent), sha256=digest))
+        fixtures.append(path)
+    data = json.dumps(record, sort_keys=True).encode()
+    selection = folder / (hashlib.sha256(data).hexdigest() + ".json")
+    selection.write_bytes(data)
+    target = folder / "sdk-check"
+    stage = [sys.executable, "-I", "-S", "-B", deploy, "--app", target / "AgentApp.exe",
+             "--stamp", target / "AgentSkillsManifest.h", "--tools", selection]
+    probe = [sys.executable, "-I", "-S", "-B", target / "AgentSkills/dotnet-engineering/scripts/dotnet.py", "probe"]
+
+    def check(command, expected):
+        result = subprocess.run(command, env=env, cwd=folder, capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=15)
+        assert result.returncode == expected, (command[4], result.returncode, result.stderr[-400:])
+        return result
+
+    check(stage, 0)
+    check(probe, 0)
+    # No ILSpyCmd beside this copy. An intact runtime should reach the
+    # package check, without launching any project or loading this input.
+    (folder / "Sample.dll").write_bytes(b"fixture")
+    (folder / "Sample.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                                         '<TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>')
+    export = [*probe[:-1], "reconstruct", "Sample.dll", "--output", "Export"]
+    unavailable = check(export, 1)
+    assert json.loads(unavailable.stdout)["stage"] == "toolchain"
+    for path in fixtures:
+        path.write_bytes(b"changed")
+        check(stage, 1)
+        check(probe, 1)
+        rejected = check([*probe[:-1], "verify-build", "Sample.csproj"], 1)
+        assert not rejected.stdout and rejected.stderr
+        result = check(export, 1)
+        if path.name == "coreclr.dll":
+            assert not result.stdout and result.stderr
+        else:
+            # Reference packs are not used by this runtime-only operation.
+            assert result.stdout == unavailable.stdout
+        path.write_bytes(b"initial")
+    assert not (folder / "Export").exists()
+
+
 def probe(app, folder, copy, require_tools):
     work, home = folder / "project", folder / "home"
     work.mkdir()
     home.mkdir()
     env = {key: val for key, val in os.environ.items() if key.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
     env.update({key: str(home) for key in ("TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")})
-    env.update(PATH=str(work), DOTNET_ROOT=str(work), NODE_PATH=str(work), CMAKE_GENERATOR="unavailable")
+    # Windows PowerShell needs .EXE in its minimal child environment to
+    # recognize a native binary, even when given the absolute file name.
+    env.update(PATH=str(work), PATHEXT=".EXE", DOTNET_ROOT=str(work), NODE_PATH=str(work),
+               PYTHONPATH=str(work), ANDROID_HOME=str(work), JAVA_HOME=str(work), CMAKE_GENERATOR="unavailable")
 
     def invoke(root, key, *args, expected=0):
         script = root / (key + "-engineering") / "scripts" / (key + ".py")
@@ -134,11 +232,21 @@ def probe(app, folder, copy, require_tools):
 
     base = app.parent / "AgentSkills"
     tools = app.parent / "EngineeringTools"
+    check_entry_point(base, folder, work, env)
+    check_dotnet_dependencies(base, folder, env)
     inventory = {name: invoke(base, name, "probe") for name in ("dotnet", "cpp", "asset", "web")}
-    for name, key in (("dotnet", "dotnet"), ("cpp", "compiler"), ("asset", "python"), ("web", "python")):
+    actual = json.loads((base / "manifest.json").read_bytes())["toolchain"]["files"]
+    for name, key in (("dotnet", "dotnet"), ("dotnet", "ildasm"), ("cpp", "compiler"), ("cpp", "linker"),
+                      ("cpp", "msbuild"), ("cpp", "ninja"), ("cpp", "cmake"), ("cpp", "ctest"),
+                      ("web", "node"), ("web", "javac"), ("web", "aapt2"), ("web", "android.jar"),
+                      ("asset", "node"), ("asset", "glslc"), ("asset", "spirv-val"),
+                      ("asset", "python"), ("web", "python")):
         file = inventory[name][key]
-        assert file is None or (Path(file).is_absolute() and Path(file).is_file() and not Path(file).is_relative_to(work))
-        print(name, key, file or "not installed", flush=True)
+        assert file and Path(file).is_absolute() and Path(file).is_file() and not Path(file).is_relative_to(work)
+        assert Path(file).samefile(actual[key]["path"]), key
+        assert hashlib.sha256(Path(file).read_bytes()).hexdigest() == actual[key]["sha256"], key
+    assert Path(inventory["web"]["python"]).samefile(sys.executable)
+    assert inventory["asset"]["node"] == inventory["web"]["node"]
     for name, key, relative in (
             ("asset", "ffprobe", "ffmpeg/bin/ffprobe.exe"), ("asset", "texdiag", "directxtex/texdiag.exe"),
             ("asset", "dxc", "dxc/bin/dxc.exe"), ("web", "typescript", "typescript/lib/typescript.js"),
@@ -180,9 +288,24 @@ def probe(app, folder, copy, require_tools):
     for name, args in (("web", ("wasm", "minimal.wasm")), ("asset", ("model.gltf",))):
         missing = invoke(copy, name, *args, expected=2)
         assert missing["ok"] is False and missing["diagnostic"]
-    assert invoke(base, "asset", "model.gltf", expected=0 if inventory["asset"]["gltf-validator"]
-                  and inventory["asset"]["node"] else 2)["ok"] is bool(
-                      inventory["asset"]["gltf-validator"] and inventory["asset"]["node"])
+    if require_tools or inventory["asset"]["gltf-validator"]:
+        assert invoke(base, "asset", "model.gltf")["tool"] == "gltf-validator"
+        validator = shutil.copytree(tools / "gltf-validator", copy.parent / "EngineeringTools/gltf-validator")
+        library = validator / "gltf_validator.dart.js"
+        library.write_bytes(library.read_bytes() + b"\n")
+        assert invoke(copy, "asset", "probe")["gltf-validator"] is None
+        assert not invoke(copy, "asset", "model.gltf", expected=2)["ok"]
+        shutil.copyfile(tools / "gltf-validator/gltf_validator.dart.js", library)
+        assert invoke(copy, "asset", "model.gltf")["ok"]
+        manifest = (copy / "manifest.json").read_bytes()
+        missing = json.loads(manifest)
+        missing["toolchain"]["files"]["node"]["path"] = str(work / "unavailable.exe")
+        (copy / "manifest.json").write_text(json.dumps(missing), encoding="utf-8")
+        assert invoke(copy, "asset", "probe")["node"] is None
+        assert not invoke(copy, "asset", "model.gltf", expected=2)["ok"]
+        (copy / "manifest.json").write_bytes(manifest)
+    else:
+        assert not invoke(base, "asset", "model.gltf", expected=2)["ok"]
     (work / "safe.py").write_bytes(b'raise RuntimeError("must not run")')
     assert invoke(base, "web", "python", "safe.py")["tool"] == "CPython"
     native_inputs(base, copy, work, env)

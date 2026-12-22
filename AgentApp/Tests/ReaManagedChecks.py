@@ -4,7 +4,7 @@ import struct
 from ReaInspection import sample
 
 
-def api_sample(*, updated=False, oversized=False, alias_count=0, interop=False):
+def api_sample(*, updated=False, oversized=False, alias_count=0, interop=False, parameters=1):
     strings, blobs = bytearray(b"\0"), bytearray(b"\0")
 
     def name(value):
@@ -23,7 +23,7 @@ def api_sample(*, updated=False, oversized=False, alias_count=0, interop=False):
     # Reorder TypeRef and MethodDef rows between builds. The Keep overload
     # still refers to the same type, whereas one Step overload changes.
     refs = [struct.pack("<3H", 6, name(t), name("System")) for t in ("Object", "Uri")]
-    step = method("Step", b"\x00\x01\x08" + (b"\x02" if updated else b"\x08"))
+    step = method("Step", bytes([0, parameters, 8]) + (b"\x02" if updated else b"\x08") * parameters)
     text = method("Step", b"\x00\x01\x08\x0e")
     rows = {
         0: [struct.pack("<5H", 0, name("Numbers.dll"), 1, 0, 0)],
@@ -99,9 +99,9 @@ def check_rea_managed(inspect):
         assert "Omitted" not in str(result), result
         return result
 
-    for view, term in (("assembly", "Numbers · Version 1.0.0.0"), ("references", "System · Version 4.0.0.0"),
-                       ("types", "public Demo.Box"), ("fields", "public const Demo.Box::Title : string"),
-                       ("resources", "public Demo.Images · embedded")):
+    # Assembly and its reference/resource declarations use the retained MCP
+    # source exercised by ReaDelivery.check and the desktop ReaInspection suite.
+    for view, term in (("types", "public Demo.Box"), ("fields", "public const Demo.Box::Title : string")):
         result = page(view)
         assert any(term in line for line in result["items"]), result
     unchanged = page("compare", other=before)
@@ -139,4 +139,4 @@ def check_rea_managed(inspect):
             (before, "compare", api_sample(oversized=True), "PARSE_LIMIT")):
         result = inspect(data, view, other=other)
         assert result.get("ok") is False and result["code"] == code, result
-    print("Managed declarations, resources, public overloads, nested visibility, paging and budgets OK")
+    print("Managed declarations, public overloads, nested visibility, paging and budgets OK")

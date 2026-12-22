@@ -9,7 +9,13 @@ description: 在 Windows 上检查 .NET SDK、NuGet 和框架依赖，按授权�
 
 使用受控安装的 Python 3.11+ 绝对路径 `$python` 和本技能 [dotnet.py](scripts/dotnet.py) 的绝对路径 `$check`，在获准工作区根执行。所有输入路径均相对此目录。先探测，不改宿主 PATH 或用户配置。
 
+每次执行前，将 `$check` 设为当前已核验技能目录中的脚本绝对路径，在同一条 PowerShell 命令中读取宿主清单并检查解释器。禁止通过环境变量选择工具。路径是数据，勿回显本机目录。
+
 ```powershell
+$manifest = [IO.Path]::Combine([IO.FileInfo]::new($check).Directory.Parent.Parent.FullName, 'manifest.json')
+$entry = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).toolchain.files.python
+$python = [string]$entry.path
+if ($python -notmatch '^[A-Za-z]:[\\/]' -or (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.sha256) { throw 'Run Setup.ps1' }
 & $python -I -S -B $check probe
 ```
 

@@ -1,6 +1,6 @@
 // Part of the embedded REA runner. Only names, sizes and directory facts
 // reach add(). Names are untrusted labels and are never resolved as paths.
-async function formatView(data, request, artifact, format, add, slice) {
+async function formatView(data, request, artifact, format, add, slice, description) {
     const { view } = request;
     const unsupported = { ok: false, code: "UNSUPPORTED_FORMAT" };
     const failed = { ok: false, code: "PARSE_FAILED" };
@@ -13,7 +13,13 @@ async function formatView(data, request, artifact, format, add, slice) {
         ? "[已隐藏]" : text;
 
     try {
-        if (view === "sections") {
+        const overview = view === "overview";
+        if (overview) {
+            add(description);
+            add("SHA-256 " + artifact.sha256);
+            if (format !== "pe" && format !== "elf") return { summary: description };
+        }
+        if (view === "sections" || overview) {
             let image, base = 0, label = format.toUpperCase();
             if (format === "pe") {
                 const { readPeImage } = await import("./dist/domain/native/peImage.js");
@@ -37,6 +43,11 @@ async function formatView(data, request, artifact, format, add, slice) {
                 label = "Mach-O · " + image.architecture + (base ? " 切片" : "");
             } else return unsupported;
             if (image.sections.length > 65536) return limited;
+            if (overview) {
+                add(image.bits + "-bit · " + image.byte_order + " endian · " + image.sections.length + " sections");
+                for (const section of image.sections) if (!add(name(section.name))) break;
+                return { summary: description };
+            }
             for (const [index, section] of image.sections.entries()) {
                 const range = section.declared_range ?? section;
                 const size = section.raw_size ?? range.size;

@@ -7,7 +7,7 @@
 #include "ReaMetadataProjection.h"
 #include "ReaDeclarationProjection.h"
 #include "ReaFormatProjection.h"
-#include "ReaAnalysisView.h"
+#include "ReaCollectionProjection.h"
 #include "ReaInput.h"
 #include "ToolProcess.h"
 #include <QMap>
@@ -473,6 +473,17 @@ public:
             if (evidence["operation"]!="inspect_analysis_view" || data["kind"]!="summary" ||
                 data["parent_operation"]!=id || !valid.match(digest).hasMatch() || data["parent_evidence_id"]!="ev_"+digest ||
                 data["artifact"].toObject()["sha256"]!=sha || !data["summary"].isObject()) return fail("REA_INVALID_RESULT");
+            const auto summary=data.value("summary").toObject();
+            if (id=="inspect_artifact" && summary.value("manifest").toObject().value("root_sha256")!=sha)
+                return fail("REA_INVALID_RESULT");
+            if (id=="inspect_managed_members") {
+                const auto scope=summary.value("selection");
+                const auto selection=scope.toObject();
+                if (typeNames.isEmpty() ? !scope.isNull() : selection.value("type_names")!=typeNames ||
+                    !selection.value("unmatched_type_names").isArray()) return fail("REA_INVALID_RESULT");
+                for (const auto& name : selection.value("unmatched_type_names").toArray())
+                    if (!typeNames.contains(name)) return fail("REA_INVALID_RESULT");
+            }
         }
         return phase.complete() ? evidence : QJsonObject{};
     }
@@ -675,14 +686,17 @@ inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& reques
     if (!query.isEmpty()) rows=rows.filter(query,Qt::CaseInsensitive);
     const int offset=request["offset"].toInt(),limit=request["limit"].toInt();
     QJsonArray items;
+    bool clippedItem=false;
     for (int i=offset;i<rows.size() && items.size()<limit;++i) {
         const auto& row=rows.at(i);
+        clippedItem|=row.size()>240;
         items.append(clipped(row));
     }
     const int next=offset+int(items.size());
     auto summary=QStringLiteral("官方工具 · %1 · %2 · 匹配 %3 项").arg(entry.label,id).arg(rows.size());
     if (partial) summary+=QStringLiteral(" · 仅部分结果");
-    QJsonObject page{{"ok",true},{"summary",summary},{"items",items},{"truncated",partial || next<rows.size()}};
+    if (clippedItem) summary+=QStringLiteral(" · 条目显示已截短");
+    QJsonObject page{{"ok",true},{"summary",summary},{"items",items},{"truncated",partial || clippedItem || next<rows.size()}};
     if (next<rows.size()) page["next_offset"]=next;
     return {{},page,budget};
 }
@@ -766,6 +780,7 @@ struct Snapshot final {
     QStringList paths,digests;
     QString projection;
     Material::Report projected;
+    SourceCoverage projectedCoverage;
     bool reused=false;
 
     Snapshot(const QByteArray& scope,const ToolProcess::Trace& operation,const QString& data)
@@ -796,11 +811,15 @@ struct Snapshot final {
         auto result=projectPage(entry,request,projected.rows,projected.partial,budget);
         if (!projected.conclusion.isEmpty())
             result.page["summary"]=result.page.value("summary").toString()+" · "+projected.conclusion;
+        projectedCoverage.apply(result.page,request);
         return result;
     }
-    Result project(const ReaViews::Entry& entry,const QJsonObject& request,Material::Report report) {
-        projection=entry.id;
+    Result project(const ReaViews::Entry& entry,const QJsonObject& request,Material::Report report,
+                   SourceCoverage coverage={}) {
+        projection=request.value("view").toString();
         projected=std::move(report);
+        projectedCoverage=std::move(coverage);
+        if (projectedCoverage.observed && projected.partial) projectedCoverage.partial=true;
         return page(entry,request,server->window());
     }
 };
@@ -833,6 +852,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
     const bool material=ReaViews::needsMaterial(id);
+    const auto view=request.value("view").toString();
     const bool pair=ReaViews::needsOther(id) && !material;
     const auto size=request["length"].toInt();
     const auto query=request["query"].toString();
@@ -843,7 +863,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     snapshot.reused=false;
     snapshot.trace=prepare.operation();
     if (snapshot.scratch && !snapshot.scratch->current()) return {"REA_START_FAILED",{}};
-    if (snapshot.projection==id) {
+    if (snapshot.projection==view) {
         prepare.finish();
         snapshot.reused=true;
         return snapshot.page(entry,request,Session::projectionWindow());
@@ -911,22 +931,39 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         return snapshot.project(entry,request,{std::move(rows),{},false});
     }
     const bool summary=retained || fileTool=="inspect_managed_members" || fileTool=="inspect_managed_artifact" ||
+                       id=="inspect_native_exports" || id=="inspect_elf_dependencies" || id=="inspect_artifact" ||
                        (policy.mode==Reuse::Collection && fileArguments(fileTool,{}).value("detail")=="summary");
     auto evidence=snapshot.inspect(fileTool,summary,types);
     if (evidence.isEmpty()) return {server.status(),{}};
+    SourceCoverage scope;
+    scope.producer(evidence);
+    if (view!=id || id=="inspect_native_exports" || id=="inspect_elf_dependencies") {
+        const auto source=evidence.value("normalized_result").toObject().value("summary").toObject();
+        if (source.isEmpty()) return {"REA_INVALID_RESULT",{}};
+        if (view=="assembly") {
+            auto rows=assemblyRows(source);
+            if (rows.isEmpty()) return {"UNSUPPORTED_FORMAT",{}};
+            return snapshot.project(entry,request,{std::move(rows),{},false},scope);
+        }
+        const auto page=collectionPage(view,source,digests.first(),request,scope,[&](const QJsonObject& part) {
+            return server.project("inspect_analysis_view",evidence,digests.first(),part,{},{});
+        });
+        if (page.isEmpty()) return {server.status().isEmpty() ? QStringLiteral("REA_INVALID_RESULT") : server.status(),{}};
+        return {{},page,server.window()};
+    }
     if (material) {
         auto report=server.managed(id,evidence,digests.first(),std::move(document));
         if (report.rows.isEmpty()) return {server.status(),{}};
         report.rows.prepend(QStringLiteral("资料 SHA-256 ")+materialDigest);
         report.rows.prepend(QStringLiteral("程序集 SHA-256 ")+digests.first());
-        return snapshot.project(entry,request,std::move(report));
+        return snapshot.project(entry,request,std::move(report),scope);
     }
     if (retained) {
-        const auto source=evidence.value("normalized_result").toObject();
         QString artifact,boundaries;
         if (id=="project_managed_application_graph") {
             const auto assembly=snapshot.inspect("inspect_managed_artifact",true,{});
             if (assembly.isEmpty()) return {server.status(),{}};
+            scope.producer(assembly);
             artifact=assembly.value("normalized_result").toObject().value("parent_evidence_id").toString();
             const auto native=snapshot.inspect("inspect_managed_native_boundaries",false,{});
             if (native.isEmpty()) return {server.status(),{}};
@@ -934,36 +971,37 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
                 native.value("normalized_result").toObject().value("artifact").toObject().value("sha256")!=digests.first())
                 return {"REA_INVALID_RESULT",{}};
             boundaries=native.value("evidence_id").toString();
+            scope.producer(native);
         }
-        const bool full=evidence.value("operation")==fileTool;
         const auto result=server.project(id,evidence,digests.first(),request,artifact,boundaries);
         if (result.isEmpty()) return {server.status(),{}};
-        const auto summary=full ? source : source.value("summary").toObject();
-        const auto coverage=summary.value("coverage").toObject();
-        const bool partial=coverage.value("state")=="partial" || coverage.value("status")=="partial" ||
-            summary.value("source_complete")==false || summary.value("metadata").toObject().value("status")=="partial";
+        scope.readContext(result);
         if (const auto* c=id=="inspect_analysis_view" ? selection(query) : nullptr) {
-            const auto page=detailPage(*c,result,c->view(request),digests.first(),partial);
+            auto page=detailPage(*c,result,c->view(request),digests.first());
             if (page.isEmpty()) return {"REA_INVALID_RESULT",{}};
+            scope.apply(page,request);
             return {{},page,server.window()};
         }
         auto rows=graphRows(id,result,!types.isEmpty());
         if (rows.isEmpty()) return {"REA_INVALID_RESULT",{}};
         rows.prepend("SHA-256 "+digests.first());
         const auto graphCoverage=result.value("coverage").toObject();
+        if (!mobileGraph(id)) scope.coverage(graphCoverage);
         const bool incomplete=mobileGraph(id) ? !graphCoverage.value("inventory_complete").toBool()
                                                : graphCoverage.value("status")=="partial";
-        const auto scope=types.isEmpty() ? QString{} : filteredGraphScope();
-        return snapshot.project(entry,request,{std::move(rows),scope,partial || incomplete});
+        const auto conclusion=types.isEmpty() ? QString{} : filteredGraphScope();
+        return snapshot.project(entry,request,{std::move(rows),conclusion,incomplete},scope);
     }
     if (pair) {
         const auto right=snapshot.inspect(fileTool,summary,types,1);
         if (right.isEmpty()) return {server.status(),{}};
+        scope.producer(right);
         evidence=server.compare(id,evidence,right);
         if (evidence.isEmpty()) return {server.status(),{}};
     }
 
     const auto data=evidence["normalized_result"].toObject();
+    if (id=="compare_managed_members") scope.coverage(data.value("coverage").toObject());
     auto rows=coreRows(id,data);
     if (rows.isEmpty()) rows=managedRows(id,data);
     if (rows.isEmpty()) rows=metadataRows(id,data);
@@ -997,6 +1035,6 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         (id=="inspect_firmware_architecture_candidates" &&
             (data["coverage"].toObject()["status"]!="complete" || data["elf_census"].toObject()["omitted_tallies"].toInt()>0)) ||
         (id=="inspect_model_artifact" && data["model"].toObject()["counts"].toObject()["tensors"].toInt()>128);
-    return snapshot.project(entry,request,{std::move(rows),{},partial});
+    return snapshot.project(entry,request,{std::move(rows),{},partial},scope);
 }
 } // namespace ReaOfficial

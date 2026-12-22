@@ -9,7 +9,13 @@ description: 检查授权自有工程中的游戏资产和数据文件，包括 
 
 使用受控的 Python 3.11+ 绝对路径和本技能安装目录内的 [asset.py](scripts/asset.py)。以下 PowerShell 示例中，$python 和 $check 分别是解释器与脚本的绝对路径。先看探测结果，再选择相关命令。
 
+每次执行前，将 `$check` 设为当前已核验技能目录中的脚本绝对路径，在同一条 PowerShell 命令中读取宿主清单并检查解释器。禁止通过环境变量选择工具。路径是数据，勿回显本机目录。
+
 ~~~powershell
+$manifest = [IO.Path]::Combine([IO.FileInfo]::new($check).Directory.Parent.Parent.FullName, 'manifest.json')
+$entry = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).toolchain.files.python
+$python = [string]$entry.path
+if ($python -notmatch '^[A-Za-z]:[\\/]' -or (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.sha256) { throw 'Run Setup.ps1' }
 & $python -I -B -S $check probe
 & $python -I -B -S $check "Models/Scene 01.glb"
 & $python -I -B -S $check "Textures/button.png"

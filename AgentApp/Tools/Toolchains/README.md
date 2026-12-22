@@ -13,7 +13,15 @@
 
 选中技能并说明要检查的文件、目标框架和允许的操作。可先要求「只执行 probe 并列出缺少的工具」。技能的 `probe` 列出本机工具和随包依赖。只有实际检查结果才能判断样例是否通过。普通消息无需选择技能。技能放在待发消息里时，在新回合加载。
 
-工程脚本使用明确位置的 Python 3.11 或更高版本。主机仍需按任务准备对应的 .NET SDK、Visual Studio、Windows SDK、CMake、Java、Android SDK、Node、图像及着色器工具。未找到依赖时检查相应技能的 `probe` 输出。平台包静态检查还需受控的 REA 运行包和相应 Java 环境。
+技能从已核验的 `AgentSkills/manifest.json` 读取 `toolchain`。统一入口把选定的程序绝对路径、架构、文件摘要及运行库与目标包目录摘要记录到构建树的 `_prepare/<摘要>.json`。CMake 依摘要核实该输入，部署后各技能再检查本次调用所需的程序和依赖。更换工具或移动安装后请重新运行 `Setup.ps1`。保留清单登记的本机 Python、Visual Studio 2026、Windows SDK、CMake 和 Ninja。x64 使用所选 VS 的 Clang 工具，ARM64 使用锁定 LLVM。不要用 PATH 覆盖。
+
+## 平台依赖
+
+平台原件默认位于 `<Packages>/agent-platform/<arch>`，也可传入 `-PlatformRoot`。离线缓存应包含以下内容。仅在 `Prepare` 或 `Build` 显式指定 `-Fetch` 时补齐可下载的原件。
+
+- [平台工具锁表](platform_tools.py)登记 `aapt2-9.5.3-16666295-windows.jar`、`shaderc-2026.2.tar.gz`、`glslang-16.3.0.tar.gz`、`spirv-tools-1.4.350.1.tar.gz` 和 `spirv-headers-1.4.350.1.tar.gz`。准备时取出 Google 原版 AAPT2 和 NOTICE，并用选定的 MSVC、SDK 和 CMake 从源码构建 glslc 与 spirv-val。结果含许可文件，安装在 `runtime/agent-tools/platform-<摘要前缀>`。
+- Android Java 以完整的 SDK `android.jar` 为引导类库。按[首次准备说明](../../../README.md)提供获授权的 `android-35.jar` 和 `AOSP-NOTICE`，或指定 `-AndroidJar` 和 `-AndroidJarSha256`。平台参考文件由使用者自行准备、保留，不随产品分发。Java 使用 `runtime/rea-windows` 的配套 JDK。JS、TypeScript 与 glTF 使用 `runtime/rea` 的配套 Node。
+- `net/` 的七件[微软原件](dotnet_distribution.py)解包到 `runtime/agent-tools/<arch>-net`，提供 SDK 10.0.405、.NET 10 运行时、.NET 8.0.34 引用及 Host 包、.NET Standard 2.1 引用、ILDasm 10.0.16。安装无需修改注册表。工程如需其他引用、测试运行时或外部工具，须在获准的离线环境单独备齐。
 
 ## 准备可复验的构建
 

@@ -61,18 +61,22 @@ QJsonArray SessionModule::QueueRows(const Thread& thread) const {
 
 void SessionModule::NativeAction(const QString& action, QJsonObject params, Reply done) {
     if (!done) return;
-    if (action == "thread/readState/update" || action == "thread/searchOccurrences")
+    if (action == "thread/readState/update" || action == "thread/searchOccurrences" || action == "thread/turns/list")
         return HistoryNativeAction(action, std::move(params), std::move(done));
     if (action == "permissionProfile/list" || action == "thread/backgroundTerminals/list"
         || action == "thread/backgroundTerminals/terminate" || action == "thread/backgroundTerminals/clean"
         || action == "skills/list" || action == "skills/config/write")
         return RuntimeNativeAction(action, std::move(params), std::move(done));
+    if (action == "isolateRecovery") return IsolateRecovery(std::move(params), std::move(done));
     const bool edit = action == "thread/queue/update";
     if (!edit && action != "thread/queue/reorder") return done({}, QStringLiteral("不支持此会话操作。"));
     const auto id = params["threadId"].toString();
     if (id.isEmpty() || id != current_ || !CanSend() || !CheckRoot())
         return done({}, QStringLiteral("请先核对原会话和待发队列。"));
-    const auto before = threads_.value(id).queued;
+    const auto& thread = threads_.constFind(id).value();
+    if (thread.queueFingerprint.isEmpty() || params.take("queueFingerprint") != thread.queueFingerprint)
+        return done({}, QStringLiteral("原生待发队列已变化，请重新选择。"));
+    const auto& before = thread.queued;
     if (edit) {
         const auto text = params.value("text").toString();
         const auto key = params.value("queuedSubmissionId").toString();
@@ -93,8 +97,14 @@ void SessionModule::NativeAction(const QString& action, QJsonObject params, Repl
         for (const auto& key : ids)
             if (!remaining.remove(key.toString())) return done({}, QStringLiteral("待发消息顺序无效。"));
     }
-    auto change = std::make_shared<QueueChange>(QueueChange{id, action, permission_, view_, before,
-                                                            std::move(params), std::move(done)});
+    CheckQueueChange(action, std::move(params), std::move(done));
+}
+
+void SessionModule::CheckQueueChange(const QString& action, QJsonObject params, Reply done) {
+    const auto id = current_;
+    const auto& thread = threads_.constFind(id).value();
+    auto change = std::make_shared<QueueChange>(QueueChange{id, action, permission_, view_, thread.queueFingerprint,
+        thread.activeTurn, thread.lastFinished, std::move(params), std::move(done)});
     queueChanges_.insert(id, change);
     threads_[id].posting = true;
     ReadQueue(id);
@@ -106,25 +116,44 @@ void SessionModule::ApplyQueueChange(const std::shared_ptr<QueueChange>& change)
     const auto thread = threads_.value(id);
     // Native updates have no compare-and-swap. Re-read the whole queue and
     // compare identities and input before issuing one mutation, never replay.
-    const bool unchanged = std::equal(thread.queued.cbegin(), thread.queued.cend(),
-        change->before.cbegin(), change->before.cend(), [](const auto& a, const auto& b) {
-            return a.id == b.id && a.fingerprint == b.fingerprint;
-        });
-    if (!unchanged || change->view != view_ || id != current_ || !InputBound()
-        || change->permission != permission_ || !thread.queueReady || !thread.posting || !CheckRoot())
-        return FinishQueueChange(change, QStringLiteral("会话或待发消息已变化，未提交修改。"));
+    const bool isolate = change->action == "isolateRecovery";
+    const bool remove = change->action == "thread/queue/delete";
+    const bool start = change->action == "thread/queue/start";
+    const bool edit = change->action == "thread/queue/update";
     const auto target = change->params.value("queuedSubmissionId").toString();
+    if (change->view != view_ || id != current_ || thread.child || !thread.projectRoot
+        || !thread.queueReady || !thread.posting || change->fingerprint != thread.queueFingerprint
+        || change->turn != thread.activeTurn || change->lastFinished != thread.lastFinished
+        || change->permission != permission_ || deleting_.contains(id) || !adapter_->Ready()
+        || (!remove && !isolate && !InputBound()) || !CheckRoot()
+        || (start && (thread.status != "idle" || thread.busy() || thread.queued.isEmpty()
+                      || thread.queued.first().id != target)))
+        return FinishQueueChange(change, QStringLiteral("会话或待发消息已变化，未提交操作。"));
+    if (isolate) return Quarantine(change);
     QString message;
-    for (const auto& row : thread.queued) {
-        if (row.id != target) continue;
-        if (!CanSteerEntry(row)) return FinishQueueChange(change, QStringLiteral("原待发消息或技能已变化。"));
-        message = row.message;
+    if (edit) {
+        const auto row = std::find_if(thread.queued.cbegin(), thread.queued.cend(),
+            [&](const auto& entry) { return entry.id == target; });
+        if (row == thread.queued.cend() || !CanSteerEntry(*row))
+            return FinishQueueChange(change, QStringLiteral("原待发消息或技能已变化。"));
+        message = row->message;
     }
     change->checking = false;
     Request(change->action, change->params,
-        [this, change, id, target, message, before = thread.queueRequest](QJsonObject result, QString error) {
+        [this, change, id, target, message, edit, start, remove, before = thread.queueRequest](QJsonObject result, QString error) {
             if (queueChanges_.value(id) != change) return;
-            if (error.isEmpty() && !target.isEmpty()) {
+            if (error.isEmpty() && start) {
+                const auto turn = result["turn"].toObject();
+                const auto key = turn["id"].toString();
+                const auto owner = threads_.value(id);
+                if (key.isEmpty() || (turn["clientTurnId"].isString() && turn["clientTurnId"] != target))
+                    error = QStringLiteral("内核未确认启动所选待发项，请核对原生队列。");
+                else if (owner.activeTurn.isEmpty() && owner.lastFinished == change->lastFinished)
+                    Turn(id, turn);
+            }
+            if (error.isEmpty() && remove && result["deleted"] != QJsonValue(true))
+                error = QStringLiteral("待发消息未撤回，请核对内核队列。");
+            if (error.isEmpty() && edit) {
                 const QueuedInput actual(result["queuedSubmission"].toObject());
                 const QueuedInput expected(QJsonObject{{"clientUserMessageId", message},
                                                        {"input", change->params.value("input")}});
@@ -165,14 +194,16 @@ void SessionModule::SteerNow(const QString& text, const QJsonArray& skills, ICod
     Notify();
 }
 
-void SessionModule::SteerQueued(const QString& id, ICodexAdapterModule::Reply done) {
+void SessionModule::SteerQueued(const QString& threadId, const QString& turnId, const QString& id,
+                                const QString& fingerprint, Reply done) {
     if (!done) return;
-    if (!CanSteer() || id.isEmpty() || !CheckRoot())
+    if (!CanSteer() || threadId != current_ || turnId != threads_.value(current_).activeTurn
+        || id.isEmpty() || fingerprint.isEmpty() || !CheckRoot())
         return done({}, QStringLiteral("请核对活动回合与当前队列。"));
     auto& thread = threads_[current_];
     const auto entry = std::find_if(thread.queued.cbegin(), thread.queued.cend(),
         [&](const QueuedInput& row) { return row.id == id; });
-    if (entry == thread.queued.cend() || !CanSteerEntry(*entry))
+    if (entry == thread.queued.cend() || entry->fingerprint != fingerprint || !CanSteerEntry(*entry))
         return done({}, QStringLiteral("排队消息已变化或无法完整还原，请核对队列。"));
     auto op = std::make_shared<Steering>(Steering{current_, thread.activeTurn, permission_, project_, view_,
                                                 *entry, std::move(done)});
@@ -311,47 +342,28 @@ void SessionModule::Send(const QString& text, const QJsonArray& skills, ICodexAd
     Notify();
 }
 
-void SessionModule::StartQueued(const QString& threadId, const QString& id) {
-    if (threadId != current_ || id.isEmpty() || !CanStartQueued()
-        || threads_.value(current_).queued.first().id != id)
-        return Fail(QStringLiteral("会话或待发队首已变化，请重新核对。"));
-    if (CheckRoot()) QueueAction(id, true);
+void SessionModule::StartQueued(const QString& threadId, const QString& id, const QString& fingerprint) {
+    QueueAction(threadId, id, fingerprint, true);
 }
 
-void SessionModule::RemoveQueued(const QString& id) {
+void SessionModule::RemoveQueued(const QString& threadId, const QString& id, const QString& fingerprint) {
+    QueueAction(threadId, id, fingerprint, false);
+}
+
+void SessionModule::QueueAction(const QString& threadId, const QString& id, const QString& fingerprint, bool start) {
     const auto thread = threads_.value(current_);
-    if (CanRemoveQueued() && !id.isEmpty()) {
-        for (const auto& row : thread.queued)
-            if (row.id == id) {
-                if (CheckRoot()) QueueAction(id, false);
-                return;
-            }
-    }
-    Fail(QStringLiteral("请核对当前会话的排队消息。"));
-}
-
-void SessionModule::QueueAction(const QString& submission, bool start) {
-    const auto id = current_;
-    auto& thread = threads_[id];
-    thread.posting = true;
+    if (threadId != current_ || id.isEmpty() || fingerprint.isEmpty()
+        || !(start ? CanStartQueued() : CanRemoveQueued()) || (start && thread.queued.first().id != id)
+        || std::none_of(thread.queued.cbegin(), thread.queued.cend(), [&](const auto& row) {
+            return row.id == id && row.fingerprint == fingerprint;
+        })) return Fail(QStringLiteral("会话或待发消息已变化，请重新核对。"));
+    if (!CheckRoot()) return;
     error_.clear();
-    Request(start ? "thread/queue/start" : "thread/queue/delete",
-            {{"threadId", id}, {"queuedSubmissionId", submission}},
-        [this, id, start, before = thread.queueRequest](const QJsonObject& result, const QString& error) {
-            auto it = threads_.find(id);
-            if (it == threads_.end()) return;
-            it->posting = false;
-            const auto turn = result["turn"].toObject();
-            const auto turnId = turn["id"].toString();
-            const bool confirmed = start ? !turnId.isEmpty() : result["deleted"].toBool();
-            if (current_ == id && (!error.isEmpty() || !confirmed))
-                error_ = error.isEmpty() ? QStringLiteral("排队操作未确认，请核对内核队列。") : error;
-            if (start && confirmed && error.isEmpty() && it->activeTurn.isEmpty() && it->lastFinished != turnId)
-                Turn(id, turn);
-            if ((it->queueRequest == before || !confirmed || !error.isEmpty()) && adapter_->Ready()) ReadQueue(id);
-            Notify();
-        });
-    Notify();
+    CheckQueueChange(start ? "thread/queue/start" : "thread/queue/delete",
+                     {{"threadId", threadId}, {"queuedSubmissionId", id}},
+                     [this, view = view_](QJsonObject, QString error) {
+                         if (view == view_ && !error.isEmpty()) error_ = error;
+                     });
 }
 
 void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage>& previous, QString cursor) {
@@ -375,7 +387,13 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
                 if (transfer && transfer->checking) FinishSteer(transfer, QStringLiteral("会话已变化，未撤回。"));
                 return;
             }
-            if (thread->queueRequest != token) return;
+            if (thread->queueRequest != token) {
+                if (change && change->checking && change->view != view_)
+                    return FinishQueueChange(change, QStringLiteral("会话已切换，未提交操作。"));
+                if (transfer && transfer->checking && transfer->view != view_)
+                    FinishSteer(transfer, QStringLiteral("会话已切换，未撤回。"));
+                return;
+            }
             thread->queueLoading = false;
             const auto reject = [&] {
                 const auto reason = error.isEmpty() ? QStringLiteral("内核队列状态未确认，请刷新会话。") : error;
@@ -406,6 +424,10 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
                 return ReadQueue(id, page, next);
             }
             thread->queued = page->rows;
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(id.toUtf8());
+            for (const auto& row : std::as_const(page->rows)) hash.addData(row.fingerprint.toLatin1());
+            thread->queueFingerprint = QString::fromLatin1(hash.result().toHex());
             thread->queueReady = true;
             if (change && change->checking) return ApplyQueueChange(change);
             if (transfer && transfer->checking) return Transfer(transfer);

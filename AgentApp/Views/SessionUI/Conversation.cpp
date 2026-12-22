@@ -5,6 +5,7 @@
 #include "Transcript.h"
 #include "IModelSettings.h"
 #include "ISessionModule.h"
+#include "../../Modules/Shared/NativePermissions.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -88,6 +89,8 @@ void Workspace::buildConversation() {
     row->addWidget(latest_);
     recover_ = button("queueRecoveryButton",QStringLiteral("取回消息…"));
     row->addWidget(recover_);
+    reviewIssue_ = button("reviewRecoveryIssue",QStringLiteral("人工核对…"));
+    row->addWidget(reviewIssue_);
     stop_ = button("interruptButton",QStringLiteral("停止"));
     row->addWidget(stop_);
     layout->addLayout(row);
@@ -113,13 +116,21 @@ void Workspace::buildConversation() {
     skill_ = choices("sessionSkill",QStringLiteral("指定技能（可选）"));
     updateSkills({});
     controls->addWidget(permission_,3);
-    controls->addWidget(model_,5);
+    controls->addWidget(model_,7);
     controls->addWidget(skill_,3);
     steerNow_ = button("steerNowButton",QStringLiteral("立即引导"));
     steerNow_->setToolTip(QStringLiteral("把输入框里的消息直接交给当前回合。不会移除或改动待发队列。"));
     send_ = button("sendButton",QStringLiteral("发送"),true);
-    for (auto* b : {steerNow_,send_}) controls->addWidget(b);
-    layout->addLayout(controls);
+    auto* submit = new QHBoxLayout;
+    submit->setSpacing(6);
+    submit->addStretch();
+    for (auto* b : {steerNow_,send_}) submit->addWidget(b);
+    composer_ = new QBoxLayout(QBoxLayout::LeftToRight);
+    composer_->setSpacing(6);
+    composer_->addLayout(controls,1);
+    composer_->addLayout(submit);
+    layout->addLayout(composer_);
+    conversation_->installEventFilter(this);
     split_->addWidget(conversation_);
 
     connect(earlier_,&QPushButton::clicked,this,[this] {
@@ -138,40 +149,31 @@ void Workspace::buildConversation() {
         }
         updateInputActions();
     });
-    connect(steer_,&QPushButton::clicked,this,&Workspace::steerQueued);
     connect(steerNow_,&QPushButton::clicked,this,&Workspace::steerNow);
     connect(recover_,&QPushButton::clicked,this,&Workspace::reviewRecovery);
+    connect(reviewIssue_,&QPushButton::clicked,this,&Workspace::reviewRecoveryIssue);
     connect(plan_,&QCheckBox::clicked,this,[this](bool enabled) {
         const auto state = sessions_.Snapshot();
         if (current(state) && !readOnly_ && state.value("canChangeSettings").toBool())
             sessions_.SetPlanMode(enabled);
         render();
     });
-    connect(queue_,&QComboBox::currentIndexChanged,this,&Workspace::updateQueueActions);
-    connect(editQueued_,&QPushButton::clicked,this,&Workspace::editQueued);
-    connect(startQueued_,&QPushButton::pressed,this,[this] {
-        queuedThread_ = threadId_;
-        queuedHead_ = queue_->itemData(0).toString();
+    connect(queue_,&QComboBox::currentIndexChanged,this,[this] {
+        queuePress_.cancel();
+        updateQueueActions();
     });
-    connect(startQueued_,&QPushButton::clicked,this,[this] {
-        const auto state = sessions_.Snapshot();
-        const auto rows = state.value("queued").toArray();
-        if (!current(state) || projectPending_ || queuedThread_ != threadId_ || queuedHead_.isEmpty() ||
-            !state.value("canStartQueued").toBool() || rows.isEmpty() ||
-            rows.first().toObject().value("id") != queuedHead_) { schedule(); return; }
+    const auto selected = [this] { return queueTarget(false); };
+    queuePress_.bind(editQueued_,selected,[this](const QJsonObject&) { editQueued(); });
+    queuePress_.bind(steer_,selected,[this](const QJsonObject& target) { steerQueued(target); });
+    queuePress_.bind(startQueued_,[this] { return queueTarget(true); },[this](const QJsonObject& target) {
+        if (!sessions_.Snapshot().value("canStartQueued").toBool()) { schedule(); return; }
         startQueued_->setEnabled(false);
-        sessions_.StartQueued(queuedThread_,queuedHead_);
+        sessions_.StartQueued(threadId_,target["id"].toString(),target["entryFingerprint"].toString());
     });
-    connect(removeQueued_,&QPushButton::clicked,this,[this] {
-        const auto state = sessions_.Snapshot();
-        const auto id = queue_->currentData().toString();
-        if (id.isEmpty() || projectPending_ || !current(state) || !state.value("canRemoveQueued").toBool() ||
-            state.value("queued").toArray() != queued_) {
-            schedule();
-            return;
-        }
+    queuePress_.bind(removeQueued_,selected,[this](const QJsonObject& target) {
+        if (!sessions_.Snapshot().value("canRemoveQueued").toBool()) { schedule(); return; }
         removeQueued_->setEnabled(false);
-        sessions_.RemoveQueued(id);
+        sessions_.RemoveQueued(threadId_,target["id"].toString(),target["entryFingerprint"].toString());
     });
     connect(send_,&QPushButton::clicked,this,&Workspace::send);
     // A native queue can advance between pointer press and release, or before
@@ -254,7 +256,21 @@ void Workspace::updateQueue(const QJsonArray& queued, bool switched) {
     queue_->view()->setMaximumWidth(qMax(220,conversation_->width()-40));
 }
 
-void Workspace::steerQueued() {
+QJsonObject Workspace::queueTarget(bool head) const {
+    const auto state = sessions_.Snapshot();
+    const int index = head ? 0 : queue_->currentIndex();
+    if (projectPending_ || !current(state) || !state["ready"].toBool() || !state["queueReady"].toBool() ||
+        index < 0 || index >= queued_.size() || state["queued"].toArray() != queued_ ||
+        state["activeTurnId"].toString() != queueTurn_ || queueFingerprint_.isEmpty() ||
+        state["queueFingerprint"] != queueFingerprint_) return {};
+    const auto row = queued_.at(index).toObject();
+    if (row["id"].toString().isEmpty() || row["entryFingerprint"].toString().isEmpty() ||
+        queue_->itemData(index).toString() != row["id"].toString()) return {};
+    return {{"projectId",projectId_},{"threadId",threadId_},{"turnId",queueTurn_},{"id",row["id"]},
+            {"entryFingerprint",row["entryFingerprint"]},{"queueFingerprint",queueFingerprint_}};
+}
+
+void Workspace::steerQueued(const QJsonObject& target) {
     const auto state = sessions_.Snapshot();
     const auto id = queue_->currentData().toString();
     const auto index = queue_->currentIndex();
@@ -265,20 +281,21 @@ void Workspace::steerQueued() {
         state.value("permission") != mode_ || state.value("profileId") != profileId_) { schedule(); return; }
     const auto entry = queued_.at(index).toObject();
     const auto turn = state.value("activeTurnId").toString();
-    const auto guide = [this,id,entry,turn,project=projectId_,thread=threadId_,mode=mode_,profile=profileId_] {
+    const auto guide = [this,id,target,turn,project=projectId_,thread=threadId_,mode=mode_,profile=profileId_] {
         const auto now = sessions_.Snapshot();
         if (project != projectId_ || thread != threadId_ || !current(now)) return;
         if (projectPending_ || turn.isEmpty() || now.value("activeTurnId") != turn ||
             !now.value("canSteer").toBool() || !now.value("steerRecovery").toObject().isEmpty() ||
             now.value("permission") != mode || now.value("profileId") != profile ||
-            queue_->currentData().toString() != id || !now.value("queued").toArray().contains(entry)) {
+            queueTarget(false) != target) {
             drafts_[{project,thread}].steerError = QStringLiteral("原回合或排队消息已经变化，未执行引导。");
             schedule();
             return;
         }
         steer_->setEnabled(false);
         removeQueued_->setEnabled(false);
-        sessions_.SteerQueued(id,[self=QPointer<Workspace>(this),project,thread](QJsonObject recovery,QString error) {
+        sessions_.SteerQueued(thread,turn,id,target["entryFingerprint"].toString(),
+            [self=QPointer<Workspace>(this),project,thread](QJsonObject recovery,QString error) {
             if (!self || !self->sessionSubscription_) return;
             auto draft = self->drafts_.find({project,thread});
             // Persistent recovery is owned by the session. A late callback
@@ -460,12 +477,9 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
     const auto items = row.value("activities").toArray();
     const auto progress = row.value("progress").toString().trimmed();
     const auto status = row.value("status").toString();
-    const auto flags = row.value("activeFlags").toArray();
     QString state;
     if (!ready) state = QStringLiteral("已断开 · 等待重新连接");
-    else if (flags.contains("waitingOnUserInput")) state = QStringLiteral("等待你的回答");
-    else if (flags.contains("waitingOnApproval")) state = QStringLiteral("等待审批");
-    else if (waiting_.contains(threadId_)) state = QStringLiteral("等待你的决定");
+    else if (waiting_.contains(threadId_)) state = activityLabel(waiting_.value(threadId_));
     else if (status == "systemError") state = QStringLiteral("发生异常");
     else if (!items.isEmpty()) state = QStringLiteral("%1 项进行中").arg(items.size());
     else if (busy || status == "active") state = QStringLiteral("等待下一步进展");
@@ -495,6 +509,9 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
 }
 
 bool Workspace::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == conversation_ && event->type() == QEvent::Resize) {
+        composer_->setDirection(conversation_->width() < 660 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    }
     if (watched == input_ && event->type() == QEvent::KeyPress) {
         const auto* key = static_cast<QKeyEvent*>(event);
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) &&
@@ -588,6 +605,21 @@ void Workspace::selectPermission(const QString& mode, bool creating) {
             render();
         }
     };
+    if (NativePermissions::isCustom(mode)) {
+        auto* box = new QMessageBox(QMessageBox::Warning,QStringLiteral("使用原生权限配置"),{},
+                                    QMessageBox::Yes | QMessageBox::Cancel,this);
+        box->setObjectName("confirmPermissionProfile");
+        box->setTextFormat(Qt::PlainText);
+        box->setText(QStringLiteral("应用 Codex 权限配置“%1”？").arg(mode.mid(8)));
+        box->setInformativeText(QStringLiteral("此配置可能允许联网或写入文件。应用后请核对实际网络权限和审核人。"));
+        box->button(QMessageBox::Yes)->setText(QStringLiteral("应用配置"));
+        box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        connect(box,&QDialog::finished,this,[apply](int result) { if (result == QMessageBox::Yes) apply(); });
+        box->open();
+        return;
+    }
     if (mode != "danger-full-access") { apply(); return; }
     {
         const QSignalBlocker lock(permission_);

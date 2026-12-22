@@ -7,8 +7,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QVariant>
+#include <QMutex>
+#include <QScopeGuard>
 #include <vector>
+#ifdef Q_OS_WIN
+#include <QtConcurrent/QtConcurrentMap>
+#include <algorithm>
+#endif
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
 #endif
@@ -36,7 +41,148 @@ inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFile
 #endif
 }
 
-struct Runtime { QString node, package; };
+// Arm the recursive change notification before the first byte is read. A
+// signal (including an attribute-only change) permanently retires this proof.
+// Also compare the deployment root identity: a watch follows a renamed root.
+struct Proof {
+#ifdef Q_OS_WIN
+    HANDLE changes=INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION folder{};
+    QString path;
+    struct File {
+        QString path;
+        BY_HANDLE_FILE_INFORMATION info{};
+    };
+    std::vector<File> files;
+    static bool identity(const QString& path,BY_HANDLE_FILE_INFORMATION& info,bool directory=true) {
+        auto h=CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()),FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if (h==INVALID_HANDLE_VALUE) return false;
+        const auto close=qScopeGuard([&]{ CloseHandle(h); });
+        return GetFileInformationByHandle(h,&info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+               bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)==directory;
+    }
+    explicit Proof(const QString& root) : path(ProjectFileAccess::nativeFileName(root)) {
+        if (identity(path,folder)) changes=FindFirstChangeNotificationW(reinterpret_cast<LPCWSTR>(path.utf16()),TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|
+            FILE_NOTIFY_CHANGE_SIZE|FILE_NOTIFY_CHANGE_LAST_WRITE|FILE_NOTIFY_CHANGE_CREATION|FILE_NOTIFY_CHANGE_SECURITY);
+    }
+    ~Proof() { if (changes!=INVALID_HANDLE_VALUE) FindCloseChangeNotification(changes); }
+    bool unchanged() const { return changes!=INVALID_HANDLE_VALUE && WaitForSingleObject(changes,0)==WAIT_TIMEOUT; }
+    bool matches() const {
+        BY_HANDLE_FILE_INFORMATION id{};
+        return unchanged() && identity(path,id) && id.dwVolumeSerialNumber==folder.dwVolumeSerialNumber &&
+            id.nFileIndexHigh==folder.nFileIndexHigh && id.nFileIndexLow==folder.nFileIndexLow;
+    }
+    // A new name outside the watched directory need not signal its watcher.
+    // Recheck the pinned identities once per admission, never in the stop poll.
+    bool filesMatch() const {
+        for (const auto& file : files) {
+            BY_HANDLE_FILE_INFORMATION now{};
+            const auto& original=file.info;
+            if (!identity(file.path,now,false) || now.nNumberOfLinks!=1 ||
+                now.dwVolumeSerialNumber!=original.dwVolumeSerialNumber ||
+                now.nFileIndexHigh!=original.nFileIndexHigh || now.nFileIndexLow!=original.nFileIndexLow ||
+                now.nFileSizeHigh!=original.nFileSizeHigh || now.nFileSizeLow!=original.nFileSizeLow ||
+                CompareFileTime(&now.ftLastWriteTime,&original.ftLastWriteTime)!=0) return false;
+        }
+        return matches();
+    }
+#endif
+};
+
+struct Runtime {
+    QString node, package;
+    std::shared_ptr<const Proof> proof;
+#ifdef Q_OS_WIN
+    // Held only across this use (including an asynchronous hand-off), not by
+    // the verification cache. A deployment can be replaced between requests.
+    std::shared_ptr<ProjectFileAccess::Directory> rootPin;
+#endif
+    bool current() const {
+#ifdef Q_OS_WIN
+        return rootPin && proof && proof->unchanged();
+#else
+        return !node.isEmpty();
+#endif
+    }
+};
+
+#ifdef Q_OS_WIN
+// backend.check_package: depth first, exact (case-sensitive) sibling order,
+// UTF-8 relative path, NUL and the binary SHA-256 of each unlinked file.
+inline bool checkTree(const QString& package,Proof& proof) {
+    QCryptographicHash tree(QCryptographicHash::Sha256);
+    int entries=0;
+    qint64 remaining=512*1024*1024;
+    struct Entry { QByteArray name; qint64 size; QByteArray sha; Proof::File file; };
+    QThreadPool pool;
+    pool.setMaxThreadCount(8);
+    const auto visit=[&](const auto& recurse,const QString& relative,int depth) -> bool {
+        if (depth>64 || !proof.unchanged()) return false;
+        const auto dir=relative.isEmpty() ? package : package+'/'+relative;
+        ProjectFileAccess::Directory pin(dir);
+        if (pin.resolved!=dir || ProjectFileAccess::isLink(QFileInfo(dir))) return false;
+        const auto pattern=ProjectFileAccess::nativeFileName(dir)+"\\*";
+        WIN32_FIND_DATAW info{};
+        const auto find=FindFirstFileExW(reinterpret_cast<LPCWSTR>(pattern.utf16()),FindExInfoBasic,&info,
+                                         FindExSearchNameMatch,nullptr,0);
+        if (find==INVALID_HANDLE_VALUE) return false;
+        const auto close=qScopeGuard([&]{ FindClose(find); });
+        std::vector<Entry> children;
+        do {
+            const auto name=QString::fromWCharArray(info.cFileName);
+            if (name=="." || name=="..") continue;
+            if (++entries>32768 || !name.isValidUtf16() || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                return false;
+            const bool folder=(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)!=0;
+            if (!folder && (info.nFileSizeHigh || (remaining-=info.nFileSizeLow)<0)) return false;
+            children.push_back({name.toUtf8(),folder ? -1 : qint64(info.nFileSizeLow),{},{}});
+        } while (FindNextFileW(find,&info));
+        if (GetLastError()!=ERROR_NO_MORE_FILES) return false;
+        std::sort(children.begin(),children.end(),[](const Entry& a,const Entry& b) { return a.name<b.name; });
+        // Read siblings concurrently while the entire directory chain is
+        // pinned. Only the traversal thread updates the ordered tree digest.
+        const auto readFile=[&](Entry& entry) {
+            if (entry.size<0 || !proof.unchanged()) return;
+            entry.file.path=ProjectFileAccess::nativeFileName(dir+'/'+QString::fromUtf8(entry.name));
+            const auto file=CreateFileW(reinterpret_cast<LPCWSTR>(entry.file.path.utf16()),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+            if (file==INVALID_HANDLE_VALUE) return;
+            const auto finish=qScopeGuard([&]{ CloseHandle(file); });
+            auto& stat=entry.file.info;
+            if (!GetFileInformationByHandle(file,&stat) || stat.nNumberOfLinks!=1 || stat.nFileSizeHigh ||
+                (stat.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                stat.nFileSizeLow!=entry.size) return;
+            char buffer[32768];
+            QCryptographicHash digest(QCryptographicHash::Sha256);
+            for (DWORD left=stat.nFileSizeLow;left;) {
+                DWORD read=0;
+                if (!ReadFile(file,buffer,qMin<DWORD>(left,sizeof(buffer)),&read,nullptr) || !read) return;
+                digest.addData(QByteArrayView(buffer,read));
+                left-=read;
+            }
+            entry.sha=digest.result();
+        };
+        if (children.size()>1) QtConcurrent::blockingMap(&pool,children,readFile);
+        else if (!children.empty()) readFile(children.front());
+        for (auto& entry : children) {
+            const auto child=(relative.isEmpty() ? QString{} : relative+'/')+QString::fromUtf8(entry.name);
+            if (entry.size<0) {
+                if (!recurse(recurse,child,depth+1)) return false;
+            } else {
+                if (entry.sha.isEmpty()) return false;
+                proof.files.push_back(std::move(entry.file));
+                tree.addData(child.toUtf8()+'\0');
+                tree.addData(entry.sha);
+            }
+        }
+        return true;
+    };
+    return visit(visit,{},0) && tree.result().toHex()==Pins::TreeSha256 && proof.filesMatch();
+}
+#endif
 
 inline bool insideProject(QString root,QString path) {
 #ifdef Q_OS_WIN
@@ -84,7 +230,8 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
     }
     root = resolved;
 #endif
-    if (insideProject(project,root) || QFileInfo(root).canonicalFilePath()!=root || ProjectFileAccess::isLink(QFileInfo(root)))
+    if (insideProject(project,root) || insideProject(root,project) || QFileInfo(root).canonicalFilePath()!=root ||
+        ProjectFileAccess::isLink(QFileInfo(root)))
         return {};
 #ifdef Q_OS_WIN
     const auto node = ProjectFileAccess::resolve(root,Pins::WindowsNode);
@@ -99,6 +246,21 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
     const auto package = ProjectFileAccess::resolve(root,Pins::PackagePath);
     if (node.isEmpty() || !QFileInfo(node).isFile() || !QFileInfo(node).isExecutable() ||
         package.isEmpty() || insideProject(package,project)) return {};
+#ifdef Q_OS_WIN
+    static QMutex lock;
+    static Runtime verified;
+    QMutexLocker guard(&lock);
+    std::shared_ptr<ProjectFileAccess::Directory> pin=std::move(pins.back());
+    if (verified.node==node && verified.package==package && verified.proof && verified.proof->matches()) {
+        const auto cached=verified.proof;
+        guard.unlock();
+        if (!cached->filesMatch()) return {};
+        return {node,package,cached,std::move(pin)};
+    }
+    verified={};
+    const auto proof=std::make_shared<Proof>(root);
+    if (!proof->matches()) return {};
+#endif
     QFile executable(node);
     if (!executable.open(QIODevice::ReadOnly) || executable.size() <= 0 ||
         !ordinaryFile(QFileInfo(node).absolutePath(),executable)) return {};
@@ -113,9 +275,15 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
     QCryptographicHash digest(QCryptographicHash::Sha256);
     if (executable.size()>128*1024*1024 || !digest.addData(&executable) || digest.result().toHex()!=expected)
         return {};
-#endif
-    // The installer authenticates every bundled dependency. Check the actual
-    // launch and SDK entry points here, including for inventory-only requests.
+    Proof::File executableId{ProjectFileAccess::nativeFileName(node),{}};
+    if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(executable.handle())),&executableId.info))
+        return {};
+    proof->files.push_back(std::move(executableId));
+    if (!checkTree(package,*proof)) return {};
+    verified={node,package,proof,{}};
+    return {node,package,proof,std::move(pin)};
+#else
+    // Other platforms have their own bundled executable and SDK layout.
     const auto pinned=[&](const QString& relative,const char* expectedDigest) {
         QFile file(ProjectFileAccess::resolve(package,relative));
         if (!file.open(QIODevice::ReadOnly) || !ordinaryFile(package,file) || file.size()>1024*1024) return false;
@@ -126,14 +294,8 @@ inline Runtime runtime(const QString& projectPath, const QString& configuredRoot
         !pinned("dist/mcp/main.js",Pins::McpSha256) ||
         !pinned("node_modules/@modelcontextprotocol/client/dist/index.mjs",Pins::ClientSha256) ||
         !pinned("node_modules/@modelcontextprotocol/server/dist/stdio.mjs",Pins::ServerSha256)) return {};
-    return {node,package};
-}
-
-// Called from the Qt application thread. Worker callers pass the immutable
-// host setting captured at module initialization to the overload above.
-inline Runtime runtime(const QString& project) {
-    const auto* app = QCoreApplication::instance();
-    return runtime(project,app ? app->property("agentapp.reaRoot").toString() : QString{});
+    return {node,package,{}};
+#endif
 }
 
 // Discovery never grants execution. Check the pinned catalog again before

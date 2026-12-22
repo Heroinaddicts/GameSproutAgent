@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ReaStaticProjection.h"
+#include "ReaCoreProjection.h"
 #include "ReaViews.h"
 
 namespace ReaOfficial {
@@ -13,7 +14,7 @@ inline QString clipped(const QString& row) {
 }
 
 // Deliberately omit method bodies, constants, attribute values and byte blobs.
-inline QString memberRow(const QJsonObject& row) {
+inline QString memberRow(const QJsonObject& row,bool& clippedItem) {
     const auto name=row.value("name");
     const auto sig=row.value("signature").toObject();
     if (!name.isString() || sig.isEmpty()) return {};
@@ -25,16 +26,21 @@ inline QString memberRow(const QJsonObject& row) {
     if (!sig.value("parameter_types").isArray() || sig.value("parameter_count").toInt(-1)!=args.size()) return {};
     QStringList params;
     for (const auto& value : args) {
-        if (params.size()==24) { params << QStringLiteral("…"); break; }
+        if (params.size()==24) { clippedItem=true; params << QStringLiteral("…"); break; }
         params << declaration(value);
     }
     return result+"("+params.join(", ")+") → "+declaration(sig.value("return_type"));
 }
 
-inline QString detailRow(const Collection& c,const QJsonObject& row) {
+inline QString nativeName(const QJsonValue& value) {
+    if (value.isNull()) return QStringLiteral("?");
+    return value.isString() ? displayName(value,true) : QString{};
+}
+
+inline QString detailRow(const Collection& c,const QJsonObject& row,bool& clippedItem) {
     if (row.isEmpty()) return {};
     if (c.kind=="managed-members") {
-        if (c.columns.contains("signature")) return memberRow(row);
+        if (c.columns.contains("signature")) return memberRow(row,clippedItem);
         if (c.collection=="unresolved_definitions") {
             const auto kind=row.value("kind").toString();
             const auto fields=row.value("failed_fields").toArray();
@@ -62,11 +68,14 @@ inline QString detailRow(const Collection& c,const QJsonObject& row) {
         const auto value=row.value(column);
         if (value.isUndefined()) continue;
         QString text;
-        if (column=="shape") {
+        if (column=="name" && (c.kind=="native-exports" || c.kind=="elf-dependencies")) {
+            text=nativeName(value);
+            if (text.isEmpty()) return {};
+        } else if (column=="shape") {
             if (!value.isArray()) return {};
             QStringList dimensions;
             for (const auto& dimension : value.toArray()) {
-                if (dimensions.size()>=32) { dimensions << QStringLiteral("…"); break; }
+                if (dimensions.size()>=32) { clippedItem=true; dimensions << QStringLiteral("…"); break; }
                 dimensions << declaration(dimension);
             }
             text="["+dimensions.join(",")+"]";
@@ -79,8 +88,7 @@ inline QString detailRow(const Collection& c,const QJsonObject& row) {
     return parts.join(QStringLiteral(" · "));
 }
 
-inline QJsonObject detailPage(const Collection& c,const QJsonObject& data,const QJsonObject& view,
-                              const QString& sha,bool partial) {
+inline QJsonValue checkedRows(const Collection& c,const QJsonObject& data,const QJsonObject& view) {
     const auto coverage=data.value("coverage").toObject();
     const auto page=data.value("page").toObject();
     if (!page.isEmpty() && page.value("collection")!=c.collection) return {};
@@ -95,20 +103,29 @@ inline QJsonObject detailPage(const Collection& c,const QJsonObject& data,const 
         coverage.value("status")!=(count ? "page" : "empty") || !coverage.value("exhausted").isBool()) return {};
     const bool more=offset+count<total;
     if (coverage.value("exhausted").toBool()==more || (more ? next.toInt(-1)!=offset+count : !next.isNull())) return {};
+    return items;
+}
+
+inline QJsonObject detailPage(const Collection& c,const QJsonObject& data,const QJsonObject& view,
+                              const QString& sha) {
+    const auto items=checkedRows(c,data,view);
+    if (!items.isArray()) return {};
+    const auto coverage=data.value("coverage").toObject();
+    const int count=coverage.value("examined").toInt(),total=coverage.value("total").toInt();
+    const auto next=coverage.value("next_offset");
+    const bool more=!next.isNull();
     QJsonArray rows;
+    bool clippedItem=false;
     for (const auto& v : items.toArray()) {
-        const auto row=detailRow(c,v.toObject());
+        const auto row=detailRow(c,v.toObject(),clippedItem);
         if (row.isEmpty()) return {};
+        clippedItem|=row.size()>240;
         rows.append(clipped(row));
     }
     auto summary=QStringLiteral("官方工具 · inspect_analysis_view · %1 · %2 · 本页 %3 项，已记录 %4 项")
         .arg(c.producer,c.selector).arg(count).arg(total);
-    if (const int unresolved=page.value("unresolved_filter_rows").toInt(); unresolved>0) {
-        partial=true;
-        summary+=QStringLiteral(" · %1 项无法判定是否符合筛选").arg(unresolved);
-    }
-    if (partial) summary+=QStringLiteral(" · 来源覆盖不完整");
-    QJsonObject result{{"ok",true},{"summary",summary},{"items",rows},{"truncated",partial || more},
+    if (clippedItem) summary+=QStringLiteral(" · 条目显示已截短");
+    QJsonObject result{{"ok",true},{"summary",summary},{"items",rows},{"truncated",clippedItem || more},
                        {"selector",c.selector},{"producer",c.producer},{"sha256",sha},{"total",total}};
     if (more) result["next_offset"]=next;
     return result;

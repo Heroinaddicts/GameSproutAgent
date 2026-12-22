@@ -174,6 +174,10 @@ def configure_runtime(root, env, suite, agent):
     node = runtime / ("node.exe" if os.name == "nt" else "node")
     assert node.is_file() and (runtime / "node_modules/rea-agents/scripts/rea.mjs").is_file(), runtime
     if os.name == "nt" and suite == "runtime":
+        # Only this isolated copy will be altered after a successful page.
+        private = root / "runtime"
+        shutil.copytree(runtime, private, symlinks=True)
+        runtime = private
         # The spelling of the local launcher's path can differ from its final handle path.
         spelling = str(runtime.absolute())
         if spelling == str(runtime.resolve()):
@@ -391,10 +395,22 @@ def exercise(root, suite, tools, tool_result):
         assert "Demo.Calculator" in types["items"][0]
         package = inspect("packages", {"path":"Service/BuildInfo.bin","view":"packages"})
         assert package["items"] == ["Go compiler · go1.24.2", "PE · amd64 · 64-bit"], package
+        assert package["source_coverage"]["status"] == "complete"
+        assert package["source_coverage"]["runtime_dependencies"] == "unknown"
         for view, (name, expected) in EXTRA_CASES.items():
             evidence = inspect(view, {"path":"Service/" + name, "view":view})
             assert evidence["view"] == view and any(expected in line for line in evidence["items"]), evidence
             assert "OmittedResource" not in str(evidence) and "DATAONLY" not in str(evidence)
+            if view in ("assembly", "references", "resources"):
+                assert evidence["provider"] == "rea-mcp" and evidence["official_tool"] == "inspect_managed_artifact"
+                assert evidence["source_coverage"]["status"] == "complete"
+                if view == "assembly":
+                    assert "Assembly Numbers · Version 1.0.0.0 · Culture neutral" in evidence["items"]
+                if view == "references":
+                    assert evidence["evidence_reused"]
+                    assert evidence["items"] == ["0x23000001 System · Version 4.0.0.0 · Culture neutral"]
+                if view == "resources":
+                    assert evidence["items"] == ["0x28000001 public Demo.Images · embedded"]
         assert inspect("sections",{"path":SAMPLE,"view":"sections"})["items"]
         pages = {}
         for label, options in IL_PAGES.items():
@@ -448,6 +464,40 @@ def exercise(root, suite, tools, tool_result):
         assert result["path"] == SAMPLE and result["view"] == "strings", result
         snippet, = result["items"]
         assert TAIL in snippet and snippet in LONG_LINE and len(snippet) <= 240, result
+        if os.name == "nt":
+            # Same version, size and timestamp. A nested SDK source is outside
+            # the entry-point pins. Both discovery and the hot page must stop.
+            dependency = root / "runtime/node_modules/rea-agents/dist/domain/printableAscii.js"
+            assert dependency.resolve().is_relative_to(root.resolve()) and dependency.stat().st_nlink == 1
+            original = dependency.read_bytes()
+            stat = dependency.stat()
+            try:
+                dependency.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                os.utime(dependency, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                reject("changed-sdk", {"path":SAMPLE, "view":"strings", "query":TAIL.upper()}, "REA_UNAVAILABLE")
+                reject("changed-index", {"view":"inventory"}, "REA_UNAVAILABLE")
+            finally:
+                dependency.write_bytes(original)
+            restored = inspect("restored-sdk", {"path":SAMPLE, "view":"strings", "query":TAIL.upper()})
+            assert not restored["cache_hit"] and restored["items"] == result["items"]
+            # An extra name outside the watched tree can leave directory
+            # notifications silent. Only touch this fixture's private copy.
+            alias = root / "outside-runtime.js"
+            hot = {"path": SAMPLE, "view": "strings", "query": TAIL.upper()}
+            os.link(dependency, alias)
+            try:
+                assert alias.samefile(dependency) and dependency.stat().st_nlink == 2
+                reject("linked-sdk", hot, "REA_UNAVAILABLE")
+                alias.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                os.utime(alias, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                alias.unlink()
+                assert dependency.stat().st_nlink == 1
+                reject("linked-sdk-changed", hot, "REA_UNAVAILABLE")
+            finally:
+                alias.unlink(missing_ok=True)
+                dependency.write_bytes(original)
+            unlinked = inspect("unlinked-sdk", hot)
+            assert not unlinked["cache_hit"] and unlinked["items"] == result["items"]
     else:
         reject("missing", {"path":SAMPLE}, "REA_UNAVAILABLE")
         # A package-shaped project directory cannot replace the missing host runtime.
@@ -482,6 +532,8 @@ def verify(suite, completed, root):
         expected.update({"rea-diff-extended","rea-diff-tail-0","rea-diff-tail-1",
                          "rea-diff-clipped-0","rea-diff-clipped-1"})
         expected.update("rea-" + view for view in EXTRA_CASES)
+        if os.name == "nt":
+            expected.update({"rea-restored-sdk", "rea-unlinked-sdk"})
         expected.update(f"rea-page-{requested}" for requested, _ in LIMIT_CASES)
         expected.update(f"rea-il-{label}" for label in IL_PAGES)
     assert successful == expected, (expected - successful, successful - expected)

@@ -72,12 +72,12 @@ def consume(rpc, params, key):
            item=dict(items(key)[0], content=entry["input"], clientId=entry["clientUserMessageId"]))
 
 
-def settings_updated(owner, approval, policy, plan, model="fixture-model", *, reviewer="user"):
+def settings_updated(owner, approval, policy, plan, model="fixture-model", *, reviewer="user", profile=None):
     if policy.get("type") == "workspaceWrite":
         policy = {**sandbox("workspace-write"), **policy}
     notify("thread/settings/updated", threadId=owner, threadSettings=dict(
         cwd=str(CWD), disabledPluginIds=[], environments=None, approvalPolicy=approval,
-        approvalsReviewer=reviewer, sandboxPolicy=policy, activePermissionProfile=None,
+        approvalsReviewer=reviewer, sandboxPolicy=policy, activePermissionProfile=profile,
         model=model, modelProvider=thread(owner)["modelProvider"], serviceTier=None,
         effort=None, summary=None, collaborationMode=plan, multiAgentMode="explicitRequestOnly",
         personality=None))
@@ -572,9 +572,9 @@ def transfer_check(phase):
             # identity with a changed skill constitutes delivery.
             rows = [dict(id="other", type="userMessage", clientId="different", content=parts),
                     dict(id="edited", type="userMessage", clientId="original", content=parts[:1])]
-            if phase in ("transfer-receipt", "transfer-direct-receipt", "transfer-submit-receipt", "transfer-scope"):
+            if phase in ("transfer-receipt", "transfer-direct-receipt", "transfer-submit-receipt", "transfer-scope", "transfer-isolate"):
                 client = "original"
-                if phase in ("transfer-submit-receipt", "transfer-scope"):
+                if phase in ("transfer-submit-receipt", "transfer-scope", "transfer-isolate"):
                     client = (ROOT / "last-submit-id").read_text(encoding="ascii")
                 if phase == "transfer-direct-receipt":
                     client = (ROOT / "last-direct-id").read_text(encoding="ascii")
@@ -677,6 +677,129 @@ def transfer_check(phase):
         write(id=rpc, result=result)
 
 
+def lifecycle(change_model=False, restrict=False):
+    """Probe only previously visited idle roots. Delay unsubscribe until re-selection."""
+    single_probe = change_model or restrict
+    label = "release-restrict" if restrict else "release-model" if change_model else "release"
+    roots = [PARENT, "secondary"]
+    resumed = set()
+    probe = 0
+    release_rpc = None
+    detached = verified = False
+    for raw in sys.stdin.buffer:
+        request = json.loads(raw)
+        method = request["method"]
+        if method == "initialized":
+            continue
+        params, rpc = request.get("params", {}), request["id"]
+        owner = params.get("threadId")
+        if method == "thread/queue/list" and single_probe and detached and owner == PARENT:
+            verified = True
+        if method == "thread/loaded/list":
+            if probe >= (1 if single_probe else 3) and not params.get("cursor"):
+                write(id=rpc, result=dict(data=[], nextCursor=None))
+                continue
+            if not params.get("cursor"):
+                probe += 1
+                result = dict(data=["unrelated"], nextCursor="more")
+            else:
+                assert params["cursor"] == "more"
+                result = dict(data=sorted(resumed), nextCursor=None)
+        elif method == "thread/list" and params.get("limit") == 1:
+            owner = params["ancestorThreadId"]
+            assert owner in roots and set(params) == {"ancestorThreadId", "archived", "limit"}
+            rows = []
+            if not single_probe and probe == 1 and not params["archived"]:
+                assert owner == PARENT
+                rows = [dict(thread(CHILD), status=dict(type="active", activeFlags=["waitingOnApproval"]))]
+                notify("thread/name/updated", threadId=PARENT, threadName="child-held")
+                audit("release", action="child-held")
+            result = dict(data=rows, nextCursor=None)
+        elif method == "thread/backgroundTerminals/list":
+            assert (single_probe or probe > 1) and owner in resumed
+            rows = []
+            if probe == 2:
+                assert owner == "secondary"
+                rows = [dict(itemId="term", processId="native", command="fixture", cwd=str(CWD))]
+                notify("thread/name/updated", threadId=owner, threadName="terminal-held")
+                audit("release", action="terminal-held")
+            result = dict(data=rows, nextCursor=None)
+        elif method == "thread/unsubscribe" and single_probe:
+            assert owner == PARENT and probe == 1 and not detached
+            detached = True
+            if restrict:
+                # The thread stays loaded under its original permissions. The
+                # same path now designates a different isolated test directory.
+                CWD.rename(ROOT / "detached-project")
+                CWD.mkdir()
+            audit(label, action="unsubscribed")
+            write(id=rpc, result=dict(status="unsubscribed"))
+            notify("thread/name/updated", threadId="secondary", threadName="restrict" if restrict else "change-model")
+            continue
+        elif method == "thread/unsubscribe":
+            assert probe == 3 and params == dict(threadId=PARENT) and release_rpc is None
+            release_rpc = rpc
+            audit("release", action="unsubscribing")
+            notify("thread/name/updated", threadId=PARENT, threadName="unsubscribing")
+            continue
+        elif handle_project(ROOT, request, write):
+            continue
+        elif method == "initialize":
+            result = dict(userAgent="lifecycle")
+        elif method == "skills/list":
+            result = dict(data=[])
+        elif method == "thread/list":
+            result = dict(data=[] if "ancestorThreadId" in params else [thread(key, False) for key in roots],
+                          nextCursor=None)
+        elif method == "thread/read":
+            assert owner in roots
+            result = dict(thread=thread(owner, owner in resumed))
+            if release_rpc is not None and owner == PARENT:
+                write(id=rpc, result=result)
+                audit("release", action="unsubscribed")
+                write(id=release_rpc, result=dict(status="unsubscribed"))
+                release_rpc = None
+                # No thread/closed: another subscriber still owns the loaded thread.
+                continue
+        elif method == "thread/resume" and single_probe and owner == PARENT and detached:
+            assert verified and params == dict(threadId=PARENT, excludeTurns=True)
+            audit(label, action="reattach")
+            detached = False
+            result = dict(thread=thread(owner), model="fixture-model", modelProvider=thread(owner)["modelProvider"],
+                          cwd=str(CWD), approvalsReviewer="user",
+                          sandbox=sandbox("danger-full-access" if restrict else "read-only"),
+                          approvalPolicy="never" if restrict else "on-request", collaborationMode=dict(mode="default"))
+        elif method == "thread/settings/update" and restrict:
+            assert verified and not detached and params == dict(
+                threadId=PARENT, approvalPolicy="on-request", sandboxPolicy=sandbox("read-only"))
+            audit(label, action="read-only")
+            write(id=rpc, result={})
+            settings_updated(PARENT, "on-request", sandbox("read-only"), dict(mode="default"))
+            continue
+        elif method == "thread/settings/update" and change_model:
+            assert owner in resumed and (owner != PARENT or not detached)
+            assert set(params) == {"threadId", "model"} and params["model"] in ("replacement", "fixture-model")
+            audit("release-model", action=owner + "-" + params["model"])
+            write(id=rpc, result={})
+            settings_updated(owner, "on-request", sandbox("read-only" if owner == PARENT else "workspace-write"),
+                             dict(mode="default"), params["model"])
+            continue
+        elif method == "thread/resume":
+            assert owner in roots and (owner != PARENT or release_rpc is None), (owner, probe, release_rpc)
+            if restrict and owner == PARENT:
+                assert params["sandbox"] == ("read-only" if owner in resumed else "danger-full-access")
+            audit(label, action="resume-" + owner)
+            resumed.add(owner)
+            result = dict(thread=thread(owner), model=params["model"], modelProvider=params["modelProvider"],
+                          cwd=str(CWD), approvalsReviewer="user", sandbox=sandbox(params["sandbox"]),
+                          approvalPolicy=params["approvalPolicy"], initialTurnsPage=dict(data=[], nextCursor=None))
+        elif method == "thread/turns/list":
+            result = dict(data=[], nextCursor=None)
+        else:
+            raise AssertionError(method)
+        write(id=rpc, result=result)
+
+
 def access_check(phase):
     """Independent launches over the same native project and thread."""
     stopped = phase in ("access-stop-resume", "access-stop-unverified")
@@ -716,6 +839,12 @@ def access_check(phase):
         elif method == "thread/read":
             assert owner == PARENT and params["includeTurns"] is False
             result = dict(thread=thread(owner, probing))
+        elif method == "thread/resume" and phase in ("access-custom-cold", "access-custom-changed"):
+            assert owner == PARENT and not ({"permissions", "approvalPolicy", "sandbox"} & params.keys())
+            result = dict(thread=thread(owner), model=params["model"], modelProvider=params["modelProvider"],
+                          cwd=str(CWD), approvalsReviewer="user", activePermissionProfile=dict(id="sample"),
+                          sandbox=dict(type="readOnly", networkAccess=phase == "access-custom-cold"),
+                          approvalPolicy="on-request")
         elif method == "thread/resume" and probing:
             assert phase == "access-no-event" and params == dict(threadId=PARENT, excludeTurns=True)
             audit(phase, action="verify", permission="read-only")
@@ -767,7 +896,7 @@ def access_check(phase):
             assert params == dict(threadId=PARENT, queuedSubmissionId="held-native")
             audit(phase, action=method, permission="danger-full-access")
             entry = queue.pop()
-            live = dict(turn("preserved", "inProgress"), clientTurnId=entry["id"])
+            live = dict(turn("preserved", "inProgress"), clientTurnId=None)
             write(id=rpc, result=dict(turn=live))
             notify("thread/queue/changed", threadId=PARENT)
             notify("turn/started", threadId=PARENT, turn=live)
@@ -780,6 +909,32 @@ def access_check(phase):
             audit(phase, action=method, permission="danger-full-access")
             consume(rpc, params, "cold")
             notify("turn/completed", threadId=owner, turn=turn("cold", "completed"))
+            continue
+        elif method == "permissionProfile/list" and phase.startswith("access-custom"):
+            assert Path(params["cwd"]) == CWD
+            if phase == "access-custom-disconnect":
+                audit("catalog", state="disconnected")
+                return
+            if phase == "access-custom-error":
+                audit("catalog", state="failed")
+                write(id=rpc, error=dict(code=-32603, message="PRIVATE-FIXTURE-catalog"))
+                continue
+            if phase in ("access-custom-disabled", "access-custom-deleted"):
+                if not params.get("cursor"):
+                    result = dict(data=[dict(id="other", description="fixture", allowed=True)], nextCursor="final")
+                else:
+                    assert params["cursor"] == "final"
+                    audit("catalog", state=phase)
+                    rows = [] if phase == "access-custom-deleted" else [
+                        dict(id="sample", description="fixture", allowed=False)]
+                    result = dict(data=rows, nextCursor=None)
+            else:
+                result = dict(data=[dict(id="sample", description="fixture", allowed=True)], nextCursor=None)
+        elif method == "thread/settings/update" and phase == "access-custom":
+            assert params == dict(threadId=PARENT, permissions="sample", approvalPolicy="on-request")
+            write(id=rpc, result={})
+            settings_updated(owner, "on-request", dict(type="readOnly", networkAccess=True),
+                             dict(mode="default"), profile=dict(id="sample"))
             continue
         elif method == "thread/settings/update" and phase == "access-reviewer":
             assert params == dict(threadId=PARENT, approvalPolicy="never", sandboxPolicy=sandbox("danger-full-access"))
@@ -856,6 +1011,10 @@ def serve():
             assert cwd in (CWD, OTHER) and project_id(ROOT, cwd) is None
             audit("import-search", directory=cwd.name, archived=params.get("archived", False))
         if method != "thread/queue/list" and handle_project(ROOT, request, write):
+            continue
+        if not method and rpc == "optional-answer":
+            assert request["result"] == {"answers": {}}
+            notify("serverRequest/resolved", threadId=PARENT, requestId=rpc)
             continue
         if not method:
             assert rpc in (7, "7") and rpc not in approvals
@@ -1082,7 +1241,25 @@ def serve():
             native = [dict(content[0], text_elements=[]), *content[1:]]
             queued = dict(submission(params, key), input=native, responsesapiClientMetadata=None)
             queue.append(queued)
+            if key == "native-queued":
+                notify("thread/status/changed", threadId=owner,
+                       status=dict(type="active", activeFlags=["waitingOnUserInput", "waitingOnApproval"]))
+                for review in ("first", "second"):
+                    notify("item/autoApprovalReview/started", threadId=owner, turnId="t2",
+                           reviewId=review, startedAtMs=100, message="PRIVATE-FIXTURE-review")
+                notify("item/autoApprovalReview/completed", threadId=owner, turnId="t2", reviewId="first")
+                notify("autoApprovalReview/strictReviewRequired", threadId=owner, turnId="t2", startedAtMs=100)
+                notify("modelProvider/authRecoveryStarted", threadId=owner, turnId="t2",
+                       provider="fixture", message="PRIVATE-FIXTURE-credentials")
+                notify("modelProvider/authRecoveryCompleted", threadId=owner, turnId="t1",
+                       provider="fixture", message="stale")
+                write(id="optional-answer", method="item/tool/requestUserInput",
+                      params=dict(threadId=owner, turnId="t2", itemId="question", questions=[], isBlocking=False))
             if key == "chosen":
+                notify("thread/status/changed", threadId=owner, status=dict(type="active", activeFlags=[]))
+                notify("item/autoApprovalReview/completed", threadId=owner, turnId="t2", reviewId="second")
+                notify("modelProvider/authRecoveryCompleted", threadId=owner, turnId="t2",
+                       provider="fixture", message="PRIVATE-FIXTURE-finished")
                 # Additional native entries have no local send receipt. Only
                 # the original queue snapshot can supply these inputs.
                 for entry, parts in (
@@ -1207,6 +1384,8 @@ if __name__ == "__main__":
         phase = (ROOT / "phase").read_text(encoding="ascii")
         if phase.startswith("transfer-"):
             transfer_check(phase)
+        elif phase in ("access-release", "access-release-model", "access-release-restrict"):
+            lifecycle(phase == "access-release-model", phase == "access-release-restrict")
         elif phase.startswith("access-"):
             access_check(phase)
         elif phase == "navigation":

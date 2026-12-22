@@ -55,7 +55,10 @@ public:
     virtual ~IModelSettings() = default;
     virtual AgentModelSettings ModelSettings() const = 0;
     virtual QString ModelSettingsLoadError() const = 0;
-    virtual bool SaveModelSettings(const AgentModelSettings& settings, QString& error) = 0;
+    // False rejects immediately without a callback. True means accepted;
+    // only a successful callback confirms native readback and local storage.
+    virtual bool SaveModelSettings(const AgentModelSettings& settings, QString& error,
+                                   std::function<void(QString)> done = {}) = 0;
     // An empty ID resolves only a confirmed native default.
     virtual bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const = 0;
     // Explicit user action only. The native catalog may access the provider.

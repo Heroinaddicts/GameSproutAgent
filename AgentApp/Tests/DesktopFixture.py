@@ -34,6 +34,14 @@ def _providers(root, method, params):
     if method == "modelProvider/list":
         assert not params
         return catalog
+    if method == "config/read":
+        assert params == {"includeLayers": True}
+        providers = {row["id"]: dict(name=row["name"], base_url=row["baseUrl"],
+                                     wire_api="responses", requires_openai_auth=False,
+                                     supports_websockets=False)
+                     for row in catalog["data"] if row["canEdit"]}
+        user = dict(type="user", file=str(Path(root) / "config.toml"), profile=None)
+        return dict(layers=[dict(name=user, version="1", config=dict(model_providers=providers))])
     if method == "modelProvider/default/set":
         assert set(params) == {"providerId"}
         assert any(row["id"] == params["providerId"] for row in catalog["data"])
@@ -87,12 +95,23 @@ def handle_project(root, req, send):
         assert not {"ancestorThreadId", "searchTerm", "cursor"} & params.keys()
         send(id=req["id"], result=dict(data=[], nextCursor=None))
         return True
+    if method == "thread/list" and set(params) - {"sourceKinds"} == {"modelProviders", "archived", "limit"}:
+        provider, = params["modelProviders"]
+        assert provider.startswith("agentapp_") and type(params["archived"]) is bool and params["limit"] == 1
+        if "sourceKinds" in params:
+            assert {"appServer", "vscode", "cli", "exec", "subAgent"} <= set(params["sourceKinds"])
+        send(id=req["id"], result=dict(data=[], nextCursor=None))
+        return True
+    if method == "thread/loaded/list":
+        assert set(params) <= {"cursor", "limit"} and not params.get("cursor")
+        send(id=req["id"], result=dict(data=[], nextCursor=None))
+        return True
     if method == "thread/queue/list":
         # Peers with queue mutations handle this method before calling us.
         assert params["threadId"] and not params.get("cursor")
         send(id=req["id"], result=dict(data=[], manualStart=False, nextCursor=None))
         return True
-    if method in ("modelProvider/list", "modelProvider/default/set", "config/batchWrite"):
+    if method in ("modelProvider/list", "modelProvider/default/set", "config/read", "config/batchWrite"):
         send(id=req["id"], result=_providers(root, method, params))
         return True
     if not method.startswith("project/"):

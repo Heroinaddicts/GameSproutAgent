@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import runpy
 import struct
 import subprocess
 import sys
@@ -24,6 +25,20 @@ FORMATS = IMAGES | MEDIA | GLSL | {".json", ".csv", ".tsv", ".xml", ".gltf", ".g
 
 class Invalid(Exception):
     pass
+
+
+HELPER = Path(__file__).absolute().parents[2] / "dotnet-engineering/scripts/host_tools.py"
+HOST = runpy.run_path(str(HELPER)) if HELPER.is_file() else None
+
+
+def registered(*names):
+    try:
+        if HOST:
+            return HOST["selected"](*names)
+    except (ValueError, KeyError, OSError, TypeError):
+        pass
+    # A detached or altered package has no authority to start external tools.
+    return dict.fromkeys(("python", *names))
 
 
 def installed(base, pattern):
@@ -67,19 +82,18 @@ def packaged_dxc(engineering):
 
 
 def tools():
-    base = Path("C:/Program Files")
     package = Path(__file__).resolve().parents[2]
     engineering = package.parent / "EngineeringTools" if package.name == "AgentSkills" else None
-    gltf = installed(engineering, "gltf-validator/index.js") if engineering else None
-    if gltf and not installed(gltf.parent, "gltf_validator.dart.js"):
-        gltf = None
-    shader = "*/Editor/Data/PlaybackEngines/AndroidPlayer/NDK/shader-tools/windows-x86_64/"
-    return {"python": Path(sys.executable),
+    gltf = installed(engineering, "gltf-validator/index.js") if engineering and HOST else None
+    if gltf:
+        try:
+            # Exact npm archive contents (including the generated Dart library).
+            if HOST["tree_digest"](gltf.parent) != "1a2935e078889ecd74291a809f2259cf2f35b3603d82db67258626dae0172f8d":
+                gltf = None
+        except (OSError, ValueError):
+            gltf = None
+    return {**registered("glslc", "spirv-val", "node", "image"),
             "dxc": packaged_dxc(engineering),
-            "glslc": installed(base / "Unity/Hub/Editor", shader + "glslc.exe"),
-            "spirv-val": installed(base / "Unity/Hub/Editor", shader + "spirv-val.exe"),
-            "image": installed(Path("C:/Windows/System32/WindowsPowerShell/v1.0"), "powershell.exe"),
-            "node": installed(base / "Microsoft Visual Studio", "*/*/MSBuild/Microsoft/VisualStudio/NodeJs/node.exe"),
             "gltf-validator": gltf,
             "texdiag": installed(engineering, "directxtex/texdiag.exe") if engineering else None,
             "texconv": installed(engineering, "directxtex/texconv.exe") if engineering else None,
@@ -263,7 +277,7 @@ def external(args, data, chain, work):
         return chain[name]
 
     def invoke(argv, content=b""):
-        env = {"SystemRoot": "C:\\Windows", "TEMP": str(work), "TMP": str(work), "USERPROFILE": str(work)}
+        env = {"SystemRoot": str(HOST["system_root"]()), "TEMP": str(work), "TMP": str(work), "USERPROFILE": str(work)}
         proc = subprocess.run(argv, input=content, env=env, cwd=work, capture_output=True, timeout=30)
         if proc.returncode:
             diagnostic = (proc.stderr or proc.stdout).decode("utf-8", "replace").replace(str(work), "<scratch>")
@@ -333,6 +347,8 @@ def main():
         data = read_asset(args.file)
         metrics = data_check(args.file.suffix.lower(), data)
         if metrics is None:
+            if not chain["python"]:
+                raise ValueError("Incomplete Windows skill package. Run Setup.ps1")
             if Path(tempfile.gettempdir()).resolve().is_relative_to(Path.cwd()):
                 raise ValueError("scratch must be outside the project")
             with tempfile.TemporaryDirectory(prefix="asset-check-") as scratch:

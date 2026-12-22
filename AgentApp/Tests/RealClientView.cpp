@@ -422,9 +422,24 @@ class RealClientView final : public AgentApp::IAgentView {
             const auto url = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
             QString error;
             const auto model = workspace_ ? QStringLiteral("gpt-5.5") : QStringLiteral("gpt-5.4");
-            if (!settings_->SaveModelSettings({{{"local", "Loopback", url, model, {}, 0}}, "local"}, error))
+            stage_ = ProjectPending;
+            if (!settings_->SaveModelSettings({{{"local", "Loopback", url, model, {}, 0}}, "local"}, error,
+                    [this, project, model, url](QString issue) {
+                        if (!issue.isEmpty()) {
+                            failure_ = issue;
+                            return;
+                        }
+                        AgentModelProfile active;
+                        if (settings_->ModelSettings().defaultId != "local" ||
+                            !settings_->ResolveModelProfile({}, active, issue) || active.id != "local" ||
+                            active.model != model || active.baseUrl != url) {
+                            failure_ = "Model confirmation did not publish the selected loopback service";
+                            return;
+                        }
+                        openProject(project);
+                    }))
                 throw std::runtime_error(error.toStdString());
-            return openProject(project);
+            return;
         }
         AgentModelProfile model;
         QString modelError;

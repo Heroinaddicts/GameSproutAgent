@@ -5,6 +5,7 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDebug>
 #include <QDir>
@@ -29,6 +30,8 @@ class ReaView final : public AgentApp::IAgentView {
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     QDir root_;
+    QFile progress_;
+    QByteArray lastStage_;
     QString id_;
     enum Step { Project, Unknown, Outside, Cancel, NativeCancel, Manual, Open, Send, Await, First, Next, Back, Revisit, Filtered,
                 Verify, WrongDocument, Import, Finished } step_ = Project;
@@ -39,6 +42,14 @@ class ReaView final : public AgentApp::IAgentView {
     bool pending_ = false;
     bool offline_ = false;
 
+    // Keep the last transition even if the test host is terminated before
+    // stderr can be collected. Never log input, paths, IDs or model data.
+    void stage(const char* name) {
+        if (lastStage_ == name) return;
+        lastStage_ = name;
+        progress_.write(QByteArray::number(QDateTime::currentMSecsSinceEpoch()) + " view " + lastStage_ + '\n');
+    }
+
     bool Initialize(AgentApp::AgentViewApi* api) override {
         return AgentGetModule(api, projects_, ProjectModule) && (settings_ = dynamic_cast<IModelSettings*>(projects_))
             && AgentGetModule(api, sessions_, SessionModule)
@@ -48,17 +59,23 @@ class ReaView final : public AgentApp::IAgentView {
     bool Launch(AgentApp::AgentViewApi*) override {
         root_ = QDir(projects_->DataDirectory());
         if (!root_.cdUp()) return false;
+        progress_.setFileName(root_.filePath("rea-view.log"));
+        if (!progress_.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered)) return false;
+        stage("launch");
         offline_ = root_.exists("offline");
         return tools_->Definition()["name"] == "rea_inspect";
     }
 
     void fail(const QString& reason) {
+        stage("failed");
         qCritical() << "REA fixture" << int(step_) << reason;
         step_ = Finished;
         QCoreApplication::exit(2);
     }
 
     void preview(Step next, const QString& expected) {
+        stage(step_ == Unknown ? "preview.unregistered" : step_ == Outside ? "preview.scope" :
+              step_ == Cancel ? "preview.cancel" : "preview.manual");
         pending_ = true;
         auto cancelled = std::make_shared<std::atomic_bool>(false);
         const auto project = step_ == Unknown ? QStringLiteral("unregistered") : id_;
@@ -75,6 +92,7 @@ class ReaView final : public AgentApp::IAgentView {
                     (ok && result.value("items").toArray() != QJsonArray{QStringLiteral("导出 ExampleExport")}))
                     return fail(text.left(300));
                 if (step == Manual) {
+                    stage("preview.manual.done");
                     const auto bytes = document.toJson(QJsonDocument::Compact);
                     QFile file(root_.filePath("preview.json"));
                     if (!file.open(QIODevice::WriteOnly|QIODevice::NewOnly) || file.write(bytes) != bytes.size() ||
@@ -88,6 +106,7 @@ class ReaView final : public AgentApp::IAgentView {
     }
 
     void cancelNative() {
+        stage("preview.native-cancel");
         pending_ = true;
         auto cancelled = std::make_shared<std::atomic_bool>(false);
         tools_->InspectNative(id_, {{"view","inspect_native_exports"},{"path","Service/sample data.bin"}}, cancelled,
@@ -104,6 +123,7 @@ class ReaView final : public AgentApp::IAgentView {
     }
 
     void independentPage(const QJsonObject& evidence, int offset) {
+        stage(offset ? "preview.independent.next" : "preview.independent.first");
         // Callers without a trusted session may read a page, but must not
         // inherit another invocation's retained evidence.
         pending_ = true;
@@ -123,6 +143,7 @@ class ReaView final : public AgentApp::IAgentView {
     }
 
     void showPreview(const QJsonObject& evidence) {
+        stage("dialog.open");
         for (auto* window : QApplication::topLevelWidgets()) {
             auto* open = window->findChild<QPushButton*>("reaAnalysisButton");
             if (!open || !open->isVisible() || !open->isEnabled()) continue;
@@ -236,6 +257,7 @@ class ReaView final : public AgentApp::IAgentView {
     }
 
     void finishPreview() {
+        stage("dialog.done");
         QFile verified(root_.filePath("preview-verified"));
         if (!verified.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail("cannot record UI result");
         step_ = Finished;
@@ -243,6 +265,7 @@ class ReaView final : public AgentApp::IAgentView {
     }
 
     void selectMaterial(bool importing) {
+        stage(importing ? "dialog.import" : "dialog.verify");
         auto* group = dialog_->findChild<QComboBox*>("reaViewGroup");
         auto* view = dialog_->findChild<QComboBox*>("reaView");
         auto* assembly = dialog_->findChild<QLineEdit*>("reaFilePath");
@@ -312,8 +335,10 @@ class ReaView final : public AgentApp::IAgentView {
         if (step_ >= First && step_ <= Filtered) return checkPage();
         if (step_ == Verify || step_ == WrongDocument || step_ == Import) return checkMaterial();
         if (step_ == Project) {
+            stage("project.wait");
             if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
             if (!projects_->ProjectsReady()) return;
+            stage("project.open");
             pending_ = true;
             const auto path = root_.filePath("p");
             return projects_->OpenProject(path, {}, [this,path](QString error) {
@@ -325,6 +350,7 @@ class ReaView final : public AgentApp::IAgentView {
                 if (id_.isEmpty() || !projects_->CheckProjectRoot(id_, project, error) ||
                     project.id != id_ || QFileInfo(project.path) != QFileInfo(path))
                     return fail(error.isEmpty() ? QStringLiteral("project snapshot missing at completion") : error);
+                stage("project.ready");
                 pending_ = false;
                 step_ = Unknown;
             });
@@ -338,18 +364,24 @@ class ReaView final : public AgentApp::IAgentView {
         if (step_ == Open) {
             AgentModelProfile profile;
             QString error;
-            if (!settings_->ResolveModelProfile("fixture", profile, error)) return;
+            if (!settings_->ResolveModelProfile("fixture", profile, error)) return stage("model.wait");
             if (profile.id != "fixture") return fail("wrong model profile");
+            stage("model.ready");
         }
         const auto view = sessions_->Snapshot();
         if (!view["error"].toString().isEmpty()) return fail(view["error"].toString());
         if (step_ == Open && view["ready"].toBool() && view["projectId"] == id_) {
+            stage("thread.open");
             step_ = Send;
             sessions_->NewThread(id_,"fixture","read-only");
         } else if (step_ == Send && view["canSend"].toBool()) {
+            stage("queue.send");
             step_ = Await;
             sessions_->Send("Inspect the local fixture.");
+        } else if (step_ == Send && !view["threadId"].toString().isEmpty()) {
+            stage("queue.wait");
         } else if (step_ == Await && root_.exists("verified") && view["canSend"].toBool()) {
+            stage("queue.done");
             QFile verified(root_.filePath("verified"));
             if (!verified.open(QIODevice::ReadOnly)) return fail("missing peer result");
             const auto evidence = QJsonDocument::fromJson(verified.readAll()).object();
@@ -360,7 +392,10 @@ class ReaView final : public AgentApp::IAgentView {
         }
     }
 
-    void Release(AgentApp::AgentViewApi*) override {}
+    void Release(AgentApp::AgentViewApi*) override {
+        stage("release");
+        progress_.close();
+    }
 };
 }
 

@@ -1,6 +1,7 @@
 #include "Workspace.h"
 #include "ISessionModule.h"
 #include "Widgets.h"
+#include "../../Modules/Shared/NativePermissions.h"
 
 #include <QDialog>
 #include <QListWidget>
@@ -98,10 +99,12 @@ void Workspace::showCatalog(Catalog kind) {
         } else {
             const auto mode = item.value("permission").toString();
             const int index = mode.isEmpty() ? -1 : permission_->findData(mode);
+            const bool custom = NativePermissions::isCustom(mode);
             const auto meaning = !item.value("allowed").toBool() ? QStringLiteral("当前策略不允许使用") :
+                custom ? QStringLiteral("原生配置 · 可能允许联网，应用后核对实际权限") :
                 index < 0 ? QStringLiteral("此配置仅供查看") : QStringLiteral("对应权限 · ") + permission_->itemText(index);
             detail->setPlainText(meaning + "\n" + description);
-            apply->setEnabled(item.value("allowed").toBool() && index >= 0 && permission_->isEnabled() && mode != mode_);
+            apply->setEnabled(item.value("allowed").toBool() && (custom || index >= 0) && permission_->isEnabled() && mode != mode_);
         }
     };
     connect(list,&QListWidget::currentRowChanged,dialog,choose);
@@ -156,7 +159,7 @@ void Workspace::showCatalog(Catalog kind) {
         const auto item = row();
         if (!skills && !terminals) {
             const auto mode = item.value("permission").toString();
-            if (!item.value("allowed").toBool() || mode.isEmpty() || permission_->findData(mode) < 0 ||
+            if (!item.value("allowed").toBool() || mode.isEmpty() || (permission_->findData(mode) < 0 && !NativePermissions::isCustom(mode)) ||
                 !permission_->isEnabled()) return;
             dialog->accept();
             selectPermission(mode,false);

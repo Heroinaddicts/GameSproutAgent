@@ -6,47 +6,28 @@
 
 namespace {
 using Reply = ICodexAdapterModule::Reply;
-using Request = std::function<void(const QString&, QJsonObject, Reply)>;
-
-struct Pages {
-    QSet<QString> ids, cursors;
-    QJsonArray rows;
-};
-
-// These two RPCs use opaque continuation cursors. Do not expose partial
-// results, or select a process from an ambiguous or incomplete listing.
-void listPages(const Request& request, const QString& method, QJsonObject params,
-               Reply done, Pages pages = {}) {
+void listPages(const ICodexAdapterModule::PageRequest& request, const QString& method,
+               QJsonObject params, Reply done) {
     const bool profiles = method == "permissionProfile/list";
-    request(method, params, [request,method,params,profiles,done=std::move(done),pages=std::move(pages)]
-            (QJsonObject result, QString error) mutable {
-        if (!error.isEmpty()) return done({}, error);
-        const auto invalid = QStringLiteral("内核返回的列表不完整或标识重复，请重新查询。");
-        if (!result.value("data").isArray()) return done({}, invalid);
-        for (const auto& entry : result.value("data").toArray()) {
-            const auto row = entry.toObject();
-            const auto id = row[profiles ? "id" : "processId"].toString();
-            if (id.isEmpty() || pages.ids.contains(id)) return done({}, invalid);
-            pages.ids.insert(id);
-            if (profiles) {
-                if (!row["allowed"].isBool()) return done({}, invalid);
-                pages.rows.append(QJsonObject{{"id", id}, {"description", row["description"].toString()},
-                    {"allowed", row["allowed"]}, {"permission", NativePermissions::profilePermission(id)}});
-            } else {
-                if (row["itemId"].toString().isEmpty() || !row["command"].isString() || !row["cwd"].isString())
-                    return done({}, invalid);
-                pages.rows.append(QJsonObject{{"processId", id}, {"itemId", row["itemId"]},
-                                               {"command", row["command"]}, {"cwd", row["cwd"]}});
+    ICodexAdapterModule::ListPages(request, method, std::move(params), profiles ? "id" : "processId",
+        [profiles,done=std::move(done)](QJsonObject result, QString error) {
+            if (!error.isEmpty()) return done({}, error);
+            QJsonArray rows;
+            for (const auto& entry : result.value("data").toArray()) {
+                const auto row = entry.toObject();
+                if (profiles) {
+                    const auto id = row["id"].toString();
+                    rows.append(QJsonObject{{"id", id}, {"description", row["description"].toString()},
+                        {"allowed", row["allowed"]}, {"permission", NativePermissions::profilePermission(id)}});
+                } else {
+                    if (row["itemId"].toString().isEmpty() || !row["command"].isString() || !row["cwd"].isString())
+                        return done({}, QStringLiteral("内核返回的终端信息不完整。"));
+                    rows.append(QJsonObject{{"processId", row["processId"]}, {"itemId", row["itemId"]},
+                                            {"command", row["command"]}, {"cwd", row["cwd"]}});
+                }
             }
-        }
-        const auto next = result.value("nextCursor");
-        if (next.isNull() || next.isUndefined()) return done({{"data", pages.rows}}, {});
-        const auto cursor = next.toString();
-        if (cursor.isEmpty() || pages.cursors.contains(cursor)) return done({}, invalid);
-        pages.cursors.insert(cursor);
-        params["cursor"] = cursor;
-        listPages(request, method, params, std::move(done), std::move(pages));
-    });
+            done({{"data", rows}}, {});
+        });
 }
 }
 

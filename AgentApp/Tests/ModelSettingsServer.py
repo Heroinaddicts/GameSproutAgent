@@ -11,6 +11,8 @@ from DesktopFixture import handle_project, project_id
 
 root = Path(os.environ["AGENT_FIXTURE_ROOT"])
 phase = (root / "phase").read_text(encoding="ascii")
+reads = 0
+retired = False
 keys = {"cold": "isolated-model-fixture-key-A", "rotated": "isolated-model-fixture-key-B"}
 
 
@@ -25,7 +27,7 @@ def send(**fields):
 
 
 def discover(method, params):
-    require(phase == "cold")
+    require(phase == "cleared")
     catalog = json.loads((root / "peer-providers.json").read_bytes())
     if method == "modelProvider/capabilities/read":
         require(params == {})
@@ -37,10 +39,10 @@ def discover(method, params):
         endpoint = next(row["baseUrl"] for row in catalog["data"] if row["id"] == provider)
         cursor = params.get("cursor")
         if endpoint == "https://fixture.invalid/openai/v1":
-            require(provider == catalog["defaultProviderId"] and cursor in (None, "remote-page-2"))
+            require(provider != catalog["defaultProviderId"] and cursor in (None, "remote-page-2"))
             label = "remote-last" if cursor else "remote-first"
         else:
-            require(endpoint == "http://127.0.0.1:8082/v1" and cursor is None)
+            require(endpoint == "http://127.0.0.1:8082/v1" and cursor is None and provider == catalog["defaultProviderId"])
             label = "local-only"
         result = {"data": [{"id": "preset-" + label, "model": label, "displayName": "Fixture choice"}],
                   "nextCursor": "remote-page-2" if label == "remote-first" else None}
@@ -120,6 +122,63 @@ for line in sys.stdin.buffer:
             require(method == "modelProvider/list")
         with (root / "catalog-audit.jsonl").open("a", encoding="ascii") as audit:
             print(json.dumps([phase, method]), file=audit)
+    if method == "config/batchWrite" and any(edit["value"] is None for edit in message["params"]["edits"]):
+        require(message["params"].get("expectedVersion") == "1")
+        require(all(edit["value"] is None for edit in message["params"]["edits"]))
+        retired = True
+    if method == "modelProvider/list":
+        reads += 1
+        if reads == 2 and phase == "inspect-failure":
+            send(id=message["id"], error=dict(code=-32603, message="Fixture read unavailable"))
+            continue
+        if ((reads == 2 and phase.startswith("lookup-")) or (reads == 3 and phase == "register-drift")
+                or (phase == "cleanup-drift" and retired)):
+            snapshot = json.loads((root / "peer-providers.json").read_bytes())
+            rows = snapshot["data"]
+            active = next(row for row in rows if row["id"] == snapshot["defaultProviderId"])
+            if phase == "lookup-duplicate":
+                rows.append(dict(active))
+            elif phase == "lookup-missing":
+                rows.remove(active)
+            elif phase == "lookup-auth":
+                active["settings"]["auth"] = dict(mode="environmentVariable", envKey="OPENAI_API_KEY")
+            elif phase == "cleanup-drift":
+                snapshot["defaultProviderId"] = next(row["id"] for row in rows
+                                                      if row["baseUrl"] == "https://fixture.invalid/openai/v1")
+            else:
+                require(phase in {"lookup-address", "register-drift"})
+                active["baseUrl"] = "https://other.invalid/v1"
+            send(id=message["id"], result=snapshot)
+            continue
+    if method == "config/batchWrite" and phase in {"register-failure", "register-drift"}:
+        edit, = message["params"]["edits"]
+        require(edit["value"]["base_url"] == "http://127.0.0.1:8083/v1" and reads == 2)
+        send(id=message["id"], error=dict(code=-32603, message="Fixture registration unavailable"))
+        continue
+    if phase == "reject" and method == "modelProvider/default/set":
+        # A transport success is insufficient if the authoritative readback disagrees.
+        send(id=message["id"], result=dict(status="ok", version="1", overriddenMetadata=None))
+        continue
+    if phase == "retained":
+        retained = json.loads((root / "retain.json").read_bytes())
+        if method == "thread/loaded/list":
+            send(id=message["id"], result=dict(data=["busy"], nextCursor=None))
+            continue
+        if method == "thread/read" and message["params"]["threadId"] == "busy":
+            send(id=message["id"], result=dict(thread=dict(id="busy", modelProvider=retained["busy"])))
+            continue
+        if method == "thread/list" and message["params"].get("modelProviders") == [retained["past"]]:
+            rows = [dict(id="saved")] if message["params"].get("archived") else []
+            send(id=message["id"], result=dict(data=rows, nextCursor=None))
+            continue
+        if method == "config/read":
+            def layered(**fields):
+                layers = fields["result"]["layers"]
+                layers.append(dict(name=dict(type="system"), version="2",
+                                   config=dict(model_providers={retained["other"]: dict(name="other")})))
+                send(**fields)
+            require(handle_project(root, message, layered))
+            continue
     if handle_project(root, message, send):
         continue
     if method == "initialize":

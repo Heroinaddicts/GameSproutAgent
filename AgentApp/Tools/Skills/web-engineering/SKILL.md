@@ -9,7 +9,13 @@ description: 在授权项目中检查 TypeScript 工程、JS 与 Electron 构建
 
 使用受控的 Python 3.11+ 绝对路径，以隔离模式运行 [web.py](scripts/web.py)。以下 PowerShell 示例中，$python 为该解释器，$check 为本技能 scripts/web.py 的绝对路径。先运行探测，按任务只选需要的命令。
 
+每次执行前，将 `$check` 设为当前已核验技能目录中的脚本绝对路径，在同一条 PowerShell 命令中读取宿主清单并检查解释器。禁止通过环境变量选择工具。路径是数据，勿回显本机目录。
+
 ~~~powershell
+$manifest = [IO.Path]::Combine([IO.FileInfo]::new($check).Directory.Parent.Parent.FullName, 'manifest.json')
+$entry = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).toolchain.files.python
+$python = [string]$entry.path
+if ($python -notmatch '^[A-Za-z]:[\\/]' -or (Get-FileHash -LiteralPath $python -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.sha256) { throw 'Run Setup.ps1' }
 & $python -I -B -S $check probe
 & $python -I -B -S $check js "src/view.mjs"
 & $python -I -B -S $check ts "src/model.ts"
@@ -24,7 +30,7 @@ description: 在授权项目中检查 TypeScript 工程、JS 与 Electron 构建
 
 - Node 检查 JS 语法，.mjs 为模块，.js 与 .cjs 为 CommonJS。WABT 的 wasm-validate 校验二进制模块，.wat 先由 wat2wasm 在临时目录编译。禁止实例化或运行模块。
 - TypeScript 使用随包的官方编译器 API。`ts` 严格检查单个文件。`ts-project` 要求用户授权整个配置所在目录，复制其中的 JS、TS 和 JSON，按项目配置检查类型，支持 resolveJsonModule，强制 noEmit。跳过隐藏项和 node_modules，拒绝插件、extends 与项目引用。外部类型依赖缺失时报告检查范围。Python 只编译语法，不导入源码。
-- Java 使用 javac，禁用注解处理器。Android Java 使用本机 SDK 的 android.jar，资源用 AAPT2 编译单个 values 或布局 XML 等资源。输出仅在独立临时目录中验证并清理。单文件通过不能证明 APK、完整应用或跨文件依赖可构建。
+- Java 使用 javac，禁用注解处理器。Android Java 将已核验的 Android SDK `android.jar` 用作 `-bootclasspath`，资源用 Google 原版 AAPT2 编译单个 values 或布局 XML 等资源。输出仅在独立临时目录中验证并清理。单文件通过不能证明 APK、完整应用或跨文件依赖可构建。
 
 只接受项目相对路径，单文件上限 16 MiB。探测只说明工具位置。报告实际检查的文件、工具、结果和首个有效诊断。退出码 0 表示所选检查通过，1 表示输入未通过，2 表示缺少依赖、输入范围不符或检查无法完成。缺工具时说明缺口，不切换执行权限。
 

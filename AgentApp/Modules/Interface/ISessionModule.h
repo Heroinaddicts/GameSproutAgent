@@ -35,9 +35,10 @@ public:
     // Transfer one native queue entry to the current turn. If withdrawal or
     // steering is uncertain, done receives {text, skills} and an error.
     // Never automatically resend an uncertain input.
-    virtual void SteerQueued(const QString& id, std::function<void(QJsonObject, QString)> done) = 0;
-    virtual void RemoveQueued(const QString& id) = 0;
-    virtual void StartQueued(const QString& threadId, const QString& id) = 0;
+    virtual void SteerQueued(const QString& threadId, const QString& turnId, const QString& id,
+                             const QString& entryFingerprint, Reply done) = 0;
+    virtual void RemoveQueued(const QString& threadId, const QString& id, const QString& entryFingerprint) = 0;
+    virtual void StartQueued(const QString& threadId, const QString& id, const QString& entryFingerprint) = 0;
     virtual void SetPlanMode(bool enabled) = 0;
     // archive/fork/compact/unarchive use a thread ID. archived and search
     // return the native project's matching roots as data: [{id, title}].

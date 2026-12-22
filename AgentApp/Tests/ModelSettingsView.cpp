@@ -184,6 +184,8 @@ class ModelSettingsView final : public AgentApp::IAgentView {
     QString phase_, project_, cwd_, remoteThread_;
     QElapsedTimer clock_;
     int step_ = 0, catalogStep_ = 0;
+    AgentModelSettings awaiting_;
+    int notifications_ = 0;
     bool busy_ = false, failed_ = false, done_ = false;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
@@ -228,40 +230,46 @@ class ModelSettingsView final : public AgentApp::IAgentView {
     }
 
     void save(AgentModelSettings settings) {
-        const auto previous = models_->ModelSettings().defaultId;
-        int notifications = 0;
-        const auto token = models_->SubscribeModelSettings([&] { ++notifications; });
+        const auto previous = models_->ModelSettings().profiles;
+        notifications_ = 0;
+        const auto token = models_->SubscribeModelSettings([this] { ++notifications_; });
         QString error;
-        const auto ok = models_->SaveModelSettings(settings,error);
-        models_->UnsubscribeModelSettings(token);
-        require(ok && error.isEmpty() && notifications == 1, "Model publication failed or was not atomic");
-        if (previous != settings.defaultId)
-            require(models_->ModelSettings().defaultId.isEmpty(),"Unconfirmed native change was published");
+        busy_ = true;
+        const auto ok = models_->SaveModelSettings(settings,error,[this,token](QString issue) {
+            models_->UnsubscribeModelSettings(token);
+            failed_ = !busy_ || !issue.isEmpty() || notifications_ != 1;
+            busy_ = false;
+        });
+        require(ok && error.isEmpty() && busy_ && !notifications_ && models_->ModelSettings().profiles == previous,
+                "Unconfirmed native settings published before readback");
         for (auto& profile : settings.profiles)
             require(profile.Validate().isEmpty(), "Invalid fixture model");
-        check(settings,false);
+        awaiting_ = settings;
     }
 
     void seed() {
-        verifyBinding(directory_.absolutePath());
-        AgentModelProfile preset;
-        QString selectionError;
-        require(models_->ResolveModelProfile({},preset,selectionError) &&
-                preset.id == "basalt" && preset.baseUrl == "http://127.0.0.1:8082/v1" &&
-                preset.apiKey.isEmpty() && preset.model == "qwen3.8-flash-next-basalt",
-                "The built-in provider was replaced by environment settings");
-        auto anonymous = fixture(QString{});
-        anonymous.profiles.first().baseUrl = "http://192.168.1.10:8080/v1";
-        save(anonymous);
-        int index = 0;
-        for (const auto* url : {"http://localhost:8082/v1", "http://127.0.0.1:8082/v1", "http://[::1]:8082/v1"}) {
-            auto local = fixture(QStringLiteral("isolated-model-fixture-key-%1").arg(++index));
-            local.profiles.first().baseUrl = url;
-            save(local);
+        const auto step = step_++;
+        if (step == 0) {
+            verifyBinding(directory_.absolutePath());
+            AgentModelProfile preset;
+            QString selectionError;
+            require(models_->ResolveModelProfile({},preset,selectionError) &&
+                    preset.id == "basalt" && preset.baseUrl == "http://127.0.0.1:8082/v1" &&
+                    preset.apiKey.isEmpty() && preset.model == "qwen3.8-flash-next-basalt",
+                    "The built-in provider was replaced by environment settings");
+            auto anonymous = fixture(QString{});
+            anonymous.profiles.first().baseUrl = "http://192.168.1.10:8080/v1";
+            return save(anonymous);
+        }
+        const QStringList urls{"http://localhost:8082/v1", "http://127.0.0.1:8082/v1", "http://[::1]:8082/v1"};
+        if (step <= urls.size()) {
+            auto local = fixture(QStringLiteral("isolated-model-fixture-key-%1").arg(step));
+            local.profiles.first().baseUrl = urls.at(step-1);
+            return save(local);
         }
         auto settings = fixture(original);
         settings.profiles[0].baseUrl += '/';
-        save(settings);
+        if (step == 4) return save(settings);
         const auto path = directory_.filePath("model-services.json");
         const auto before = readFile(path);
         const auto reject = [&](const AgentModelSettings& invalid) {
@@ -296,6 +304,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
 #ifdef Q_OS_WIN
         makeInsecureFixture(directory_);
 #endif
+        done_ = true;
     }
 
     void request(const QString& method, const QString& profile = {}, const QString& thread = {}, bool deny = false) {
@@ -324,6 +333,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
     bool inspectPicker() {
         if (catalogStep_ == 0) {
             control<QPushButton>("workbenchSettings")->click();
+            control<QListWidget>("modelProfileList")->setCurrentRow(0);
             ++catalogStep_;
             return false;
         }
@@ -356,13 +366,17 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         require(list->count() == 1 && list->itemData(0).toString() == "local-only" && list->currentIndex() < 0 &&
                 model->text() == "fixture-model", "Provider catalog or selection crossed services");
         control<QPushButton>("modelCancel")->click();
-        check(fixture(rotated));
+        check(fixture({}));
         return true;
     }
 
     void advance() {
         QString error;
         AgentModelProfile profile;
+        if (!awaiting_.profiles.isEmpty()) {
+            check(awaiting_);
+            awaiting_ = {};
+        }
         if (phase_ == "invalid") {
             require(!models_->ModelSettingsLoadError().isEmpty() && models_->ModelSettings().defaultId.isEmpty() &&
                     models_->ModelSettings().profiles.isEmpty() &&
@@ -371,17 +385,67 @@ class ModelSettingsView final : public AgentApp::IAgentView {
             done_ = true;
             return;
         }
+        if (phase_.startsWith("lookup-") || phase_ == "inspect-failure"
+            || phase_ == "register-failure" || phase_ == "register-drift" || phase_ == "cleanup-drift") {
+            const bool cleanup = phase_ == "cleanup-drift";
+            if (!step_) {
+                if (!models_->ResolveModelProfile({},profile,error)) return;
+                require(profile.id == "local", "Expected a verified default before the catalog change");
+                busy_ = true;
+                ++step_;
+                if (phase_.startsWith("lookup-"))
+                    return models_->ListModels("local",[this](QJsonObject data,QString issue) {
+                        failed_ = !busy_ || issue.isEmpty() || !data.isEmpty();
+                        busy_ = false;
+                    });
+                auto draft = fixture({});
+                if (!cleanup) draft.profiles.last().baseUrl = "http://127.0.0.1:8083/v1";
+                require(models_->SaveModelSettings(draft,error,[this,cleanup](QString issue) {
+                    failed_ = !busy_ || cleanup != issue.isEmpty();
+                    busy_ = false;
+                }), "Native catalog mutation was not accepted");
+                require(models_->ResolveModelProfile({},profile,error) && profile == fixture({}).profiles.last(),
+                        "A pending draft invalidated the saved provider");
+                return;
+            }
+            verifyStorage(directory_,fixture({}));
+            const bool unchanged = phase_ == "register-failure" || phase_ == "inspect-failure";
+            require(!models_->ModelSettingsLoadError().isEmpty()
+                    && models_->ModelSettings().profiles == fixture({}).profiles
+                    && models_->ModelSettings().defaultId == (unchanged ? QStringLiteral("local") : QString{})
+                    && models_->ResolveModelProfile({},profile,error) == unchanged
+                    && models_->ResolveModelProfile("local",profile,error) == (unchanged || cleanup)
+                    && models_->ResolveModelProfile("remote",profile,error) && profile.id == "remote",
+                    "Catalog readback lost a verified provider or retained an unverified binding");
+            done_ = true;
+            return;
+        }
+        if (phase_ == "reject" || phase_ == "retained") {
+            if (!step_) {
+                if (!models_->ResolveModelProfile({},profile,error)) return;
+                auto settings = fixture({});
+                const bool reject = phase_ == "reject";
+                if (reject) settings.defaultId = "remote";
+                busy_ = true;
+                ++step_;
+                require(models_->SaveModelSettings(settings,error,[this,reject](QString issue) {
+                    failed_ = !busy_ || reject == issue.isEmpty();
+                    busy_ = false;
+                }),"Expected a native settings check");
+                return;
+            }
+            verifyStorage(directory_,fixture({}));
+            require(!models_->ModelSettingsLoadError().isEmpty() && models_->ModelSettings().defaultId != "remote",
+                    "Unconfirmed save or retained definitions incorrectly reported as fully synchronized");
+            done_ = true;
+            return;
+        }
         if (phase_ == "locked") {
             if (models_->ModelSettingsLoadError().isEmpty()) return;
             require(models_->ModelSettings().defaultId.isEmpty() && !models_->ResolveModelProfile({},profile,error) &&
                     !error.isEmpty() && profile.id.isEmpty(), "Unavailable native default selected a local provider");
         } else if (!models_->ResolveModelProfile({},profile,error)) return;
-        if (phase_ == "seed") {
-            if (step_++ == 0) return seed();
-            check(fixture(original));
-            done_ = true;
-            return;
-        }
+        if (phase_ == "seed") return seed();
         if (project_.isEmpty()) {
             if (!projects_->ProjectsReady()) return;
             if (phase_ == "locked" || phase_ == "native") {
@@ -418,14 +482,18 @@ class ModelSettingsView final : public AgentApp::IAgentView {
             if (step == 2) return request("thread/resume","remote",remoteThread_);
             if (step == 3) return request("thread/start","local");
             if (step == 4) return request("thread/start","missing",{},true);
-            if (step == 5) {
-                save(fixture(rotated));
-                return request("turn/start",{},remoteThread_,true);
+            if (step == 5) return save(fixture(rotated));
+            if (step == 6) return request("turn/start",{},remoteThread_,true);
+            if (step == 7) return request("thread/queue/add",{},remoteThread_,true);
+            if (step == 8) return request("thread/resume","remote",remoteThread_,true);
+            if (step == 9) return request("thread/resume","local","fixture-local");
+            if (step == 10) {
+                busy_ = true;
+                return models_->ListModels("remote",[this](QJsonObject data,QString issue) {
+                    failed_ = issue.isEmpty() || !data.isEmpty() || issue.contains(rotated);
+                    busy_ = false;
+                });
             }
-            if (step == 6) return request("thread/queue/add",{},remoteThread_,true);
-            if (step == 7) return request("thread/resume","remote",remoteThread_,true);
-            if (step == 8) return request("thread/resume","local","fixture-local");
-            if (!inspectPicker()) return;
         } else if (phase_ == "rotated") {
             if (step == 1) return request("thread/resume","remote","fixture-remote");
             if (step == 2) return save(fixture(QString{}));
@@ -437,6 +505,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         } else {
             if (step == 1) return request("thread/start");
             if (step == 2) return request("thread/start","remote",{},phase_ == "conflict");
+            if (phase_ == "cleared" && !inspectPicker()) return;
         }
         done_ = true;
     }

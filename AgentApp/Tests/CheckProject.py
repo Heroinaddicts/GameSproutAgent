@@ -53,6 +53,7 @@ def serve():
     checking = stage in ("receipts", "receipts-cold")
     read_file = root / "peer-receipt.json"
     receipt = json.loads(read_file.read_bytes()) if stage == "receipts-cold" else None
+    checked_conflict = False
 
     def save_receipt(revision, position=None):
         nonlocal receipt
@@ -93,7 +94,8 @@ def serve():
                 assert removing and params["includeTurns"] is False, "Read mapped history outside removal preflight"
         if method == "project/delete":
             removing = False
-        if method.startswith("project/") or method in ("thread/read", "thread/readState/update",
+        if method.startswith("project/") or method in ("thread/read", "thread/readState/update", "thread/turns/list",
+                                                        "thread/items/read",
                                                         "thread/searchOccurrences", "thread/resume", "thread/delete",
                                                         "thread/archive", "thread/unarchive", "thread/start", "turn/start",
                                                         "thread/queue/add"):
@@ -269,6 +271,12 @@ def serve():
                      data=dict(reason="readStateConflict", readState=receipt)))
                 continue
             elif previous == "d":
+                save_receipt("d2", dict(type="threadStart"))
+                send(id=req["id"], error=dict(code=-32600, message="Synthetic incomplete conflict",
+                     data=dict(reason="readStateConflict", readState=dict(revision="d2", firstUnread={}))))
+                continue
+            elif previous == "d2":
+                assert checked_conflict
                 result = dict(readState=save_receipt("e"))
             else:
                 assert previous == "e"
@@ -286,15 +294,33 @@ def serve():
                                 for i in range(start, end)], nextCursor=str(end) if end < total else None)
         elif method == "thread/searchOccurrences":
             assert stage == "receipts" and params["threadId"] in ("returning", "unavailable")
-            assert params["searchTerm"] == "Needle" and params["limit"] == 20
+            assert params["searchTerm"] == "Needle term" and params["limit"] == 20
             result = dict(data=[], nextCursor=None)
             if params["threadId"] == "returning":
                 cursor = params.get("cursor")
                 assert cursor in (None, "second")
                 number = "2" if cursor else "1"
+                prefix = "🧭 " if cursor else ""
+                start = len(prefix.encode("utf-16-le")) // 2
                 result = dict(data=[dict(turnId="turn-" + number, itemId="item-" + number,
-                                         snippet="Needle " + number, snippetMatchRange=dict(start=0, end=6),
+                                         snippet=prefix + "Needle term " + number, snippetMatchRange=dict(start=start, end=start+11),
                                          turnCursor="turn-cursor-" + number)], nextCursor=None if cursor else "second")
+                if cursor:
+                    result["data"].append(dict(result["data"][0], snippetMatchRange=dict(start=1, end=2)))
+        elif method == "thread/turns/list" and checking:
+            number = params["cursor"][-1]
+            assert number in ("1", "2")
+            assert params == dict(threadId="returning", cursor="turn-cursor-" + number, limit=1,
+                                  sortDirection="desc", itemsView="notLoaded")
+            result = dict(data=[dict(id="turn-" + number, status="completed", items=[])], nextCursor="not-the-live-page")
+        elif method == "thread/items/read" and checking:
+            number = params["turnId"][-1]
+            assert number in ("1", "2")
+            assert params == dict(threadId="returning", turnId="turn-" + number, itemIds=["item-" + number])
+            message = (dict(type="agentMessage", id="item-2", text="🧭 **Needle** term 2") if number == "2"
+                       else dict(type="userMessage", id="item-1", content=[
+                           dict(type="text", text="Needle"), dict(type="text", text="term 1")]))
+            result = dict(data=[dict(turnId="turn-" + number, item=message, outputDeferred=False, completedAtMs=12)])
         elif method == "thread/read":
             key = params["threadId"]
             assert params.get("includeTurns") is False
@@ -317,6 +343,10 @@ def serve():
                 row = empty(key)
             result = dict(thread=row)
             if checking and key == "returning":
+                assert not receipt or receipt["revision"] != "d", "Redundant metadata read after typed conflict"
+                if receipt and receipt["revision"] == "d2":
+                    assert not checked_conflict
+                    checked_conflict = True
                 if not receipt:
                     send(method="thread/readState/changed", params=dict(threadId=key,
                          readState=save_receipt("a", dict(type="turn", turnId="seen"))))
@@ -515,7 +545,8 @@ def check(args, root, base):
                 if stage == "search-batches" and method == "thread/searchOccurrences"]
     assert searched == ["returning"] * 6 + [f"root-{i}" for i in range(1, 65)]
     actions = [(method, tid) for stage, method, tid, *_ in audit if stage.startswith("receipts")]
-    assert actions.count(("thread/readState/update", "returning")) == 4
+    assert actions.count(("thread/readState/update", "returning")) == 5
+    assert actions.count(("thread/turns/list", "returning")) == actions.count(("thread/items/read", "returning")) == 2
     assert actions.count(("thread/resume", "returning")) == 2
     assert sorted(tid for method, tid in actions if method == "thread/searchOccurrences") == [
         "returning", "returning", "unavailable"]

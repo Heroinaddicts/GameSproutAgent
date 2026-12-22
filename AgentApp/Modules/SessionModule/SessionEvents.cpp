@@ -7,6 +7,13 @@ void SessionModule::Thread::setStatus(const QJsonObject& native) {
     activeFlags = status == "active" ? native["activeFlags"].toArray() : QJsonArray{};
 }
 
+QJsonObject SessionModule::Thread::activityFlags() const {
+    return {{"waitingOnUserInput", activeFlags.contains("waitingOnUserInput")},
+            {"waitingOnApproval", activeFlags.contains("waitingOnApproval")},
+            {"autoReview", !reviews.isEmpty()}, {"strictReview", strictReview},
+            {"authRecovery", authRecovery}};
+}
+
 void SessionModule::FileChanges(const QString& thread, const QString& turn, const QString& item,
                                 const QJsonValue& changes, bool replace) {
     if (thread.isEmpty() || turn.isEmpty() || item.isEmpty()) return;
@@ -18,14 +25,18 @@ void SessionModule::FileChanges(const QString& thread, const QString& turn, cons
 }
 
 QJsonArray SessionModule::PendingRequests() const {
-    auto result = requests_;
-    for (qsizetype i = 0; i < result.size(); ++i) {
-        auto row = result.at(i).toObject();
-        if (row["method"] != "item/fileChange/requestApproval") continue;
+    QJsonArray result;
+    for (const auto& pending : requests_) {
+        auto row = pending.toObject();
         const auto scope = row["params"].toObject();
-        row["changes"] = patches_.value(scope["threadId"].toString())
-            .value({scope["turnId"].toString(), scope["itemId"].toString()});
-        result.replace(i, row);
+        const auto thread = scope["threadId"].toString();
+        // Keep outstanding replies across project switches, but never copy
+        // their text or file changes into the other project's snapshot.
+        if (!thread.isEmpty() && !threads_.contains(thread)) continue;
+        if (row["method"] == "item/fileChange/requestApproval")
+            row["changes"] = patches_.value(thread)
+                .value({scope["turnId"].toString(), scope["itemId"].toString()});
+        result.append(row);
     }
     return result;
 }
@@ -55,17 +66,21 @@ void SessionModule::Disconnected(const QString& message) {
     settingsDeadline_.stop();
     pendingSettings_ = {};
     live_.clear();
+    releases_.clear();
+    searchHits_.clear();
     acceptedSteers_.clear();
     patches_.clear();
     listingPending_ = true;
     renaming_.clear();
     deleting_.clear();
     discovering_.clear();
+    if (permission_.startsWith("profile:")) permission_ = QStringLiteral("read-only");
     if (permission_ == "danger-full-access") permission_ = QStringLiteral("workspace-write");
     cursor_.clear();
     requests_ = skills_ = {};
     for (auto& thread : threads_) {
         thread.activity.clear();
+        thread.clearReviews();
         thread.readState = thread.modelReroute = {};
         thread.readStamp = thread.readPending = 0;
         thread.reviewer.clear();
@@ -75,6 +90,7 @@ void SessionModule::Disconnected(const QString& message) {
         thread.status = "notLoaded";
         thread.activeFlags = {};
         thread.queued = {};
+        thread.queueFingerprint.clear();
         thread.queueReady = thread.queueLoading = false;
         thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
@@ -106,7 +122,10 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
         if (!stoppedTurns_.take(id).isUndefined()) SavePreferences();
         if (it->interrupting != turnId) it->interrupting.clear();
         it->activity.event("turn/started", {{"turn", turn}});
-        if (it->activeTurn != turnId) it->modelReroute = {};
+        if (it->activeTurn != turnId) {
+            it->modelReroute = {};
+            it->clearReviews();
+        }
         it->activeTurn = turnId;
         it->status = "active";
         for (const auto& entry : turn["items"].toArray()) {
@@ -125,6 +144,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
         }
         if (it->activeTurn.isEmpty() || it->activeTurn == turnId) {
             it->activeTurn.clear();
+            it->clearReviews();
             it->interrupting.clear();
             if (it->status != "systemError") it->status = "idle";
             it->activeFlags = {};
@@ -146,10 +166,25 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
     }
     if (!adapter_->Ready()) return;
     if (method == "client/mcpStatus") return Notify();
+    if (!releases_.isEmpty()) {
+        const auto cancel = [this](const QString& id) {
+            if (auto check = releases_.value(id); check && check->phase != ReleaseCheck::Unsubscribe)
+                releases_.remove(id);
+        };
+        cancel(params["threadId"].toString());
+        if (method == "thread/started") {
+            const auto native = params["thread"].toObject();
+            cancel(native["id"].toString());
+            cancel(native["parentThreadId"].toString());
+        }
+    }
     if (!requestId.isUndefined()) {
         for (const auto& pending : std::as_const(requests_))
             if (pending.toObject()["id"] == requestId) return;
-        requests_.append(QJsonObject{{"id", requestId}, {"method", method}, {"params", params}});
+        QJsonObject row{{"id", requestId}, {"method", method}, {"params", params}};
+        if (method == "item/tool/requestUserInput" && params["isBlocking"].isBool())
+            row["isBlocking"] = params["isBlocking"];
+        requests_.append(row);
         return Notify();
     }
     if (method == "skills/changed") return ListSkills(true);
@@ -173,6 +208,8 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         const auto previous = live_.contains(id) ? live_.value(id).project
             : threads_.contains(id) ? project_.id : QString{};
         if (previous != assigned) live_.remove(id);
+        if (customAccess_.contains(id) && (assigned.isEmpty() || (!previous.isEmpty() && previous != assigned)))
+            RememberPermission(id, QStringLiteral("read-only"));
         if (fullAccess_.contains(id) && (assigned.isEmpty() || (!previous.isEmpty() && previous != assigned))) {
             fullAccess_.remove(id);
             SavePreferences();
@@ -245,6 +282,23 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         if (method == "item/fileChange/patchUpdated" || method == "item/started") Notify();
         return;
     }
+    // Review and authentication notices can contain prompts, credentials
+    // or provider diagnostics. Keep only scoped state, never their bodies.
+    if (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed"
+        || method == "autoApprovalReview/strictReviewRequired"
+        || method == "modelProvider/authRecoveryStarted" || method == "modelProvider/authRecoveryCompleted") {
+        if (it->activeTurn.isEmpty() || params["turnId"] != it->activeTurn) return;
+        if (method == "autoApprovalReview/strictReviewRequired") it->strictReview = true;
+        else if (method == "modelProvider/authRecoveryStarted") it->authRecovery = true;
+        else if (method == "modelProvider/authRecoveryCompleted") it->authRecovery = false;
+        else {
+            const auto review = params["reviewId"].toString();
+            if (review.isEmpty()) return;
+            if (method == "item/autoApprovalReview/started") it->reviews.insert(review);
+            else it->reviews.remove(review);
+        }
+        return Notify();
+    }
     if (method == "model/rerouted") {
         if (it->activeTurn.isEmpty() || params["turnId"] != it->activeTurn
             || params["fromModel"].toString().isEmpty() || params["toModel"].toString().isEmpty()
@@ -266,6 +320,7 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->interrupting.clear();
         it->fresh = false;
         it->modelReroute = {};
+        it->clearReviews();
         it->reviewer.clear();
         it->direct = false;
         it->posting = false;

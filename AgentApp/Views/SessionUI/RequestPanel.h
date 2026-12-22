@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QWidget>
+#include "PressBinding.h"
 
 class ISessionModule;
 class QDialog;
@@ -15,6 +16,7 @@ class RequestPanel final : public QWidget {
 public:
     explicit RequestPanel(ISessionModule& sessions);
     void display(const QJsonObject& state);
+    void recheck();
 private:
     void decide(bool accept);
     void ask();
@@ -23,6 +25,7 @@ private:
     void reply(const QJsonObject& result, const QString& error = {});
 
     ISessionModule& sessions_;
+    PressBinding press_{this};
     QJsonObject shown_;
     QString project_, thread_;
     QLabel* title_;

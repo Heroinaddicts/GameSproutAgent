@@ -1,4 +1,5 @@
 #include "SessionModule.h"
+#include "../Shared/NativePermissions.h"
 
 #include <utility>
 
@@ -82,9 +83,11 @@ void SessionModule::SearchBody(const std::shared_ptr<HistoryRequest>& op) {
     if (op->candidates.isEmpty() || op->pages >= 64 || op->rows.size() >= 100) {
         if (!CheckRoot()) return FinishHistory(op, {}, changed);
         for (const auto& value : std::as_const(op->rows)) {
-            const auto id = value.toObject()["id"].toString();
+            const auto hit = value.toObject();
+            const auto id = hit["id"].toString();
             if (!threads_.value(id).projectRoot || archived_.contains(id) || removed_.contains(id))
                 return FinishHistory(op, {}, changed);
+            searchHits_.insert(hit["hitId"].toString(), hit);
         }
         QJsonObject page{{"data", op->rows}, {"partial", op->partial || !op->candidates.isEmpty()},
                          {"nextCursor", QJsonValue::Null}};
@@ -132,13 +135,18 @@ void SessionModule::SearchBody(const std::shared_ptr<HistoryRequest>& op) {
             for (const auto& value : data) {
                 const auto match = value.toObject();
                 const auto snippet = match["snippet"].toString();
-                if (snippet.isEmpty() || match["turnId"].toString().isEmpty() || match["itemId"].toString().isEmpty()
+                const auto range = match["snippetMatchRange"].toObject();
+                const int start = range["start"].toInt(-1), end = range["end"].toInt(-1);
+                if (start < 0 || end <= start || end > snippet.size() || snippet.at(start).isLowSurrogate()
+                    || snippet.at(end - 1).isHighSurrogate() || match["turnCursor"].toString().isEmpty()
+                    || match["turnId"].toString().isEmpty() || match["itemId"].toString().isEmpty()
                     || (match.contains("threadId") && match["threadId"] != id)) {
                     op->partial = true;
                     continue;
                 }
-                if (snippet.size() > 512) op->partial = true;
-                op->rows.append(QJsonObject{{"id", id}, {"title", it->title(id)}, {"snippet", snippet.left(512)},
+                op->rows.append(QJsonObject{{"id", id}, {"title", it->title(id)}, {"snippet", snippet},
+                                            {"hitId", QString::number(++nextToken_)}, {"turnCursor", match["turnCursor"]},
+                                            {"snippetMatchRange", QJsonObject{{"start", start}, {"end", end}}},
                                             {"turnId", match["turnId"]}, {"itemId", match["itemId"]}});
             }
             const auto cursor = result["nextCursor"];
@@ -217,8 +225,8 @@ void SessionModule::ApplyHistory(const std::shared_ptr<HistoryRequest>& op) {
         params["_profileId"] = profile;
         params["cwd"] = project_.path;
         params["excludeTurns"] = true;
-        params["sandbox"] = "read-only";
-        params["approvalPolicy"] = "on-request";
+        if (!NativePermissions::apply(params, QStringLiteral("read-only")))
+            return FinishHistory(op, {}, QStringLiteral("无法确认分支的只读权限。"));
     } else return FinishHistory(op, {}, QStringLiteral("未知会话操作。"));
     Request(method, params, [this, op](const QJsonObject& result, const QString& error) {
         if (!HistoryCurrent(op)) return;

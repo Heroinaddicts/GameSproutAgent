@@ -1,6 +1,8 @@
 """Exercise the actual Release launcher in a disposable installation, without opening a user profile."""
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -36,8 +38,11 @@ def sha(path):
 
 
 def check(args):
-    if args.alternate and not (args.alternate / "manifest.json").is_file():
-        raise FileNotFoundError(f"AGENTAPP_TEST_CODEX_ALTERNATE lacks manifest.json at {args.alternate}")
+    if not __debug__:
+        raise RuntimeError("Release checks require Python assertions")
+    if args.alternate is not None:
+        if not args.alternate.is_absolute() or not (args.alternate / "manifest.json").is_file():
+            raise ValueError("AGENTAPP_TEST_CODEX_ALTERNATE requires an absolute runtime folder with manifest.json")
     if args.bundle and not args.app.is_file():
         raise FileNotFoundError(f"AGENTAPP_TEST_MAC_BUNDLE lacks the production host at {args.app}")
     if args.bundle:
@@ -172,13 +177,18 @@ def check(args):
         deployment("same build, different manifest")
         verify("different manifest",False)
         manifest.write_bytes(original)
-        if args.alternate:
+        if args.alternate is not None:
             other = args.alternate.resolve(strict=True)
-            foreign = json.loads((other / "manifest.json").read_bytes())
-            assert foreign["source_sha"] == evidence["source_sha"] and foreign["files"] != evidence["files"]
+            assert not other.samefile(package), "Alternate runtime must be independent of the installed one"
+            foreign_bytes = (other / "manifest.json").read_bytes()
+            foreign = json.loads(foreign_bytes)
+            assert foreign["source_sha"] == evidence["source_sha"], "Runtime commits differ"
+            assert foreign["files"].keys() == evidence["files"].keys() and foreign["files"] != evidence["files"], (
+                "A differently serialized manifest or an identical copy is not a second build")
             runtime.rename(held)
             shutil.copytree(other,runtime,symlinks=True)
             deployment("independent same-commit package")
+            assert manifest.read_bytes() == foreign_bytes
             verify("independent same-commit package",False)
             shutil.rmtree(runtime)
             held.rename(runtime)
@@ -187,6 +197,9 @@ def check(args):
         assert {name:sha(runtime/name) for name in evidence["files"]} == evidence["files"]
         if args.bundle:
             subprocess.run(["/usr/bin/codesign","--verify","--deep","--strict",moved],check=True)
+        if args.alternate is not None:
+            return dict(original=hashlib.sha256(original).hexdigest(), rejected=hashlib.sha256(foreign_bytes).hexdigest(),
+                        source=evidence["source_sha"])
 
 
 def check_rea(resources, scratch):
@@ -309,8 +322,19 @@ def check_bundle(bundle):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app",type=Path,required=True)
-    parser.add_argument("--alternate",type=Path,help="Second complete Release runtime from the same commit")
+    parser.add_argument("--alternate", type=Path, required=os.name == "nt",
+                        help="AGENTAPP_TEST_CODEX_ALTERNATE: second complete Release runtime from the same commit")
     parser.add_argument("--bundle",action="store_true",help="Check and move the entire distribution .app")
     parser.add_argument("--arch")
     parser.add_argument("--git")
-    check(parser.parse_args())
+    args = parser.parse_args()
+    # CTest truncates successful JUnit output. Put the result first only after
+    # the host has rejected the second package and accepted the restored one.
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            receipt = check(args)
+        if receipt:
+            print(json.dumps(receipt, sort_keys=True))
+    finally:
+        print(output.getvalue(), end="")

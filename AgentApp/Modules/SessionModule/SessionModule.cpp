@@ -13,8 +13,16 @@
 
 namespace {
 using NativePermissions::validPermission;
-using NativePermissions::approval;
-using NativePermissions::sandbox;
+using NativePermissions::isCustom;
+
+bool needsGrant(const QString& permission) {
+    return permission == "danger-full-access" || isCustom(permission);
+}
+
+QString policyDigest(const QJsonObject& sandbox) {
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(sandbox).toJson(QJsonDocument::Compact),
+                                                        QCryptographicHash::Sha256).toHex());
+}
 using NativePermissions::nativePermission;
 using NativeProvider::modelStamp;
 
@@ -36,6 +44,17 @@ bool validPreferences(const QJsonObject& data, const QSet<QString>& restricted) 
     if (!data["selected"].isObject()) return false;
     for (const auto& id : data["selected"].toObject())
         if (id.toString().isEmpty()) return false;
+    const auto custom = data["customAccess"].toObject();
+    if (data.contains("customAccess") && custom.isEmpty()) return false;
+    for (auto it = custom.constBegin(); it != custom.constEnd(); ++it) {
+        const auto grant = it.value().toObject();
+        if (it.key().isEmpty() || restricted.contains(it.key()) || data["fullAccess"].toObject().contains(it.key())
+            || !isCustom(grant["permission"].toString())) return false;
+        for (const auto key : {"binding", "policy"}) {
+            const auto digest = grant[key].toString().toLatin1();
+            if (digest.size() != 64 || QByteArray::fromHex(digest).toHex() != digest) return false;
+        }
+    }
     if (!data.contains("fullAccess")) return true;
     const auto grants = data["fullAccess"].toObject();
     if (grants.isEmpty()) return false;
@@ -95,6 +114,7 @@ bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
     if (preferencesReadable_) {
         selected_ = data["selected"].toObject();
         fullAccess_ = data["fullAccess"].toObject();
+        customAccess_ = data["customAccess"].toObject();
         stoppedTurns_ = data["stoppedTurns"].toObject();
     }
     else {
@@ -123,8 +143,12 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     connectionSubscription_ = modelSubscription_ = projectSubscription_ = 0;
     listeners_.clear();
     history_.reset();
+    nextSearch_.reset();
+    searchHits_.clear();
     steering_.clear();
     queueChanges_.clear();
+    releases_.clear();
+    recoveryEvidence_.clear();
     acceptedSteers_.clear();
     recoveries_ = {};
     recoveryWarning_.clear();
@@ -145,6 +169,7 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     order_.clear();
     selected_ = {};
     fullAccess_ = {};
+    customAccess_ = {};
     stoppedTurns_ = {};
     loadedRecoveries_.clear();
     invalidRecoveries_.clear();
@@ -201,9 +226,11 @@ bool SessionModule::PermissionConfirmed() const {
     const auto live = live_.constFind(current_);
     return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && project_.id == projects_->ActiveProjectId()
         && !opening_ && !PermissionChanging() && resumed_ && it != threads_.cend()
-        && live != live_.cend() && live->project == project_.id && live->provider == it->provider
+        && live != live_.cend() && live->subscribed && live->project == project_.id && live->provider == it->provider
         && live->permission == permission_ && live->stamp == modelStamp_ && live->model == model_
         && (permission_ != "danger-full-access" || (it->projectRoot && fullAccess_.contains(current_)))
+        && (!isCustom(permission_) || (it->projectRoot
+            && customAccess_.value(current_).toObject()["permission"] == permission_))
         && it->direct && !it->child && !deleting_.contains(current_);
 }
 
@@ -235,7 +262,8 @@ bool SessionModule::CanSteer() const {
 
 bool SessionModule::IdleForSettings() const {
     const auto it = threads_.constFind(current_);
-    return CanInput() && !it->busy() && it->queueReady && it->queued.isEmpty() && !recoveries_.contains(current_);
+    return CanInput() && !it->busy() && it->queueReady && it->queued.isEmpty()
+        && !recoveries_.contains(current_) && !invalidRecoveries_.contains(current_);
 }
 
 bool SessionModule::CanRemoveQueued() const {
@@ -259,7 +287,7 @@ QJsonObject SessionModule::Snapshot() const {
         const auto it = threads_.constFind(id);
         if (it == threads_.cend()) continue;
         const bool manage = CanManage(id);
-        rows.append(QJsonObject{{"id", id}, {"title", it->title(id)}, {"parentThreadId", it->parent},
+        QJsonObject row{{"id", id}, {"title", it->title(id)}, {"parentThreadId", it->parent},
                                 {"status", it->status}, {"activeFlags", it->activeFlags}, {"isSubAgent", it->child},
                                 {"activities", it->activity.rows()}, {"progress", it->activity.progress()},
                                 {"readRevision", it->readState.value("revision").toString()},
@@ -271,7 +299,10 @@ QJsonObject SessionModule::Snapshot() const {
                                 {"canCompact", CanHistory("compact", id, blocked)},
                                 {"operationPending", renaming_.contains(id) || deleting_.contains(id)
                                     || (history_ && history_->value == id)},
-                                {"canAcceptDirectInput", it->direct && !it->child}});
+                                {"canAcceptDirectInput", it->direct && !it->child}};
+        const auto flags = it->activityFlags();
+        for (auto key = flags.begin(); key != flags.end(); ++key) row.insert(key.key(), key.value());
+        rows.append(row);
     }
     const auto thread = threads_.value(current_);
     const bool ready = adapter_ && adapter_->Ready();
@@ -295,12 +326,13 @@ QJsonObject SessionModule::Snapshot() const {
         error = QStringLiteral("本会话的输入恢复记录损坏，已保留原件，暂停本会话的发送和引导。") + error;
     else if (recoveries_.contains(current_) && RecoveryFor(current_).isEmpty())
         error = QStringLiteral("未确认输入与当前项目归属不符，已保留原件，未启用发送。") + error;
-    return {{"ready", ready}, {"error", error}, {"projectId", project_.id}, {"threadId", current_},
+    QJsonObject result{{"ready", ready}, {"error", error}, {"projectId", project_.id}, {"threadId", current_},
             {"rootUnavailable", rootUnavailable_}, {"skillWarning", skillWarning_},
             {"canSearch", CanHistory("search", {}, blocked)}, {"canListArchived", CanHistory("archived", {}, blocked)},
             {"canRemoveProject", removable}, {"creatingThread", CreatingThread()},
             {"profileId", profile_}, {"permission", permission_}, {"threads", rows},
             {"permissionConfirmed", PermissionConfirmed()},
+            {"effectiveSandbox", PermissionConfirmed() ? thread.effectiveSandbox : QJsonObject{}},
             {"permissionChanging", PermissionChanging()},
             {"permissionPending", restoringSelection || opening_ || PermissionChanging()},
             {"messages", transcript_.rows()}, {"busy", thread.busy()}, {"activeTurnId", thread.activeTurn},
@@ -309,13 +341,17 @@ QJsonObject SessionModule::Snapshot() const {
             {"modelReroute", thread.modelReroute.value("turnId") == (thread.busy() ? thread.activeTurn : thread.lastFinished)
                                 ? thread.modelReroute : QJsonObject{}},
             {"canSteerNow", CanSteerNow()}, {"canSteer", CanSteer()}, {"queueReady", thread.queueReady},
+            {"queueFingerprint", thread.queueReady ? thread.queueFingerprint : QString{}},
             {"queued", QueueRows(thread)}, {"planMode", planMode_},
             {"steerRecovery", SteerRecovery()}, {"steerConfirming", SteerConfirming()},
             {"mcpStatus", adapter_ ? adapter_->McpStatus(current_) : QJsonObject{}},
             {"canRemoveQueued", CanRemoveQueued()}, {"canStartQueued", CanStartQueued()},
             {"canChangeSettings", IdleForSettings()},
             {"hasMore", !paging_ && !cursor_.isEmpty()}, {"requests", PendingRequests()}, {"skills", skills_},
-            {"usage", thread.usage}};
+            {"usage", thread.usage}, {"recoveryIssue", RecoveryIssue()}};
+    const auto flags = thread.activityFlags();
+    for (auto key = flags.begin(); key != flags.end(); ++key) result.insert(key.key(), key.value());
+    return result;
 }
 
 bool SessionModule::VerifyProject(QString& error) const {
@@ -329,6 +365,12 @@ bool SessionModule::CheckRoot() {
     QString error;
     if (!VerifyProject(error)) {
         Fail(error.isEmpty() ? QStringLiteral("请核对当前项目目录。") : error);
+        return false;
+    }
+    if (resumed_ && isCustom(permission_)
+        && customAccess_.value(current_).toObject()["binding"] != AccessBinding(current_, threads_.value(current_).provider, model_)) {
+        resumed_ = false;
+        Fail(QStringLiteral("自定义权限的项目或模型已变化，请重新核对。"));
         return false;
     }
     if (resumed_ && permission_ == "danger-full-access"
@@ -360,14 +402,22 @@ QString SessionModule::AccessBinding(const QString& id, const QString& provider,
 
 bool SessionModule::RememberPermission(const QString& id, const QString& permission, const QString& grant) {
     const bool restrict = permission == "read-only";
-    if (permission == "danger-full-access" && grant.isEmpty()) return false;
-    if (readOnly_.contains(id) == restrict && fullAccess_.value(id).toString() == grant) return true;
+    if (needsGrant(permission) && grant.isEmpty()) return false;
+    if (isCustom(permission)) {
+        const auto policy = threads_.value(id).effectiveSandbox;
+        if (policy.isEmpty()) return false;
+        const QJsonObject entry{{"permission", permission}, {"binding", grant}, {"policy", policyDigest(policy)}};
+        if (customAccess_.value(id) == entry) return true;
+        customAccess_.insert(id, entry);
+    } else if (customAccess_.take(id).isUndefined() && readOnly_.contains(id) == restrict
+               && fullAccess_.value(id).toString() == grant) return true;
     if (restrict) readOnly_.insert(id);
     else readOnly_.remove(id);
     if (fullAccess_.value(id).toString() != grant) stoppedTurns_.remove(id);
-    if (!grant.isEmpty()) fullAccess_.insert(id, grant);
+    if (permission == "danger-full-access") fullAccess_.insert(id, grant);
     else fullAccess_.remove(id);
     if (SavePreferences()) return true;
+    customAccess_.remove(id);
     fullAccess_.remove(id);
     readOnly_.insert(id);
     return false;
@@ -387,6 +437,9 @@ bool SessionModule::SavePreferences() {
     QJsonObject data{{"selected", selected_},
         {"readOnly", QJsonArray::fromStringList(readOnly_.values())},
         {"namedEmpty", QJsonArray::fromStringList(namedEmpty_.values())}};
+    for (const auto& id : customAccess_.keys())
+        if (removed_.contains(id)) customAccess_.remove(id);
+    if (!customAccess_.isEmpty()) data["customAccess"] = customAccess_;
     if (!fullAccess_.isEmpty()) data["fullAccess"] = fullAccess_;
     for (const auto& id : stoppedTurns_.keys())
         if (!fullAccess_.contains(id) || stoppedTurns_.value(id).toString().isEmpty()) stoppedTurns_.remove(id);
@@ -421,7 +474,7 @@ void SessionModule::ModelChanged() {
             && model.model != model_ && IdleForSettings() && CheckRoot()) {
             // The old full-access grant is bound to the old model. Revoke
             // and observe read-only before changing the native model.
-            const auto access = permission_ == "danger-full-access" ? QStringLiteral("read-only") : permission_;
+            const auto access = needsGrant(permission_) ? QStringLiteral("read-only") : permission_;
             return ChangeSettings(access, planMode_, false, model.model);
         }
         resumed_ = false;
@@ -431,6 +484,7 @@ void SessionModule::ModelChanged() {
 }
 
 void SessionModule::ClearView(const QString& threadId) {
+    if (threadId != current_) ConsiderRelease();
     ++view_;
     current_ = threadId;
     profile_.clear();
@@ -499,6 +553,13 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
     if (!create) {
         const auto thread = threads_.value(current_);
         const auto live = live_.constFind(current_);
+        if (customAccess_.contains(current_)) {
+            const auto grant = customAccess_.value(current_).toObject();
+            if (!thread.projectRoot || grant["binding"] != AccessBinding(current_, thread.provider, model.model)) {
+                permission_ = QStringLiteral("read-only");
+                RememberPermission(current_, permission_);
+            } else permission_ = grant["permission"].toString();
+        }
         if (fullAccess_.contains(current_)) {
             const auto key = AccessBinding(current_, thread.provider, model.model);
             if (key.isEmpty() || !thread.projectRoot || fullAccess_.value(current_) != key) {
@@ -518,6 +579,12 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
                 || !sameRoot(live->root, project_.path))
                 return OpenFailure(QStringLiteral("当前线程的模型服务已变更，请重新连接核对。"), false);
             model_ = live->model;
+            if (!live->subscribed && stage == OpenStage::Initial) {
+                if (thread.busy()) return OpenFailure(QStringLiteral("原生会话正忙，未自动恢复输入。"), false);
+                checkingQueue_ = true;
+                ReadQueue(current_);
+                return Notify();
+            }
             if (live->stamp != modelStamp_) {
                 if (stage == OpenStage::Initial && !thread.busy()) {
                     checkingQueue_ = true;
@@ -527,27 +594,29 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
                 if (thread.busy() || thread.posting || !thread.queueReady || !thread.queued.isEmpty()
                     || !thread.direct || recoveries_.contains(current_) || stage != OpenStage::QueueChecked)
                     return OpenFailure(QStringLiteral("请先核对待发消息和会话状态，再更换模型。"), false);
+                if (!live->subscribed) return ReattachForSettings();
                 resumed_ = true;
                 permission_ = live->permission;
-                const auto access = permission_ == "danger-full-access" ? QStringLiteral("read-only") : permission_;
+                const auto access = needsGrant(permission_) ? QStringLiteral("read-only") : permission_;
                 return ChangeSettings(access, live->plan, false, model.model);
             }
             if (live->permission == "read-only") permission_ = live->permission;
             if (live->permission != permission_) {
                 // The native idle hook can start queued work *inside* resume.
                 // Restrict the attached thread before issuing that request.
-                if (reconciled || permission_ == "danger-full-access" || thread.busy()
+                if (reconciled || needsGrant(permission_) || thread.busy()
                     || !thread.queued.isEmpty() || thread.posting)
                     return OpenFailure(QStringLiteral("未能确认原生会话的权限。"), false);
+                if (!live->subscribed) return ReattachForSettings();
                 return ChangeSettings(permission_, live->plan, true);
             }
-            if (thread.fresh) {
+            if (thread.fresh && live->subscribed) {
                 model_ = model.model;
                 planMode_ = live->plan;
                 effort_ = live->effort;
                 return Opened(false);
             }
-        } else if (stage == OpenStage::Initial && (thread.status != "notLoaded" || thread.direct || fullAccess_.contains(current_))) {
+        } else if (stage == OpenStage::Initial && (thread.status != "notLoaded" || thread.direct || fullAccess_.contains(current_) || isCustom(permission_))) {
             // thread/read has no effective sandbox. A loaded thread without
             // a verified subscription must not drain an unknown queue.
             checkingQueue_ = true;
@@ -555,12 +624,13 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
             return Notify();
         }
     }
-    const bool full = permission_ == "danger-full-access";
+    const bool full = needsGrant(permission_);
     const auto directory = full ? directoryIdentity(project_.path) : QString{};
     if (full && (!preferencesReadable_ || directory.isEmpty()))
         return OpenFailure(QStringLiteral("无法核对授权目录或偏好，未启用完全访问。"), create);
-    QJsonObject params{{"_projectId", project_.id}, {"_profileId", requestedProfile}, {"cwd", project_.path},
-                       {"sandbox", permission_}, {"approvalPolicy", approval(permission_)}};
+    QJsonObject params{{"_projectId", project_.id}, {"_profileId", requestedProfile}, {"cwd", project_.path}};
+    if (!NativePermissions::apply(params, permission_))
+        return OpenFailure(QStringLiteral("权限配置无效。"), create);
     if (create) {
         params["historyMode"] = "paginated";
         params["projectId"] = project_.id;
@@ -571,9 +641,25 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
                                                                 {"itemsView", "notLoaded"}};
     }
     Request(create ? "thread/start" : "thread/resume", params,
-        [this, view, create, reconciled, full, directory, requested = permission_](const QJsonObject& result, QString error) {
+        [this, view, create, reconciled, full, directory, requested = permission_, owner = current_,
+         grant = customAccess_.value(current_), requestedModel = model.model](const QJsonObject& result, QString error) {
             if (view != view_) return;
             opening_ = false;
+            // A complete native catalog can revoke a named grant before
+            // resume returns any thread data. Never infer revocation from
+            // an RPC failure or resume automatically under another policy.
+            if (!create && !error.isEmpty() && isCustom(requested) && requested == permission_
+                && result["reason"] == "permissionProfileUnavailable" && result["permissionId"] == requested.mid(8)
+                && owner == current_ && adapter_->Ready() && grant == customAccess_.value(owner)
+                && grant.toObject()["permission"] == requested && threads_.value(owner).projectRoot) {
+                QString reason;
+                if (VerifyProject(reason) && grant.toObject()["binding"] ==
+                    AccessBinding(owner, threads_.value(owner).provider, requestedModel)) {
+                    error = RememberPermission(owner, QStringLiteral("read-only"))
+                        ? QStringLiteral("原生权限配置已删除或停用。请重新打开此会话，按只读核对后再选择权限。")
+                        : QStringLiteral("原生权限配置已失效，未能保存只读偏好。请检查本地数据目录。");
+                }
+            }
             const auto native = result["thread"].toObject();
             const auto id = native["id"].toString();
             if (error.isEmpty() && (id.isEmpty() || (!create && id != current_) || !UpdateThread(native)
@@ -581,11 +667,16 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
                 error = QStringLiteral("内核返回的会话身份或目录不匹配。");
             if (error.isEmpty() && full && (requested != permission_ || !threads_.value(id).projectRoot
                 || !threads_.value(id).direct || !CheckRoot() || directory != directoryIdentity(project_.path)))
-                error = QStringLiteral("内核未确认当前项目的完全访问权限，未启用输入。");
+                error = QStringLiteral("内核未确认当前项目的权限，未启用输入。");
             const bool restrict = result["_needsPermissionUpdate"].toBool();
             if (error.isEmpty() && !restrict && NativePermissions::effectivePermission(result, project_.path) != requested)
                 error = QStringLiteral("原生审批人或执行权限未获确认。");
-            if (restrict && (create || reconciled || permission_ == "danger-full-access" || threads_.value(id).busy()))
+            if (!create && isCustom(requested) && id == current_ && result["sandbox"].isObject()
+                && customAccess_.value(id).toObject()["policy"] != policyDigest(result["sandbox"].toObject())) {
+                RememberPermission(id, QStringLiteral("read-only"));
+                error = QStringLiteral("自定义权限的实际范围已变化，请重新打开会话后核对授权。");
+            }
+            if (restrict && (create || reconciled || needsGrant(permission_) || threads_.value(id).busy()))
                 error = QStringLiteral("内核未确认会话权限，请重新连接。");
             if (!error.isEmpty()) {
                 if (!create) live_.remove(current_);
@@ -593,6 +684,7 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
             }
             current_ = id;
             threads_[id].reviewer = reviewer(result);
+            threads_[id].effectiveSandbox = result["sandbox"].toObject();
             model_ = result["model"].toString();
             effort_ = result["reasoningEffort"].isString() ? result["reasoningEffort"] : QJsonValue::Null;
             planMode_ = result["collaborationMode"].toObject()["mode"] == "plan";
@@ -605,7 +697,7 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
 
 void SessionModule::OpenFailure(const QString& reason, bool create) {
     opening_ = resumed_ = checkingQueue_ = false;
-    if (permission_ == "danger-full-access") permission_ = QStringLiteral("workspace-write");
+    if (needsGrant(permission_)) permission_ = QStringLiteral("read-only");
     if (!create) {
         if (auto it = threads_.find(current_); it != threads_.end()) it->reviewer.clear();
         const auto thread = threads_.value(current_);
@@ -625,12 +717,13 @@ void SessionModule::Opened(bool create, const QJsonObject& initialPage) {
     QString failure;
     resumed_ = NativeProvider::Resolve(*settings_, profile_, selected, failure) && modelStamp(selected) == modelStamp_;
     if (!resumed_) error_ = QStringLiteral("当前会话的模型配置已更改，请重新连接核对。");
-    else if (permission_ == "danger-full-access") {
+    else if (needsGrant(permission_)) {
         const auto grant = AccessBinding(id, thread.provider, model_);
-        if (grant.isEmpty() || !thread.projectRoot || (!create && fullAccess_.value(id) != grant)
+        if (grant.isEmpty() || !thread.projectRoot || (!create && (isCustom(permission_)
+            ? customAccess_.value(id).toObject()["binding"] : fullAccess_.value(id)) != grant)
             || !RememberPermission(id, permission_, grant)) {
             resumed_ = false;
-            error_ = QStringLiteral("无法确认或保存本会话的完全访问授权，未启用输入。");
+            error_ = QStringLiteral("无法确认或保存本会话的权限授权，未启用输入。");
         }
     } else RememberPermission(id, permission_);
     SaveSelection();
@@ -660,7 +753,7 @@ void SessionModule::SetPlanMode(bool enabled) {
 void SessionModule::ChangeSettings(const QString& permission, bool plan, bool reconcile, const QString& model) {
     const auto id = current_;
     const bool setAccess = reconcile || permission != permission_;
-    const bool grant = setAccess && permission == "danger-full-access";
+    const bool grant = setAccess && needsGrant(permission);
     const auto binding = grant ? AccessBinding(id, threads_.value(id).provider, model_) : QString{};
     const auto directory = directoryIdentity(project_.path);
     if (directory.isEmpty()) {
@@ -668,15 +761,14 @@ void SessionModule::ChangeSettings(const QString& permission, bool plan, bool re
         return Fail(QStringLiteral("无法确认设置所对应的项目目录。"));
     }
     if (grant && (binding.isEmpty() || !threads_.value(id).projectRoot))
-        return Fail(QStringLiteral("无法确认当前项目和线程身份，未申请完全访问。"));
+        return Fail(QStringLiteral("无法确认当前项目和线程身份，未申请新权限。"));
     QJsonObject params{{"threadId", id}};
     if (setAccess) {
-        params["sandboxPolicy"] = sandbox(permission);
-        params["approvalPolicy"] = approval(permission);
+        if (!NativePermissions::apply(params, permission, true)) return Fail(QStringLiteral("权限配置无效。"));
         // Withdraw the stored grant before contacting the kernel. A lost
         // reply or rejected downgrade must never restore it on restart.
-        if (!grant && (permission == "read-only" || fullAccess_.contains(id))
-            && !RememberPermission(id, permission) && preferencesReadable_) {
+        if ((fullAccess_.contains(id) || customAccess_.contains(id) || permission == "read-only" || isCustom(permission))
+            && !RememberPermission(id, grant ? QStringLiteral("read-only") : permission) && preferencesReadable_) {
             resumed_ = opening_ = false;
             return Fail(QStringLiteral("撤销会话授权时保存偏好失败，请检查数据目录后重试。"));
         }
@@ -799,6 +891,7 @@ void SessionModule::ConfirmSettings() {
     if (auto it = threads_.find(current_); it != threads_.end()) {
         it->posting = false;
         it->reviewer = reviewer(observed);
+        it->effectiveSandbox = observed["sandboxPolicy"].toObject();
     }
     auto fail = [this, reconcile, modeChange = request.contains("mode")] {
         live_.remove(current_);
@@ -820,6 +913,9 @@ void SessionModule::ConfirmSettings() {
         || !NativeProvider::Resolve(*settings_, profile_, selected, error)
         || NativeProvider::serviceStamp(selected) != serviceStamp_
         || selected.model != (target.isEmpty() ? model_ : target)) return fail();
+    if (binding.isEmpty() && isCustom(access)
+        && customAccess_.value(current_).toObject()["policy"] != policyDigest(observed["sandboxPolicy"].toObject()))
+        return fail();
     if (!binding.isEmpty() && (!resumed_ || !thread.direct || thread.busy() || !thread.queueReady
         || !thread.queued.isEmpty() || binding != AccessBinding(current_, thread.provider, model_)
         || !RememberPermission(current_, access, binding))) return fail();
@@ -854,14 +950,26 @@ void SessionModule::SettingsUpdated(const QString& id, const QJsonObject& settin
     if (id != current_ && owner == live_.cend()) return;
     const auto root = id == current_ ? project_.path : owner->root;
     const auto actual = nativePermission(settings, root);
-    if (auto thread = threads_.find(id); thread != threads_.end())
+    if (auto thread = threads_.find(id); thread != threads_.end()) {
         thread->reviewer = reviewer(settings);
+        thread->effectiveSandbox = settings["sandboxPolicy"].toObject();
+    }
+    const auto grant = customAccess_.value(id).toObject();
+    const bool unexpected = (isCustom(actual) || !grant.isEmpty()) && (grant.value("permission") != actual
+        || grant.value("policy") != policyDigest(settings["sandboxPolicy"].toObject()));
     if (fullAccess_.contains(id) && actual != "danger-full-access")
         RememberPermission(id, actual == "workspace-write" ? actual : QStringLiteral("read-only"));
     if (const auto op = steering_.value(id); op && op->permission != actual) op->cancelled = true;
     if (id == current_ && !pendingSettings_.isEmpty()) {
         pendingSettings_["observed"] = settings;
         return ConfirmSettings();
+    }
+    if (unexpected) {
+        if (!grant.isEmpty()) RememberPermission(id, QStringLiteral("read-only"));
+        live_.remove(id);
+        if (id != current_ || !resumed_) return;
+        resumed_ = false;
+        return Fail(QStringLiteral("原生权限配置或实际范围已变化，请重新确认。"));
     }
     auto live = live_.find(id);
     if (live != live_.end()) {

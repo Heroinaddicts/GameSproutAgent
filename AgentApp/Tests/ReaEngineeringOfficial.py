@@ -1,6 +1,7 @@
 """Small data-only inputs for typed projections. Never open project or machine logs."""
 import plistlib
 import hashlib
+import json
 import struct
 import zlib
 
@@ -121,6 +122,7 @@ SELECTORS = {
     "occurrences": ("inspect_artifact", 1, "entry_kind="),
     "exports": ("inspect_native_exports", 1, "ExampleExport"),
     "needed": ("inspect_elf_dependencies", 0, ""),
+    "elf_imports": ("inspect_elf_dependencies", 0, ""),
     "go_dependencies": ("inspect_go_binary", 0, ""),
     "rust_packages": ("inspect_rust_binary", None, "COLLECTION_UNAVAILABLE"),
     "nodes": ("inspect_devicetree", 2, "source_index=0"),
@@ -169,6 +171,8 @@ def managed_filters(root, inspect, reject):
     repeated = inspect("typed-cached", dict(args, offset=1))
     assert repeated == dict(second, cache_hit=True, evidence_reused=False)
     for page in (first, second):
+        assert page["source_coverage"] == dict(status="complete", filtered=True,
+                                               unmatched_type_names=[], unresolved_filter_rows=0), page
         row, = page["items"]
         assert "Demo.Box::Step" in row and "Omitted" not in str(page)
 
@@ -217,7 +221,104 @@ def managed_filters(root, inspect, reject):
     assert unresolved["sha256"] == hashlib.sha256(incomplete).hexdigest()
     assert unresolved["total"] == 1 and unresolved["items"] == ["MethodDef · Name=empty-required-name"], unresolved
     assert unresolved["truncated"] and "next_offset" not in unresolved
+    assert unresolved["source_coverage"]["status"] == "partial"
     assert all(x not in str(unresolved) for x in ("iddenA", "Omitted", "ev_", "normalized_result"))
+    summary = inspect("typed-partial", dict(view="inspect_managed_members", path=path, limit=64))
+    assert summary["source_coverage"]["status"] == "partial" and summary["truncated"] and "next_offset" not in summary
+    source.write_bytes(original)
+    select = dict(path=path, type_names=["Demo.Box", "Demo.Missing"])
+    for label, op, extra in (("summary", "inspect_managed_members", {}),
+                             ("page", DETAIL, dict(query="methods:Step", limit=1)),
+                             ("last", DETAIL, dict(query="methods:Step", limit=1, offset=1))):
+        body = inspect("typed-missing-" + label, dict(select, view=op, **extra))
+        assert body["source_coverage"] == dict(status="partial", filtered=True,
+                                                unmatched_type_names=["Demo.Missing"], unresolved_filter_rows=0)
+        assert body["truncated"] and ("next_offset" in body) == (label == "page"), body
+        if label != "summary":
+            assert body["evidence_reused"] and body["total"] == 2 and "Demo.Box::Step" in body["items"][0]
+
+
+def go_coverage(project, inspect):
+    from ReaPackageChecks import go_samples
+    path = "Service/PartialGo.bin"
+    # Preserve the record bounds but give REA one unparseable module line.
+    (project / path).write_bytes(dict(go_samples())["PE"].replace(b"path\t", b"bad!\t"))
+    for view, query in (("packages", ""), ("inspect_go_binary", ""), (DETAIL, "go_dependencies")):
+        page = inspect("partial-" + view, dict(view=view, path=path, query=query, limit=64))
+        scope = page["source_coverage"]
+        assert scope["status"] == "partial" and scope["runtime_dependencies"] == "unknown", page
+        assert not scope["filtered"] and page["truncated"] and "next_offset" not in page, page
+        assert "OmittedModule" not in str(page) and "bad!" not in str(page)
+        if view == DETAIL:
+            assert page["total"] == 0 and not page["items"] and page["evidence_reused"]
+
+
+def damaged_log(header):
+    log = bytearray(header)
+    struct.pack_into("<H", log, 42, 1)
+    struct.pack_into("<I", log, 124, zlib.crc32(log[:120]))
+    chunk = bytearray(65536)
+    struct.pack_into("<8sQQQQIII", chunk, 0, b"ElfChnk\0", 1, 1, 1, 1, 128, 512, 544)
+    # Header checksum is valid, but no record signature at the declared offset.
+    struct.pack_into("<I", chunk, 124, zlib.crc32(chunk[:120] + chunk[128:512]))
+    return bytes(log + chunk)
+
+
+def incomplete_listing(package):
+    # One byte in the member region is not accounted for by the ZIP directory.
+    pos = package.index(b"PK\x01\x02")
+    result = bytearray(package[:pos] + b"\0" + package[pos:])
+    struct.pack_into("<I", result, len(result) - 6, pos + 1)
+    return bytes(result)
+
+
+def scoped_coverage(project, fixtures, inspect):
+    path = "Service/Scoped.bin"
+    target = project / path
+    evtx = "inspect_evtx_archive"
+    empty = fixtures[evtx][0]
+    for label, data, expected in (("empty", empty, "complete"), ("damaged", damaged_log(empty), "partial")):
+        target.write_bytes(data)
+        page = inspect("headers-" + label, dict(path=path, view=evtx, query="diagnostics"))
+        scope = page["source_coverage"]
+        assert scope["scope"] == "record-headers" and scope["filtered"] and scope["status"] == expected, page
+        assert "仅 EVTX 记录头" in page["summary"] and "next_offset" not in page
+        assert len(page["items"]) == 1 and page["truncated"] is (expected == "partial")
+        assert (page["items"] == ["diagnostics=0"]) is (expected == "complete")
+    for op in ("inspect_nuget_nupkg", "inspect_vsix_package"):
+        data, _, query = fixtures[op]
+        target.write_bytes(incomplete_listing(data))
+        for view in (op, "packages"):
+            page = inspect("listing-" + op + "-" + view, dict(path=path, view=view, query=query))
+            scope = page["source_coverage"]
+            assert scope["scope"] == "zip-listing" and scope["filtered"] and scope["status"] == "unknown", page
+            assert len(page["items"]) == 1 and query in page["items"][0], page
+            assert "仅 ZIP 条目清单" in page["summary"] and "Omitted" not in str(page)
+            assert page["truncated"] and "next_offset" not in page
+
+
+def detail_limits(project, inspect):
+    from ReaManagedChecks import api_sample
+    path = "Service/Detail.bin"
+    target = project / path
+    target.write_bytes(api_sample(parameters=25))
+    methods = dict(view=DETAIL, path=path, query="methods:Step", limit=2)
+    hidden = ["Demo.TokenReader", "Demo.TokenWriter"]
+    page = inspect("typed-redacted", dict(methods, type_names=["Demo.Box", *hidden]))
+    assert page["source_coverage"]["unmatched_type_names"] == ["[已省略]", "[已省略]"], page
+    assert page["source_coverage"]["status"] == "partial" and "未匹配类型 2 项" in page["summary"]
+    assert all(name not in str(page) for name in hidden)
+    args = inspect("clipped-parameters", dict(methods, type_names=["Demo.Box"]))
+    assert args["source_coverage"]["status"] == "complete" and args["total"] == 2, args
+    assert args["items"][0].count("i4, ") == 24
+    header = json.dumps({"Hidden": {"dtype": "U8", "shape": [1] * 33, "data_offsets": [0, 1]}}).encode()
+    target.write_bytes(struct.pack("<Q", len(header)) + header + bytes(1))
+    shape = inspect("clipped-shape", dict(view=DETAIL, path=path, query="tensors"))
+    assert shape["total"] == 1 and "Hidden" not in str(shape)
+    assert shape["items"][0].count("1,") == 32
+    for result in (shape, args):
+        assert result["truncated"] and "next_offset" not in result and "已截短" in result["summary"], result
+        assert "…" in result["items"][0] and len(result["items"][0]) < 240
 
 
 def managed_graph_scope(inspect, args):
@@ -320,6 +421,9 @@ def collections(root, inspect, reject):
         reject("bad-selector-" + str(i), dict(args, **bad), "INVALID_ARGUMENT")
     reject("detail-outside", dict(args, path="../q/outside.bin"), "OUT_OF_SCOPE")
     managed_filters(root, inspect, reject)
+    go_coverage(project, inspect)
+    scoped_coverage(project, fixtures, inspect)
+    detail_limits(project, inspect)
     managed_graph_scope(inspect, ReaOfficial.arguments("project_managed_application_graph"))
     managed_comparison(root, inspect)
 
@@ -331,4 +435,10 @@ def verify(completed):
                   ("first", "second", "cached", "wrong-owner", "hidden", "field", "members", "graph",
                    "unresolved", "changed", "restart"))
     labels.update({"rea-graph-scope", "rea-graph-tail", "rea-graph-imports", "rea-member-counts", "rea-member-details"})
+    labels.update("rea-typed-" + label for label in ("partial", "missing-summary", "missing-page", "missing-last"))
+    labels.update("rea-partial-" + view for view in ("packages", "inspect_go_binary", DETAIL))
+    labels.update({"rea-headers-empty", "rea-headers-damaged", "rea-typed-redacted",
+                   "rea-clipped-parameters", "rea-clipped-shape"})
+    labels.update("rea-listing-" + op + "-" + view for op in ("inspect_nuget_nupkg", "inspect_vsix_package")
+                  for view in (op, "packages"))
     assert completed.keys() == labels, labels.symmetric_difference(completed)

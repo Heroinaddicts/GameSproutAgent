@@ -6,6 +6,10 @@
 class IToolRunModule : public AgentApp::IAgentModule, public IReaPreview {
 public:
     virtual QJsonObject Definition() const = 0;
+    // Absolute host-verified project root. Completion on the host thread,
+    // both paths empty if the bundled runtime cannot be authenticated.
+    using RuntimeCompletion = std::function<void(QString node, QString package)>;
+    virtual void ResolveReaRuntime(const QString& project, RuntimeCompletion done) = 0;
 
     // App Server DynamicToolCallResult, returned on the host thread.
     using NativeCompletion = std::function<void(QJsonObject)>;

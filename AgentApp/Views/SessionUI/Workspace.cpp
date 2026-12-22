@@ -8,6 +8,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
+#include "../../Modules/Shared/NativePermissions.h"
 
 #include <QAction>
 #include <QApplication>
@@ -134,7 +135,11 @@ Workspace::Workspace(IProjectModule& projects, ISessionModule& sessions, IToolRu
 
 bool Workspace::mount() {
     projectSubscription_ = projects_.Subscribe([this] { projectsChanged_ = true; schedule(); });
-    sessionSubscription_ = sessions_.Subscribe([this] { schedule(); });
+    sessionSubscription_ = sessions_.Subscribe([this] {
+        queuePress_.check();
+        requests_->recheck();
+        schedule();
+    });
     modelSubscription_ = models_.SubscribeModelSettings([this] { modelsChanged_ = true; schedule(); });
     render();
     return projectSubscription_ && sessionSubscription_ && modelSubscription_;
@@ -187,11 +192,24 @@ void Workspace::showSidebar(bool visible) {
     }
     sidebar_->setVisible(visible);
     toggleSidebar_->setChecked(visible);
+    split_->refresh();
 }
 
 bool Workspace::canNavigate(const QJsonObject& state) const {
     return projects_.ProjectsReady() && !projectPending_ && !state.value("creatingThread").toBool()
         && !state.value("permissionChanging").toBool();
+}
+
+QString Workspace::activityLabel(Activity activity,bool compact) {
+    switch (activity) {
+    case Activity::Approval: return compact ? QStringLiteral("待审批") : QStringLiteral("等待审批");
+    case Activity::Input: return compact ? QStringLiteral("待回答") : QStringLiteral("等待你的回答");
+    case Activity::Optional: return compact ? QStringLiteral("可回答") : QStringLiteral("有可选问题 · 不阻塞执行");
+    case Activity::Authentication: return compact ? QStringLiteral("鉴权中") : QStringLiteral("正在恢复模型服务鉴权");
+    case Activity::Reviewing: return compact ? QStringLiteral("审核中") : QStringLiteral("Codex 正在自动审核");
+    case Activity::StrictReview: return compact ? QStringLiteral("严格审核") : QStringLiteral("当前回合要求严格审核");
+    }
+    return {};
 }
 
 void Workspace::render() {
@@ -233,9 +251,28 @@ void Workspace::render() {
         if (compact_ && !thread.isEmpty()) navigation_->hide();
     }
     const auto threads = aligned ? state.value("threads").toArray() : QJsonArray{};
-    QSet<QString> waiting;
-    for (const auto& request : state.value("requests").toArray())
-        waiting.insert(request.toObject().value("params").toObject().value("threadId").toString());
+    QHash<QString,Activity> waiting;
+    for (const auto& value : state.value("requests").toArray()) {
+        const auto request = value.toObject();
+        const auto id = request.value("params").toObject().value("threadId").toString();
+        if (id.isEmpty()) continue;
+        const auto method = request.value("method").toString();
+        if (request.value("isBlocking") == false) {
+            if (!waiting.contains(id)) waiting.insert(id,Activity::Optional);
+        } else if (method == "item/tool/requestUserInput" || method == "mcpServer/elicitation/request")
+            waiting.insert(id,Activity::Input);
+        else waiting.insert(id,Activity::Approval);
+    }
+    for (const auto& value : threads) {
+        const auto row = value.toObject();
+        const auto id = row["id"].toString();
+        if (waiting.contains(id) && waiting.value(id) != Activity::Optional) continue;
+        if (row["authRecovery"].toBool()) waiting.insert(id,Activity::Authentication);
+        else if (row["autoReview"].toBool()) waiting.insert(id,Activity::Reviewing);
+        else if (row["waitingOnUserInput"].toBool() && !waiting.contains(id)) waiting.insert(id,Activity::Input);
+        else if (row["waitingOnApproval"].toBool()) waiting.insert(id,Activity::Approval);
+        else if (row["strictReview"].toBool()) waiting.insert(id,Activity::StrictReview);
+    }
     QJsonObject selected;
     bool changed = projectsChanged_ || switched || threads.size() != threads_.size() || waiting != waiting_;
     for (qsizetype i=0; i<threads.size(); ++i) {
@@ -267,6 +304,12 @@ void Workspace::render() {
     const bool busy = aligned && state.value("busy").toBool();
     const bool hasThread = aligned && !thread.isEmpty();
     const auto recovery = hasThread ? state.value("steerRecovery").toObject() : QJsonObject{};
+    const auto issue = hasThread ? state.value("recoveryIssue").toObject() : QJsonObject{};
+    reviewIssue_->setVisible(!issue.isEmpty());
+    reviewIssue_->setEnabled(ready && !unavailable && !projectPending_);
+    if (sessionDialog_ && sessionDialog_->property("issueToken").isValid() &&
+        sessionDialog_->property("issueToken").toString() != issue.value("token").toString())
+        sessionDialog_->reject();
     if (recoveryDialog_ && (switched || recovery != reviewedRecovery_)) recoveryDialog_->reject();
     const auto mcp = state.value("mcpStatus").toObject();
     const bool matched = hasThread && mcp.value("threadId") == thread;
@@ -327,10 +370,22 @@ void Workspace::render() {
     mode_ = showPermission ? state.value("permission").toString() : QString{};
     const auto reviewer = state.value("approvalsReviewer").toString();
     reviewer_->setVisible(hasThread && showPermission && mode_ != "danger-full-access");
-    reviewer_->setText(reviewer == "user" ? QStringLiteral("由你审批") :
-                       reviewer == "auto_review" ? QStringLiteral("自动审核") : QStringLiteral("审核人未确认"));
+    const auto sandbox = state["effectiveSandbox"].toObject();
+    const bool custom = NativePermissions::isCustom(mode_);
+    QString policy = reviewer == "user" ? QStringLiteral("由你审批") :
+                     reviewer == "auto_review" ? QStringLiteral("自动审核") : QStringLiteral("审核人未确认");
+    if (custom && hasThread) policy += !sandbox["networkAccess"].isBool() ? QStringLiteral(" · 网络未核实") :
+        sandbox["networkAccess"].toBool() ? QStringLiteral(" · 可联网") : QStringLiteral(" · 禁止联网");
+    reviewer_->setText(policy);
+    reviewer_->setToolTip(policy);
     {
         const QSignalBlocker lock(permission_);
+        if (permission_->count() > 3 && permission_->itemData(3) != mode_) permission_->removeItem(3);
+        if (custom && permission_->findData(mode_) < 0) {
+            permission_->addItem(mode_.mid(8),mode_);
+            permission_->setItemData(permission_->count()-1,
+                QStringLiteral("原生权限配置 · %1").arg(mode_.mid(8)).toHtmlEscaped(),Qt::ToolTipRole);
+        }
         const auto placeholder = subAgent_ ? QStringLiteral("仅供查看") :
             !aligned || checkingPermission ? QStringLiteral("权限核对中") :
             hasThread ? QStringLiteral("权限未确认") : QStringLiteral("会话权限");
@@ -345,6 +400,8 @@ void Workspace::render() {
         skillWarning_ = warning;
         updateSkills(skills);
     }
+    queueTurn_ = state.value("activeTurnId").toString();
+    queueFingerprint_ = state.value("queueFingerprint").toString();
     updateQueue(hasThread ? state.value("queued").toArray() : QJsonArray{},switched);
     auto& draft = drafts_[{projectId_,threadId_}];
     const bool submitting = draft.pending != Draft::Pending::None;
@@ -404,7 +461,7 @@ void Workspace::render() {
     send_->setToolTip(busy ? QStringLiteral("发送到当前会话的待发队列（Ctrl + Enter）") :
                              QStringLiteral("发送消息（Ctrl + Enter）"));
     canSteer_ = editable && showPermission && !submitting && state.value("canSteer").toBool();
-    recover_->setVisible(hasThread && (!recovery.isEmpty() || !draft.steerError.isEmpty()));
+    recover_->setVisible(hasThread && issue.isEmpty() && (!recovery.isEmpty() || !draft.steerError.isEmpty()));
     recover_->setText(recovery.isEmpty() ? QStringLiteral("引导详情") : QStringLiteral("取回消息…"));
     recover_->setToolTip((recovery.isEmpty() ? draft.steerError : recovery.value("reason").toString()).toHtmlEscaped());
     steerNow_->setVisible(editable && busy);
@@ -439,6 +496,7 @@ void Workspace::render() {
         else if (project.isEmpty()) status = QStringLiteral("从左侧添加一个本地项目，再新建会话。");
         else if (model_->count() == 0) status = QStringLiteral("请先在右上角配置模型服务。");
         else if (!ready) status = QStringLiteral("正在连接 Codex…");
+        else if (hasThread && waiting_.contains(thread)) status = activityLabel(waiting_.value(thread));
         else if (!requests_->isHidden()) status = QStringLiteral("等待你的决定");
         else if (subAgent_) status = busy ? QStringLiteral("Agent 正在运行 · 仅供查看") : QStringLiteral("Agent · 只读会话");
         else if (checkingPermission) status = QStringLiteral("正在与 Codex 核对会话权限…");
@@ -469,6 +527,8 @@ void Workspace::render() {
         status = draft.sendError;
     else if (startable && error.isEmpty())
         status = QStringLiteral("待发消息已保留，可从队首启动");
+    if (!issue.isEmpty()) status = issue.value("kind") == "scope" ?
+        QStringLiteral("恢复记录归属异常，请人工核对。") : QStringLiteral("输入恢复记录损坏，请人工核对。");
     if (unavailable)
         status = QStringLiteral("项目目录不可用，仅可从工作台移除项目。") + error;
     else if (!warning.isEmpty() && error.isEmpty() && !submitting && recovery.isEmpty() && requests_->isHidden())

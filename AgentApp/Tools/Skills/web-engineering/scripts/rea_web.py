@@ -1,5 +1,6 @@
 """Selected static Web analyses with the packaged REA CLI. Never execute project code."""
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import importlib.util
@@ -7,10 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 
@@ -52,6 +55,26 @@ def chromium():
     return root / "chrome-headless-shell.exe"
 
 
+def wabt():
+    # Run the pinned package in place. Windows may retain a mapped executable
+    # after its worker exits, so it must never be part of the scratch tree.
+    folder = SCRIPTS.parents[2] / "EngineeringTools/wabt/bin"
+    try:
+        if SCRIPTS.parents[1].name != "AgentSkills" or folder.is_relative_to(Path.cwd()):
+            raise ValueError
+        backend.check_directory(folder)
+        expected = {name + ".exe": digest for name, digest in web.WABT.items()}
+        if {item.name for item in folder.iterdir()} != expected.keys():
+            raise ValueError
+        for name, digest in expected.items():
+            with backend.checked_file(folder / name) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError
+    except (OSError, ValueError):
+        raise Refused("Restore the packaged WABT tools") from None
+    return folder
+
+
 def checked_relative(name):
     path = Path(name)
     if not path.parts or path.anchor or ":" in name or ".." in path.parts:
@@ -87,6 +110,28 @@ def temporary_parent(node):
     return root
 
 
+@contextmanager
+def scratch(parent):
+    folder = Path(tempfile.mkdtemp(dir=parent, prefix="web-rea-"))
+    identity = folder.lstat()
+    try:
+        yield folder
+    finally:
+        # Only retry disposal of this invocation's own directory, never the
+        # analysis. A persistent lock or a changed directory is a real failure.
+        for delay in (0.02, 0.05, 0.1, 0.2, 0.4, 0.8, None):
+            try:
+                backend.check_directory(folder)
+                if not os.path.samestat(identity, folder.lstat()):
+                    raise Refused("The temporary analysis directory changed")
+                shutil.rmtree(folder)
+                break
+            except OSError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33, 145):
+                    raise Refused("Could not remove the temporary analysis directory") from None
+                time.sleep(delay)
+
+
 class Analysis:
     def __init__(self, node, package, work):
         self.node, self.package, self.work = node, package, work
@@ -118,12 +163,14 @@ class Analysis:
             output.write(data)
         return target
 
-    def command(self, worker=False, browser=None):
+    def command(self, worker=False, browser=None, binaries=None):
         # Only REA's built-in static analysis workers and the pinned WABT
         # provider require the official Windows x64 native control addon.
         flags = ["--allow-addons"] if worker else ["--no-addons"]
         if worker or browser:
             flags.extend(["--allow-child-process", f"--allow-fs-write={self.work}"])
+        if binaries:
+            flags.append(f"--allow-fs-read={binaries}")
         if browser:
             # Playwright serializes REA's own callbacks with new Function.
             flags.append(f"--allow-fs-read={browser.parent}")
@@ -135,10 +182,17 @@ class Analysis:
     def cli(self, operation, *arguments, browser=None):
         if browser and operation != "trace_web_module_imports":
             raise Refused("A browser is only available for local module resolution")
-        env = dict(self.env, REA_BROWSER_EXECUTABLE=str(browser)) if browser else self.env
-        cmd = [*self.command(operation in WORKERS, browser), self.package / "scripts/rea.mjs",
+        binaries = wabt() if operation == "inspect_wasm_artifact" else None
+        env = dict(self.env)
+        if browser:
+            env["REA_BROWSER_EXECUTABLE"] = str(browser)
+        if binaries:
+            env["REA_WABT_BIN_DIRECTORY"] = str(binaries)
+        cmd = [*self.command(operation in WORKERS, browser, binaries), self.package / "scripts/rea.mjs",
                operation.replace("_", "-"), *arguments, "--json", "--no-retain"]
         data = json.loads(dotnet.capture(cmd, self.work, env))
+        if binaries:
+            wabt()
         if (data.get("operation") != operation or data.get("evidence_format") != 2
                 or not re.fullmatch("ev_[0-9a-f]{64}", data.get("evidence_id", ""))
                 or not isinstance(data.get("normalized_result"), dict)):
@@ -160,18 +214,6 @@ class Analysis:
 
     def wasm(self, path, name):
         target = self.snapshot(path, name, {".wasm"})
-        tools = self.work / "wabt"
-        if not tools.exists():
-            tools.mkdir()
-            for key in ("wasm-validate", "wasm-objdump", "wasm2wat"):
-                exe = SCRIPTS.parents[2] / "EngineeringTools/wabt/bin" / (key + ".exe")
-                backend.check_directory(exe.parent)
-                with backend.checked_file(exe) as stream:
-                    raw = stream.read(32 << 20)
-                if sha(raw) != web.WABT[key]:
-                    raise Refused("Restore the packaged WABT 1.0.42 tools")
-                (tools / exe.name).write_bytes(raw)
-            self.env["REA_WABT_BIN_DIRECTORY"] = str(tools)
         evidence = self.cli("inspect_wasm_artifact", target)
         facts = evidence["normalized_result"]
         if (facts["artifact"]["sha256"] != self.inputs[path] or facts["runtime_execution"] != "not-performed"
@@ -416,8 +458,8 @@ def main():
         raise Refused("Use the private Windows runtime outside the project")
     backend.check_directory(node.parent)
     backend.check_node(node, "x64")
-    with tempfile.TemporaryDirectory(dir=temporary_parent(node), prefix="web-rea-") as folder:
-        task = Analysis(node, package, Path(folder))
+    with scratch(temporary_parent(node)) as folder:
+        task = Analysis(node, package, folder)
         record = analyze(task, args)
         task.recheck()
         return summarize(record)

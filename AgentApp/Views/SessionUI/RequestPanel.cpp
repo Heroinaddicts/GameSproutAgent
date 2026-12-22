@@ -109,9 +109,23 @@ RequestPanel::RequestPanel(ISessionModule& sessions) : sessions_(sessions) {
     details_->setMinimumSize(60, 38);
     details_->setMaximumHeight(96);
     layout->addWidget(details_);
-    connect(decline_, &QPushButton::clicked, this, [this] { decide(false); });
-    connect(approve_, &QPushButton::clicked, this, [this] { decide(true); });
+    const auto target = [this]() -> QJsonObject {
+        const auto now = sessions_.Snapshot();
+        const auto list = pending(now);
+        if (shown_.isEmpty() || list.isEmpty() || list.first().toObject() != shown_ ||
+            now.value("projectId") != project_ || now.value("threadId") != thread_ ||
+            !now.value("ready").toBool()) return {};
+        return {{"project",project_},{"thread",thread_},{"request",shown_}};
+    };
+    press_.bind(decline_,target,[this](const QJsonObject&) { decide(false); });
+    press_.bind(approve_,target,[this](const QJsonObject&) { decide(true); });
     hide();
+}
+
+void RequestPanel::recheck() {
+    press_.check();
+    if ((questions_ && questions_->isVisible()) || (options_->menu() && options_->menu()->isVisible()))
+        display(sessions_.Snapshot());
 }
 
 void RequestPanel::display(const QJsonObject& state) {
@@ -119,6 +133,7 @@ void RequestPanel::display(const QJsonObject& state) {
     const auto request = list.isEmpty() ? QJsonObject{} : list.first().toObject();
     if (shown_ == request && project_ == state.value("projectId").toString()
         && thread_ == state.value("threadId").toString()) return;
+    press_.cancel();
     if (questions_ && questions_->isVisible()) questions_->reject();
     if (auto* menu = options_->menu()) {
         options_->setMenu(nullptr);
@@ -149,6 +164,7 @@ void RequestPanel::display(const QJsonObject& state) {
                  method == input ? QStringLiteral("需要你的回答") :
                  method == elicitation ? QStringLiteral("外部服务请求") : QStringLiteral("不支持的请求");
     if (list.size() > 1) title += QStringLiteral(" · 共 %1 项").arg(list.size());
+    if (request.value("isBlocking") == false) title = QStringLiteral("可选回答 · 不阻塞执行");
     title_->setText(title);
     title_->setToolTip(title);
     const auto decisions = choicesFor(method,params);
@@ -207,8 +223,8 @@ void RequestPanel::configureOptions(const QJsonArray& decisions) {
             box->button(QMessageBox::Yes)->setText(QStringLiteral("确认"));
             box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
             box->setDefaultButton(QMessageBox::Cancel);
-            connect(box,&QDialog::finished,this,[this,request,result](int code) {
-                if (code == QMessageBox::Yes && shown_ == request) reply(result);
+            connect(box,&QDialog::finished,this,[this,request,result,box](int code) {
+                if (code == QMessageBox::Yes && questions_ == box && shown_ == request) reply(result);
             });
             box->open();
         });
@@ -340,7 +356,7 @@ void RequestPanel::ask() {
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, dialog, [this,dialog,editors,error,request=shown_] {
-        if (request != shown_) { dialog->reject(); return; }
+        if (dialog != questions_ || !dialog->isVisible() || request != shown_) { dialog->reject(); return; }
         QJsonObject answers;
         for (auto it = editors.cbegin(); it != editors.cend(); ++it) {
             const auto text = it.value()->currentText();
@@ -432,7 +448,7 @@ void RequestPanel::askService() {
     layout->addWidget(buttons);
     connect(buttons,&QDialogButtonBox::rejected,dialog,&QDialog::reject);
     connect(buttons,&QDialogButtonBox::accepted,dialog,[this,dialog,controls,error,request=shown_,required,properties] {
-        if (request != shown_) { dialog->reject(); return; }
+        if (dialog != questions_ || !dialog->isVisible() || request != shown_) { dialog->reject(); return; }
         QJsonObject content;
         for (auto it=controls.cbegin(); it!=controls.cend(); ++it) {
             const auto property = properties.value(it.key()).toObject();

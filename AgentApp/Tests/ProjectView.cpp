@@ -25,6 +25,7 @@ class ProjectView final : public AgentApp::IAgentView {
     ICodexAdapterModule* adapter_ = nullptr;
     QString stage_, first_, second_, originalId_, secondId_, failure_;
     QString searchCursor_;
+    QJsonObject searchHit_, userHit_;
     const QString name_ = QStringLiteral("保留在列表中的工程");
     int step_ = 0, changes_ = 0;
     quint64 subscribed_ = 0;
@@ -203,25 +204,59 @@ class ProjectView final : public AgentApp::IAgentView {
             return mark("returning", "c", "read", false);
         case 4:
             require(revision == "d" && root["unread"].toBool(), "Conflict retried or not refreshed");
-            return mark("returning", "d", "read", true);
+            return mark("returning", "d", "read", false);
         case 5:
+            require(revision == "d2" && root["unread"].toBool(), "Incomplete conflict lacks readback");
+            return mark("returning", "d2", "read", true);
+        case 6:
             require(revision == "e" && !root["unread"].toBool(), "Read receipt ignored");
             return mark("returning", "e", "unread", true);
-        case 6:
-            require(revision == "f" && root["unread"].toBool(), "Unread receipt ignored");
-            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle"}, {"threadId", "outsider"}},
-                [next = done(false)](QJsonObject, QString error) { next(error); });
         case 7:
-            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle"}},
-                [next = done()](QJsonObject result, QString error) {
+            require(revision == "f" && root["unread"].toBool(), "Unread receipt ignored");
+            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle term"}, {"threadId", "outsider"}},
+                [next = done(false)](QJsonObject, QString error) { next(error); });
+        case 8:
+            return sessions_->NativeAction("thread/searchOccurrences", {{"searchTerm", "Needle term"}},
+                [this,next = done()](QJsonObject result, QString error) {
                     const auto rows = result["data"].toArray();
                     if (!result["partial"].toBool() || rows.size() != 2 || rows.first().toObject()["id"] != "returning"
-                        || rows.first().toObject()["snippet"] != "Needle 1" || rows.last().toObject()["itemId"] != "item-2"
-                        || rows.last().toObject()["turnId"] != "turn-2" || rows.last().toObject()["snippet"] != "Needle 2")
+                        || rows.first().toObject()["snippet"] != "Needle term 1" || rows.last().toObject()["itemId"] != "item-2"
+                        || rows.last().toObject()["turnId"] != "turn-2"
+                        || rows.last().toObject()["snippet"] != QStringLiteral("🧭 Needle term 2"))
                         return next(QStringLiteral("正文归属、分页或不完整标记有误。"));
+                    userHit_ = rows.first().toObject();
+                    searchHit_ = rows.last().toObject();
                     next(error);
                 });
-        case 8: return finish();
+        case 9: {
+            auto forged = searchHit_;
+            forged["id"] = "outsider";
+            return sessions_->NativeAction("thread/turns/list", forged,
+                [next = done(false)](QJsonObject, QString error) { next(error); });
+        }
+        case 10:
+            return sessions_->NativeAction("thread/turns/list", searchHit_,
+                [next = done()](QJsonObject result, QString error) {
+                    const auto range = result["snippetMatchRange"].toObject();
+                    if (result["threadId"] != "returning" || result["turnId"] != "turn-2"
+                        || result["itemId"] != "item-2" || result["role"] != "assistant"
+                        || result["text"] != QStringLiteral("🧭 **Needle** term 2")
+                        || result["snippet"] != QStringLiteral("🧭 Needle term 2") || range["start"] != 3 || range["end"] != 14)
+                        return next(QStringLiteral("未能按原生游标和 UTF-16 命中范围定位。"));
+                    next(error);
+                });
+        case 11:
+            return sessions_->NativeAction("thread/turns/list", userHit_,
+                [next = done()](QJsonObject result, QString error) {
+                    if (result["threadId"] != "returning" || result["turnId"] != "turn-1"
+                        || result["itemId"] != "item-1" || result["role"] != "user"
+                        || result["text"] != "Needle\nterm 1" || result["snippet"] != "Needle term 1")
+                        return next(QStringLiteral("多段输入的原生搜索命中无法定位。"));
+                    next(error);
+                });
+        case 12:
+            require(state["messages"].toArray().isEmpty(), "Jump changed the live transcript");
+            return finish();
         default: throw std::runtime_error("Unexpected read-state step");
         }
     }

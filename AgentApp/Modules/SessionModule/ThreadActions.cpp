@@ -86,6 +86,10 @@ void SessionModule::Removed(QSet<QString> ids) {
             fullAccess_.remove(id);
             changed = true;
         }
+        if (customAccess_.contains(id)) {
+            customAccess_.remove(id);
+            changed = true;
+        }
         if (namedEmpty_.remove(id)) changed = true;
     }
     for (auto it = discovering_.begin(); it != discovering_.end();) {

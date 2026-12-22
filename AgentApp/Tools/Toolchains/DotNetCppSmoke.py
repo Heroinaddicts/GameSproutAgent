@@ -392,7 +392,8 @@ def smoke(tools, folder, public_package=None):
     # Destructive negative checks run only in a miniature disposable .NET layout.
     isolated = folder / "AgentSkills/dotnet-engineering/scripts/dotnet.py"
     isolated.parent.mkdir(parents=True)
-    for name in ("dotnet.py", "rebuild.py", "multi.py"):
+    shutil.copyfile(tools.parent / "AgentSkills/manifest.json", folder / "AgentSkills/manifest.json")
+    for name in ("dotnet.py", "rebuild.py", "multi.py", "host_tools.py"):
         shutil.copyfile(scripts["dotnet"].with_name(name), isolated.with_name(name))
     scripts["dotnet"] = isolated
     absent = json.loads(verify("dotnet", "probe"))
@@ -430,23 +431,20 @@ add_test(NAME arithmetic COMMAND little)
         assert Path(cpp["llvmPackage"]) == llvm
         assert Path(cpp["clang"]) == llvm / "bin/clang.exe"
         assert Path(cpp["clangCl"]) == llvm / "bin/clang-cl.exe"
-    if llvm.exists() or cpp["clang"]:
-        check_commands(root, verify)
-        (root / "syntax.cpp").write_text("#include <stddef.h>\nstatic_assert(sizeof(size_t) == sizeof(void*));\n")
-        verify("cpp", "syntax", "syntax.cpp")
-        (root / "syntax.cpp").write_text('static_assert(false, "syntax negative check");\n')
-        invalid = verify("cpp", "syntax", "syntax.cpp", success=False)
-        assert b"syntax negative check" in invalid
-    else:
-        print("Not installed: clang")
-    for key, action in (("clangFormat", "format-check"), ("clangTidy", "tidy")):
-        if cpp[key]:
-            verify("cpp", action, "main.cpp")
-        else:
-            print("Not installed:", key)
+        assert Path(cpp["clangFormat"]) == llvm / "bin/clang-format.exe"
+        assert Path(cpp["clangTidy"]) == llvm / "bin/clang-tidy.exe"
+    assert cpp["clang"] and cpp["clangFormat"] and cpp["clangTidy"]
+    check_commands(root, verify)
+    (root / "syntax.cpp").write_text("#include <stddef.h>\nstatic_assert(sizeof(size_t) == sizeof(void*));\n")
+    verify("cpp", "syntax", "syntax.cpp")
+    (root / "syntax.cpp").write_text('static_assert(false, "syntax negative check");\n')
+    invalid = verify("cpp", "syntax", "syntax.cpp", success=False)
+    assert b"syntax negative check" in invalid
+    for action in ("format-check", "tidy"):
+        verify("cpp", action, "main.cpp")
     for generator in ("vs", "ninja"):
         verify("cpp", "configure", ".", "--build-dir", generator, "--generator", generator)
-        if generator == "ninja" and cpp["clang"]:
+        if generator == "ninja":
             verify("cpp", "syntax", "main.cpp", "--compile-commands", "ninja/compile_commands.json")
         verify("cpp", "build", generator)
         listing = json.loads(verify("cpp", "tests", generator))

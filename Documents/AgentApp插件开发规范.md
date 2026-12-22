@@ -62,9 +62,18 @@ if ($LASTEXITCODE) { throw '宿主生命周期验证失败' }
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **34**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **35**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
 
-版本 34 的 [ISessionModule](../AgentApp/Modules/Interface/ISessionModule.h) 支持原生排队、当前回合引导、已确认的历史操作和受限的原生界面操作。结果不确定的输入保留给用户核对，插件不得自动重发。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
+版本 35 的接口要求如下。
+
+| 接口 | 调用约定 |
+|---|---|
+| [ISessionModule](../AgentApp/Modules/Interface/ISessionModule.h) | 对待发项执行 `StartQueued`、`RemoveQueued`、`SteerQueued` 时传入用户操作时看到的线程、条目 ID 和 `entryFingerprint`，转引导还要带当前回合 ID。通过 `NativeAction` 编辑或重排时传入 `queueFingerprint`。列表变化后刷新再确认，结果不确定的输入不得自动重发。 |
+| [ICodexAdapterModule](../AgentApp/Modules/Interface/ICodexAdapterModule.h) | 在主线程处理异步 RPC。回调错误非空即表示失败。`thread/readState/update` 发生修订冲突时，可用返回的 `reason` 和 `readState` 更新显示，仍需用户重新确认。新建、分支和显式切换命名权限时用 `permissions` 选择原生 ID。恢复时该 ID 只用于核对，适配器移除权限和审批覆盖字段，按内核回报的实际配置、沙箱、审批策略与审核人核实。 |
+| [IModelSettings](../AgentApp/Modules/Interface/IModelSettings.h) | `SaveModelSettings` 返回是否受理。同步拒绝时读取 `error`，不会再收到完成回调。受理后等回调确认原生读回和本地保存结果，再关闭编辑界面。 |
+| [IToolRunModule](../AgentApp/Modules/Interface/IToolRunModule.h) | `ResolveReaRuntime` 接收已核实的项目绝对目录，在后台核验配套运行包并在主线程交回 Node 与包路径。未通过时两项为空。项目切换、断线及卸载后不得沿用迟到的结果。 |
+
+[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
 
 | 时点 | 组件要做的事 |
 |---|---|

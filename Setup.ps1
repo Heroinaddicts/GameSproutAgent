@@ -4,8 +4,9 @@ param(
     [ValidateSet('Check','Prepare','Build')] [string]$Mode = 'Check',
     [ValidateSet('arm64','x64')] [string]$Arch,
     [switch]$Fetch,
-    [string]$Packages, [string]$BuildDir, [string]$ReleasePackage,
+    [string]$Packages, [string]$BuildDir, [string]$ReleasePackage, [string]$TestCodexAlternate,
     [string]$Python, [string]$Git, [string]$CMake, [string]$Qt,
+    [string]$PlatformRoot, [string]$AndroidJar, [string]$AndroidJarSha256, [string]$Ninja,
     [string]$VisualStudio, [string]$FoundationDeps, [string]$ReaSource, [string]$BackendSource,
     [string]$FoundationSha256, [switch]$FoundationHashOnly,
     [string]$RustToolchain, [string]$CargoHome, [string]$CargoConfig,
@@ -75,7 +76,7 @@ if ($Python -notmatch '^[A-Za-z]:[\\/]' -or $Python -notmatch '\.exe$' -or ![IO.
     exit 1
 }
 $options = @('--mode', $Mode.ToLowerInvariant())
-foreach ($key in 'Arch','Packages','BuildDir','ReleasePackage','Git','CMake','Qt','VisualStudio','FoundationDeps','ReaSource','BackendSource','RustToolchain','CargoHome','CargoConfig') {
+foreach ($key in 'Arch','Packages','BuildDir','ReleasePackage','TestCodexAlternate','Git','CMake','Qt','VisualStudio','PlatformRoot','AndroidJar','AndroidJarSha256','Ninja','FoundationDeps','ReaSource','BackendSource','RustToolchain','CargoHome','CargoConfig') {
     if ($PSBoundParameters.ContainsKey($key)) {
         if ([string]::IsNullOrWhiteSpace($PSBoundParameters[$key])) { throw "Empty option -$key" }
         $options += @(('--' + $key.ToLowerInvariant()), $PSBoundParameters[$key])

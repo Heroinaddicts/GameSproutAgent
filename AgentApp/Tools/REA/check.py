@@ -45,9 +45,9 @@ def main():
 
     def inspect(data, view, other=None, *, query="", limit=16, **options):
         runner = base
-        if view not in ("overview", "strings"):
+        if view != "strings":
             selector = ("il" if view == "il" else "managed" if view in
-                        ("assembly","types","fields","references","resources","compare") else "packages" if view == "packages" else "formats")
+                        ("types","fields","compare") else "packages" if view == "packages" else "formats")
             runner = (scripts / f"rea_{selector}.mjs").read_text(encoding="utf-8") + "\n" + base
         header = dict(view=view, query=query, limit=limit, length=len(data), **options)
         if other is not None:
