@@ -98,6 +98,8 @@ def copy(source, target):
 
 
 def resources(args, dest):
+    verify_skills(args.app)
+    shutil.copytree(direct(args.app.parent / "AgentSkills"), dest / "AgentSkills", symlinks=True)
     node = dest / "node/bin/node"
     copy(args.node / "bin/node", node)
     copy(args.node / "LICENSE", dest / "node/LICENSE")
@@ -293,6 +295,11 @@ def codex_command(args, app):
     return command
 
 
+def verify_skills(host):
+    deploy = Path(__file__).resolve().parents[1] / "Tools/Skills/deploy.py"
+    run(sys.executable, "-I", "-B", deploy, "--app", host, "--verify")
+
+
 def check_runtime(app, donor):
     # MacOS is a nested-code location. Seal the intact Cargo package as
     # resources, including the manifest and the executable's embedded signature.
@@ -353,6 +360,7 @@ def main():
         run("/usr/bin/codesign", "--verify", "--deep", "--strict", moved)
         check_product(moved / "Contents", args.arch)
         check_runtime(moved, donor)
+        verify_skills(moved / "Contents/MacOS/AgentApp")
         run(*codex_command(args, moved), "--verify")
         run(moved / "Contents/MacOS/AgentApp", "--verify-codex-runtime")
         backup = Path(temp) / "previous.app"

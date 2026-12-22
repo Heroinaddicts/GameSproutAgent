@@ -11,6 +11,8 @@ import uuid
 
 
 MODULES = ("CodexAdapterModule", "ProjectModule", "SessionModule", "ToolRunModule")
+ENGINEERING_SKILLS = {"dotnet-engineering", "cpp-engineering", "asset-engineering", "web-engineering"}
+GUIDANCE_TOOLS = {"search_guidance", "guided_workflows", "read_guidance_section"}
 
 
 def _projects(root):
@@ -61,6 +63,14 @@ def handle_project(root, req, send):
     """Shared App Server project and provider RPCs. The caller owns its native thread records."""
     method = req.get("method", "")
     params = req.get("params") or {}
+    if method == "skills/extraRoots/set":
+        expected = Path((Path(root) / "expected-skills-root").read_text(encoding="utf-8"))
+        assert set(params) == {"extraRoots"}
+        folder, = params["extraRoots"]
+        assert Path(folder).is_absolute() and Path(folder).samefile(expected)
+        assert all((expected / name / "SKILL.md").is_file() for name in ENGINEERING_SKILLS)
+        send(id=req["id"], result={})
+        return True
     if (method == "thread/list" and "projectId" in params and params["projectId"] is None
             and params.get("archived") is True and "includedThreadIds" not in params):
         # Imports scan the unassigned archive separately. Peers with archived
@@ -177,6 +187,7 @@ def run(args, root, server=None, *, env=None, timeout=45):
         if not args.exe or not exe.samefile(args.exe):
             raise ValueError("The real-client test must use the packaged app-server")
     else:
+        (root / "expected-skills-root").write_text(str(agent.parent / "AgentSkills"), encoding="utf-8")
         child.update(AGENTAPP_CODEX_EXE=str(peer), AGENT_PROTOCOL_ROOT=str(root),
                      AGENT_PROTOCOL_PYTHON=sys.executable,
                      AGENT_PROTOCOL_SCRIPT=str(Path(server).resolve(strict=True)))

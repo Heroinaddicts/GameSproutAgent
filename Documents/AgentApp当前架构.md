@@ -16,6 +16,8 @@ flowchart LR
     Native --> Workspace["内核工具与工作区"]
     Adapter --> REA["rea_inspect"]
     UI --> REA
+    Native --> Guides["REA MCP 指南"]
+    Native --> Skills["工程技能与原生命令"]
 ```
 
 1. 桌面端选定项目根、模型及权限。协议层只启动受控位置的配套内核，经标准输入输出进行初始化。
@@ -64,7 +66,14 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 普通命令、文件操作、沙箱和审批属于内核。用户可以指定目标文件路径。客户端不设固定输出目录、虚拟前缀、强制新建、分段发布、工单交付或签收规则。文件能否创建或修改取决于实际工具、工作区和权限。用户以前保存在任意目录的文件仍归用户所有。
 
-[REA](../AgentApp/Tools/REA/README.md) 通过 App Server 的 `dynamicTools` 声明一个 `rea_inspect`。调用沿 `item/tool/call` 到达工具模块，绑定项目并校验输入，结果或失败原因按请求 ID 返回。后续推理由[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)所在的原生回合处理。工具内部封装配套的本地解析能力与允许的官方 MCP 查询。原生 V2 子代理使用内核的动态工具继承功能。适配器根据原生子代理活动或父线程标识绑定项目，不能凭当前界面选项分配工具目录。手动预览直接调用相同实现，无需启动一个模型回合。项目文件内容按不可信数据展示。
+[REA](../AgentApp/Tools/REA/README.md) 按数据来源接入。
+
+- 查阅资料时，适配器在新建、恢复和派生线程时传入原生 `mcp_servers.rea` 配置。Codex 通过 `enabled_tools` 开放指南搜索、章节阅读和工作流程查询。使用[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)，缺包时普通会话仍可使用。
+- 读取项目文件时，App Server 通过 `dynamicTools` 声明一个 `rea_inspect`。调用沿 `item/tool/call` 到达工具模块，绑定项目并校验输入，结果或失败原因按请求 ID 返回。后续推理由[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)所在的原生回合处理。原生 V2 子代理继承动态工具，适配器根据原生子代理活动或父线程标识绑定项目。手动预览直接调用相同实现，无需启动一个模型回合。项目文件内容按不可信数据展示。
+- 查询分析详情和应用图时，工具在同一次 REA 调用会话内生成来源记录，再以 REA 返回的标识查询。来源与可展示的字段由[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定。客户端按文件摘要核对分页结果，不保存独立证据库。目录中只有名称的条目不构成调用授权。
+- Flutter 构建摘要和 Dart AOT 声明使用 REA 自己的 APK 临时副本。这两项操作各自使用隔离目录，只允许写入其私有子目录。项目文件、输入快照和运行包保持只读。结果保留 REA 的覆盖状态。Dart 快照版本候选数量不用于推算 SDK 发布版本。
+
+[工程技能与工具链](../AgentApp/Tools/Toolchains/README.md)随程序部署。适配器在初始化后用 `skills/extraRoots/set` 注册校验过的技能根。技能发现、加载及命令审批由 Codex 负责。工程脚本调用对应编译器、测试器或格式检查器，独立于 REA 文件预览。技能不会自动安装依赖或在后台发起构建。
 
 ### 模型与数据
 

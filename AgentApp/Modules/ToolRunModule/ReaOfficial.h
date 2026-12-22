@@ -6,6 +6,7 @@
 #include "ReaMetadataProjection.h"
 #include "ReaDeclarationProjection.h"
 #include "ReaFormatProjection.h"
+#include "ReaAnalysisView.h"
 #include "ReaInput.h"
 #include "ToolProcess.h"
 #include <QMap>
@@ -35,11 +36,98 @@ inline QString message(const QString& code) {
     if (code=="REA_INVALID_RESULT") return QStringLiteral("官方工具返回与请求、文件摘要或版本不符，未展示结果。");
     if (code=="UNSUPPORTED_FORMAT") return QStringLiteral("文件与所选官方工具不匹配，请先查看文件概览。");
     if (code=="CAPABILITY_UNAVAILABLE") return QStringLiteral("本机未安装所需的 REA 后端。");
+    if (code=="COLLECTION_UNAVAILABLE") return QStringLiteral("该文件未记录所选集合，无法核实其中的条目。");
     if (code=="PARSE_LIMIT") return QStringLiteral("文件结构超过官方工具解析上限。");
     return QStringLiteral("官方工具无法解析此文件，请检查格式与完整性。");
 }
 
-inline QString inputTool(const QString& id) {
+inline bool mobileGraph(const QString& id) {
+    return id=="project_android_application_graph" || id=="project_apple_application_graph" ||
+           id=="project_harmony_application_graph";
+}
+
+inline bool needsApkCopy(const QString& id) {
+    return id=="identify_flutter_build" || id=="inspect_dart_aot";
+}
+
+// REA determines the package family from the snapshot suffix. Never rename
+// an arbitrary ZIP to a requested platform, or copy an untrusted file name.
+inline QString mobileSuffix(const QString& id,const QString& path) {
+    const auto suffix=QFileInfo(path).suffix().toLower();
+    if (id=="project_android_application_graph" && suffix=="apk") return suffix;
+    if (id=="project_apple_application_graph" && (suffix=="ipa" || suffix=="zip")) return suffix;
+    if (id=="project_harmony_application_graph" && (suffix=="hap" || suffix=="hsp" || suffix=="app")) return suffix;
+    return {};
+}
+
+inline QStringList graphRows(const QString& id,const QJsonObject& result) {
+    QStringList rows;
+    if (mobileGraph(id)) {
+        const auto groups=result.value("components").toObject();
+        if (result.value("root_format").toString().isEmpty() || groups.isEmpty() ||
+            !result.value("runtime_families").isArray() || !result.value("unavailable_components").isArray()) return {};
+        rows << QStringLiteral("%1 · 静态应用图").arg(declaration(result.value("root_format")).toUpper());
+        qsizetype total=0;
+        for (auto it=groups.constBegin();it!=groups.constEnd();++it) {
+            if (!it.value().isArray()) return {};
+            total+=it.value().toArray().size();
+        }
+        rows << "components="+QString::number(total);
+        for (const auto& key : QStringList{"manifests","bundle_metadata","resources","frameworks","executables",
+                                           "native_libraries","dex","bytecode","jvm_classes","javascript","signing"}) {
+            if (groups.contains(key)) rows << key+"="+QString::number(groups.value(key).toArray().size());
+        }
+        for (const auto& key : QStringList{"unavailable_components","application_roots","bundles",
+                                            "app_pack_children","unclassified_components"}) {
+            if (result.contains(key)) {
+                if (!result.value(key).isArray()) return {};
+                rows << key+"="+QString::number(result.value(key).toArray().size());
+            }
+        }
+        for (const auto& family : result.value("runtime_families").toArray())
+            rows << QStringLiteral("运行时线索 · ")+declaration(family);
+        return rows;
+    }
+    if (id!="project_managed_application_graph") return {};
+    const auto counts=result.value("summary").toObject();
+    const auto graph=result.value("graph").toObject();
+    const auto nodes=graph.value("nodes").toArray(),edges=graph.value("edges").toArray();
+    if (nodes.isEmpty() || !graph.value("edges").isArray() ||
+        counts.value("graph_nodes").toInt(-1)!=nodes.size() || counts.value("graph_edges").toInt(-1)!=edges.size())
+        return {};
+    rows << QStringLiteral(".NET · 静态应用图");
+    for (const auto& key : QStringList{"graph_nodes","graph_edges","types","methods","fields","calls","field_accesses"}) {
+        const int count=counts.value(key).toInt(-1);
+        if (count<0) return {};
+        rows << key+"="+QString::number(count);
+    }
+    QMap<QString,QString> labels;
+    for (const auto& value : nodes) {
+        const auto node=value.toObject();
+        const auto key=node.value("node_id").toString();
+        const auto facts=node.value("observations").toArray();
+        if (key.isEmpty() || labels.contains(key) || facts.isEmpty()) return {};
+        const auto label=declaration(facts.first().toObject().value("label"));
+        labels.insert(key,label);
+        rows << declaration(node.value("kind"))+" · "+label;
+    }
+    for (const auto& value : edges) {
+        const auto edge=value.toObject();
+        const auto from=labels.value(edge.value("source_node_id").toString());
+        const auto to=labels.value(edge.value("target_node_id").toString());
+        if (from.isEmpty() || to.isEmpty()) return {};
+        rows << from+" → "+to+" · "+declaration(edge.value("relation"));
+    }
+    return rows;
+}
+
+inline QString inputTool(const QString& id,const QString& query) {
+    if (id=="inspect_analysis_view") {
+        const auto* c=selection(query);
+        return c ? c->producer : QString{};
+    }
+    if (id=="project_managed_application_graph") return "inspect_managed_members";
+    if (mobileGraph(id)) return "inspect_artifact";
     if (id=="compare_artifacts") return "inspect_artifact";
     if (id=="compare_managed_members") return "inspect_managed_members";
     return id;
@@ -96,6 +184,33 @@ inline QJsonObject fileArguments(const QString& id,const QString& path) {
         args["view"]=QJsonObject{{"collection","tensors"},{"fields",QJsonArray{"index","shape"}},{"limit",128}};
     } else if (id=="inspect_deb_package" || id=="inspect_labview_artifact" || id=="inspect_devicetree") {
         args["detail"]="summary";
+    } else if (id=="inspect_evtx_archive" || id=="inspect_playwright_trace" || id=="inspect_byte_entropy") {
+        args["detail"]="summary";
+        if (id=="inspect_evtx_archive") args["max_file_bytes"]=ReaInput::MaxBytes;
+    } else if (id=="inspect_windows_shortcut") {
+        args["max_file_bytes"]=16*1024*1024;
+    } else if (needsApkCopy(id)) {
+        args["apk_limits"]=QJsonObject{{"apk_bytes",ReaInput::MaxBytes},{"metadata_read_bytes",8*1024*1024},
+            {"library_bytes",ReaInput::MaxBytes},{"extraction_bytes",2*ReaInput::MaxBytes},
+            {"abi_count",16},{"library_path_bytes",1024},{"snapshot_hash_candidates",64}};
+        if (id=="inspect_dart_aot") {
+            args["detail"]="summary";
+            args["pool_policy"]=QJsonObject{{"uri_limit",1},{"token_limit",1},{"run_bytes",128},{"token_bytes",128}};
+        }
+    } else if (id=="inspect_firmware_architecture_candidates") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+    } else if (id=="inspect_kernel_module" || id=="inspect_kernel_build_config") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        if (id=="inspect_kernel_build_config") {
+            args["limit"]=1;
+            args["max_payload_bytes"]=ReaInput::MaxBytes;
+        }
+    } else if (id=="inspect_pe_load_config" || id=="inspect_pe_overlay" || id=="inspect_binary_hardening" ||
+               id=="inspect_native_initializers" || id=="identify_native_toolchain" ||
+               id=="inspect_elf_unwind_ranges" || id=="inspect_pe_unwind_ranges" || id=="inspect_macho_function_starts") {
+        args["max_file_bytes"]=ReaInput::MaxBytes;
+        if (id=="inspect_native_initializers" || id=="inspect_elf_unwind_ranges" ||
+            id=="inspect_pe_unwind_ranges" || id=="inspect_macho_function_starts") args["limit"]=1;
     }
     return args;
 }
@@ -103,6 +218,10 @@ inline QJsonObject fileArguments(const QString& id,const QString& path) {
 // One request, one local server. Nothing is persisted between calls. Read only
 // the bundled package and this call's fixed-name copies, never the live tree.
 class Session final {
+    // Keep the child directory pinned until the server and its handles close.
+    // The enclosing Scratch owns cleanup, including cancellation and failed starts.
+    std::unique_ptr<ProjectFileAccess::Directory> apkPin;
+    QString apkOperation;
     QProcess child;
     const ToolProcess::Trace& trace;
     ToolProcess::Budget budget;
@@ -178,7 +297,8 @@ class Session final {
         }
     }
     QJsonObject invoke(const QString& id,const QJsonObject& arguments) {
-        if (!ReaViews::officialEntry(id)) return fail("REA_INVALID_RESULT");
+        if (!ReaViews::officialEntry(id) || (apkPin ? id!=apkOperation : needsApkCopy(id)))
+            return fail("REA_INVALID_RESULT");
         const auto result=rpc("tools/call",{{"name",id},{"arguments",arguments}});
         if (result["isError"].toBool()) {
             const auto content=result["content"].toArray();
@@ -205,17 +325,39 @@ public:
     ~Session() { ToolProcess::stop(child,trace,1500); }
     QString status() const { return error; }
     const ToolProcess::Budget& window() const { return budget; }
-    bool start(const QString& node,const QString& package,const ToolProcess::Scratch& scratch) {
+    bool start(const QString& node,const QString& package,const ToolProcess::Scratch& scratch,
+               const QString& operation={}) {
         const auto temp=QDir::toNativeSeparators(scratch.path());
-        child.setProcessEnvironment(scratch.environment(node));
+        auto env=scratch.environment(node);
+        QStringList args{"--permission","--allow-fs-read="+QDir::toNativeSeparators(package),"--allow-fs-read="+temp};
+        if (needsApkCopy(operation)) {
+            // FlutterBuildProvider creates and then deletes its own private copy.
+            // Never grant write access to the caller's input, the read-only staged
+            // file beside this directory, the package or the whole scratch root.
+            const auto copy=scratch.filePath("provider");
+            if (!scratch.current() || copy.contains('*') || !QDir().mkdir(copy)) {
+                fail("REA_INPUT_FAILED");
+                return false;
+            }
+            apkPin=std::make_unique<ProjectFileAccess::Directory>(copy);
+            if (apkPin->resolved!=copy || ProjectFileAccess::isLink(QFileInfo(copy)) ||
+                !QDir(copy).isEmpty(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden|QDir::System)) {
+                fail("REA_INPUT_FAILED");
+                return false;
+            }
+            apkOperation=operation;
+            const auto privateTemp=QDir::toNativeSeparators(copy);
+            for (const auto key : {"TEMP","TMP","TMPDIR"}) env.insert(key,privateTemp);
+            args << "--allow-fs-write="+privateTemp;
+        }
+        args << "--no-addons" << "--no-global-search-paths" << "--disallow-code-generation-from-strings"
+             << "--max-old-space-size=192" << QDir(package).filePath("scripts/rea.mjs") << "mcp";
+        child.setProcessEnvironment(env);
         child.setWorkingDirectory(scratch.path());
         // One absolute budget for startup, handshake and all tool calls,
         // including both input inspections and the final comparison.
         budget=ToolProcess::Budget(25000);
-        const auto started=ToolProcess::start(child,node,{"--permission","--allow-fs-read="+QDir::toNativeSeparators(package),
-            "--allow-fs-read="+temp,"--no-addons","--no-global-search-paths",
-            "--disallow-code-generation-from-strings","--max-old-space-size=192",
-            QDir(package).filePath("scripts/rea.mjs"),"mcp"},stopped,trace,"rea_start",2000);
+        const auto started=ToolProcess::start(child,node,args,stopped,trace,"rea_start",2000);
         if (started!=ToolProcess::Outcome::End) {
             fail(started==ToolProcess::Outcome::Cancelled ? "CANCELLED" : "REA_START_FAILED");
             return false;
@@ -231,12 +373,72 @@ public:
         rpc("notifications/initialized",{},true);
         return phase.complete();
     }
-    QJsonObject inspect(const QString& id,const QString& path,const QString& sha) {
+    QJsonObject inspect(const QString& id,const QString& path,const QString& sha,bool retained=false) {
         RequestPhase phase(*this);
-        const auto evidence=invoke(id,fileArguments(id,path));
+        auto args=fileArguments(id,path);
+        if (retained) {
+            args.remove("view");
+            args["detail"]="summary";
+        }
+        const auto evidence=invoke(id,args);
         const auto identity=evidence["subject"].toObject()["identity"].toObject();
         if (identity["kind"]!="file" || identity["sha256"]!=sha) return fail("REA_INVALID_RESULT");
+        if (apkPin) {
+            const auto data=evidence.value("normalized_result").toObject();
+            const bool summary=id=="inspect_dart_aot";
+            const auto report=summary ? data.value("summary").toObject() : data;
+            if (report.value("target").toObject().value("sha256")!=sha ||
+                (summary && (data.value("kind")!="summary" || data.value("parent_operation")!=id ||
+                    data.value("artifact").toObject().value("sha256")!=sha))) return fail("REA_INVALID_RESULT");
+        }
+        if (retained) {
+            const auto data=evidence["normalized_result"].toObject();
+            const auto digest=data["parent_digest"].toString();
+            static const QRegularExpression valid(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+            if (evidence["operation"]!="inspect_analysis_view" || data["kind"]!="summary" ||
+                data["parent_operation"]!=id || !valid.match(digest).hasMatch() || data["parent_evidence_id"]!="ev_"+digest ||
+                data["artifact"].toObject()["sha256"]!=sha || !data["summary"].isObject()) return fail("REA_INVALID_RESULT");
+        }
         return phase.complete() ? evidence : QJsonObject{};
+    }
+
+    // The only source is this server's own verified summary. Never accept
+    // inline records, evidence files or references supplied by the client.
+    QJsonObject project(const QString& id,const QJsonObject& source,const QString& sha,
+                        const QJsonObject& request) {
+        RequestPhase phase(*this);
+        const auto parent=source.value("parent_evidence_id").toString();
+        const QJsonObject reference{{"kind","retained-evidence"},{"evidence_id",parent}};
+        const bool detail=id=="inspect_analysis_view";
+        const auto* collection=detail ? selection(request.value("query").toString()) : nullptr;
+        QJsonObject args;
+        if (collection) args={{"source",reference},{"view",collection->view(request)}};
+        else if (id=="project_managed_application_graph") args={{"managed_members",reference}};
+        else if (mobileGraph(id)) args={{"inventory_evidence",QJsonArray{reference}}};
+        else return fail("REA_INVALID_RESULT");
+        const auto evidence=invoke(id,args);
+        const auto identity=evidence.value("subject").toObject().value("identity").toObject();
+        const auto params=evidence.value("parameters").toObject();
+        const auto data=evidence.value("normalized_result").toObject();
+        if (evidence.value("operation")!=id || identity.value("kind")!="file" ||
+            identity.value("sha256")!=sha) return fail("REA_INVALID_RESULT");
+        if (collection) {
+            if (params.value("parent_evidence_id")!=parent || params.value("view")!=args.value("view") ||
+                data.value("parent_evidence_id")!=parent || data.value("parent_digest")!=source.value("parent_digest") ||
+                data.value("parent_operation")!=collection->producer || data.value("kind")!=collection->kind ||
+                data.value("view")!=args.value("view") || data.value("artifact").toObject().value("sha256")!=sha)
+                return fail("REA_INVALID_RESULT");
+            if (data.value("coverage").toObject().value("status")=="unavailable") return fail("COLLECTION_UNAVAILABLE");
+        } else if (mobileGraph(id)) {
+            const auto manifest=source.value("summary").toObject().value("manifest").toObject();
+            if (params.value("inventory_evidence_ids")!=QJsonArray{parent} ||
+                data.value("source_evidence_ids")!=QJsonArray{parent} || data.value("root_sha256")!=sha ||
+                manifest.value("root_sha256")!=sha || data.value("root_format")!=manifest.value("root_format"))
+                return fail("REA_INVALID_RESULT");
+        } else if (params.value("managed_members_evidence_id")!=parent ||
+                   data.value("source_evidence")!=params || data.value("root_artifact_sha256")!=sha)
+            return fail("REA_INVALID_RESULT");
+        return phase.complete() ? data : QJsonObject{};
     }
 
     QStringList settings() {
@@ -296,6 +498,36 @@ public:
         return phase.complete() ? data : QJsonObject{};
     }
 
+    QStringList comparePng(const QJsonObject& before,const QJsonObject& after) {
+        RequestPhase phase(*this);
+        const auto evidence=invoke("compare_web_screenshots",{{"before",before},{"after",after},{"channel_threshold",0}});
+        const auto params=evidence.value("parameters").toObject();
+        const auto data=evidence.value("normalized_result").toObject();
+        const auto invalid=[&] { fail("REA_INVALID_RESULT"); return QStringList{}; };
+        if (evidence.value("operation")!="compare_web_screenshots" ||
+            params.value("before_artifact_sha256")!=before.value("sha256") ||
+            params.value("after_artifact_sha256")!=after.value("sha256") ||
+            params.value("channel_threshold").toInt(-1)!=0 || data.value("channel_threshold").toInt(-1)!=0)
+            return invalid();
+        const auto a=data.value("before").toObject(),b=data.value("after").toObject();
+        const int w=a.value("width").toInt(),h=a.value("height").toInt();
+        const int w2=b.value("width").toInt(),h2=b.value("height").toInt();
+        if (qMin(qMin(w,h),qMin(w2,h2))<=0) return invalid();
+        const auto status=data.value("status").toString();
+        const auto count=data.value("compared_pixels").toInteger(-1);
+        const auto changed=data.value("changed_pixels").toInteger(-1);
+        QStringList rows{QStringLiteral("PNG · %1 × %2 → %3 × %4").arg(w).arg(h).arg(w2).arg(h2)};
+        if (w!=w2 || h!=h2) {
+            if (status!="dimension_mismatch" || count!=0 || !data.value("changed_pixels").isNull()) return invalid();
+            rows << QStringLiteral("尺寸不同，未逐像素比较");
+        } else {
+            if (count!=qint64(w)*h || changed<0 || changed>count ||
+                status!=(changed ? "different" : "identical")) return invalid();
+            rows << "compared_pixels="+QString::number(count) << "changed_pixels="+QString::number(changed);
+        }
+        return phase.complete() ? rows : QStringList{};
+    }
+
     QJsonObject compare(const QString& id,const QJsonObject& left,const QJsonObject& right) {
         RequestPhase phase(*this);
         const bool members=id=="compare_managed_members";
@@ -338,7 +570,7 @@ inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& reques
     QJsonArray items;
     for (int i=offset;i<rows.size() && items.size()<limit;++i) {
         const auto& row=rows.at(i);
-        items.append(row.size()>240 ? row.left(row.at(238).isHighSurrogate() ? 238 : 239)+QChar(0x2026) : row);
+        items.append(clipped(row));
     }
     const int next=offset+int(items.size());
     auto summary=QStringLiteral("官方工具 · %1 · %2 · 匹配 %3 项").arg(entry.label,id).arg(rows.size());
@@ -421,11 +653,26 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     const auto& id=entry.id;
     const bool pair=ReaViews::needsOther(id);
     const auto size=request["length"].toInt();
-    const auto fileTool=inputTool(id);
+    const auto query=request["query"].toString();
+    const auto fileTool=inputTool(id,query);
+    const bool retained=fileTool!=id && !pair;
+    const bool png=id=="compare_web_screenshots";
+    QJsonArray images;
     QStringList paths,digests;
     for (int i=0;i<(pair ? 2 : 1);++i) {
         const auto bytes=i ? QByteArrayView(input).sliced(size) : QByteArrayView(input).first(size);
-        const auto path=scratch.filePath(i ? "other.bin" : "input.bin");
+        if (png) {
+            if (stop()) return {"CANCELLED",{}};
+            const auto raw=QByteArray::fromRawData(bytes.data(),bytes.size());
+            if (!raw.startsWith("\x89PNG\r\n\x1a\n")) return {"UNSUPPORTED_FORMAT",{}};
+            const auto digest=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+            digests << digest;
+            images.append(QJsonObject{{"bytes",bytes.size()},{"media_type","image/png"},{"sha256",digest},
+                                      {"data_base64",QString::fromLatin1(raw.toBase64())}});
+            continue;
+        }
+        const auto path=scratch.filePath(i ? QStringLiteral("other.bin") :
+            QStringLiteral("input.")+request["package_suffix"].toString(QStringLiteral("bin")));
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly|QIODevice::NewOnly) ||
             !ReaInput::ordinaryFile(scratch.path(),file)) return {"REA_INPUT_FAILED",{}};
@@ -444,9 +691,35 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     if (stop()) return {"CANCELLED",{}};
     prepare.finish();
     Session server(stop,prepare.operation());
-    if (!server.start(node,package,scratch)) return {server.status(),{}};
-    auto evidence=server.inspect(fileTool,paths.first(),digests.first());
+    if (!server.start(node,package,scratch,id)) return {server.status(),{}};
+    if (png) {
+        auto rows=server.comparePng(images.first().toObject(),images.last().toObject());
+        if (rows.isEmpty()) return {server.status(),{}};
+        rows.prepend(QStringLiteral("对比 SHA-256 ")+digests.last());
+        rows.prepend(QStringLiteral("基准 SHA-256 ")+digests.first());
+        return projectPage(entry,request,rows,false,server.window());
+    }
+    auto evidence=server.inspect(fileTool,paths.first(),digests.first(),retained);
     if (evidence.isEmpty()) return {server.status(),{}};
+    if (retained) {
+        const auto source=evidence.value("normalized_result").toObject();
+        const auto result=server.project(id,source,digests.first(),request);
+        if (result.isEmpty()) return {server.status(),{}};
+        const auto summary=source.value("summary").toObject();
+        const auto coverage=summary.value("coverage").toObject();
+        const bool partial=coverage.value("state")=="partial" || coverage.value("status")=="partial" ||
+            summary.value("source_complete")==false || summary.value("metadata").toObject().value("status")=="partial";
+        if (const auto* c=id=="inspect_analysis_view" ? selection(query) : nullptr) {
+            const auto page=detailPage(*c,result,c->view(request),digests.first(),partial);
+            if (page.isEmpty()) return {"REA_INVALID_RESULT",{}};
+            return {{},page,server.window()};
+        }
+        auto rows=graphRows(id,result);
+        if (rows.isEmpty()) return {"REA_INVALID_RESULT",{}};
+        rows.prepend("SHA-256 "+digests.first());
+        return projectPage(entry,request,rows,partial || (mobileGraph(id) &&
+            !result.value("coverage").toObject().value("inventory_complete").toBool()),server.window());
+    }
     if (pair) {
         const auto right=server.inspect(fileTool,paths.last(),digests.last());
         if (right.isEmpty()) return {server.status(),{}};
@@ -460,6 +733,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     if (rows.isEmpty()) rows=metadataRows(id,data);
     if (rows.isEmpty()) rows=declarationRows(id,data);
     if (rows.isEmpty()) rows=formatRows(id,data);
+    if (rows.isEmpty()) rows=staticRows(id,data,size);
     if (id=="inspect_v8_code_cache") {
         const auto header=data.value("header").toObject();
         const auto headerSize=header.value("header_bytes").toInt(-1);
@@ -482,6 +756,10 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         rows.prepend("SHA-256 "+digests.first());
     }
     const bool partial=data["coverage"].toObject()["status"]=="partial" ||
+        (id=="identify_flutter_build" && data["coverage"]!="complete") ||
+        (id=="inspect_dart_aot" && data["summary"].toObject()["coverage"]!="complete") ||
+        (id=="inspect_firmware_architecture_candidates" &&
+            (data["coverage"].toObject()["status"]!="complete" || data["elf_census"].toObject()["omitted_tallies"].toInt()>0)) ||
         (id=="inspect_model_artifact" && data["model"].toObject()["counts"].toObject()["tensors"].toInt()>128);
     return projectPage(entry,request,rows,partial,server.window());
 }

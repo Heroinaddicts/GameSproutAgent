@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QJsonObject>
 #include <QList>
+#include <QSet>
 #include <atomic>
 #include <memory>
 
@@ -50,8 +51,10 @@ private:
     QRadioButton* baseTarget_ = nullptr;
     QRadioButton* otherTarget_ = nullptr;
     QLineEdit* query_ = nullptr;
+    QComboBox* collection_ = nullptr;
     QCheckBox* availableOnly_ = nullptr;
     QTimer* inventorySearch_ = nullptr;
+    QSet<QString> inventoryLinks_;
     QBoxLayout* selector_ = nullptr;
     QComboBox* group_ = nullptr;
     QComboBox* view_ = nullptr;
@@ -63,7 +66,7 @@ private:
     QPushButton* previous_ = nullptr;
     QPushButton* next_ = nullptr;
     QLabel* page_ = nullptr;
-    QString method_, assemblySha256_;
+    QString method_, fileSha256_;
     QList<int> listOffsets_{0}, instructionOffsets_{0};
     int nextOffset_ = -1;
     QTextBrowser* result_ = nullptr;

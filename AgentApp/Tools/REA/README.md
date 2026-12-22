@@ -2,9 +2,9 @@
 
 ## 在会话中使用
 
-1. 在会话中点击 **REA 分析**。从 **可用视图** 选择内置功能，或进入 **官方目录**，默认已勾选 **只看可调用**，可按中文名、用途、分组或工具 ID 查找。取消勾选可看完整目录。点击绿色名称可切换分析方式。
+1. 在会话中点击 **REA 分析**。从 **可用视图** 选择内置功能，或进入 **官方目录**，默认已勾选 **只看本地可调用**，可按中文名、用途、分组或工具 ID 查找。取消勾选可查看会话指南和未开放工具的限制原因。点击绿色名称可切换分析方式。
 2. 从项目文件树选择获授权的文件，或输入项目相对路径。对比时先选基准文件，再选对比文件。程序或镜像分析请选择项目内子目录。查询工具清单和运行参数不需要路径。
-3. 点击 **本地分析** 或 **运行官方工具** 在窗口内查看结果。可以按关键词筛选、切换每页条数或翻页。手动预览不请求模型，不计模型费用。
+3. 点击 **查询目录**、**本地分析** 或 **运行官方工具** 在窗口内查看结果。可以按关键词筛选、切换每页条数或翻页。手动预览不请求模型，不计模型费用。
 
 | 选择视图 | 查看内容 |
 | --- | --- |
@@ -16,7 +16,7 @@
 | 公开 API 对比 | 两个 .NET 程序集公开类型名和方法签名的增删，保留同名重载次数。忽略程序集归属、字段、泛型约束和方法体 |
 | WebAssembly、压缩包目录 | WASM v1 核心模块的节目录或 ZIP 中央目录，不解压项目文件 |
 | 包与编译信息 | NuGet 标识、版本及依赖，VSIX 标识、版本及目标平台，或 Go 编译版本与架构 |
-| 可用视图、官方目录 | 前者列出 19 个内置视图（含两个目录），后者列出 REA 7.1.0 的 285 项工具，标明已接入和仅索引的条目 |
+| 可用视图、官方目录 | 前者列出 19 个内置视图（含两个目录），后者列出 REA 7.1.0 的 285 项工具，区分本地可调用、会话原生 MCP 和仅索引条目 |
 
 Agent 使用同一个 `rea_inspect` 工具。用 `{"view":"catalog"}` 查可用视图，用 `{"view":"inventory","query":"managed"}` 查官方索引。索引名称不能作为命令或插件入口。升级运行时须同步核对官方目录摘要、解析器接口和样例。
 
@@ -26,10 +26,36 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 
 ## 官方工具
 
-本版通过本地 REA MCP 调用下表的 38 项工具。目录内另有 247 项仅供查阅。可调用的范围包括文件、双文件对比、目录及本地运行参数查询，不提供设备控制、进程操作、任意命令或其他第三方后端入口。需要 WABT 的官方 WebAssembly 操作未启用，内置 WebAssembly 视图仍可查看节表。
+本版可在工作台和会话的 `rea_inspect` 中使用下表的 62 项官方工具。目录中的 `search_guidance`、`read_guidance_section`、`guided_workflows` 由 Codex 会话在原生 MCP 服务就绪后单独调用。其余索引项会显示所需后端或限制，例如需要活动文档、第三方工具或尚未支持的输入组合。内置 WebAssembly 视图可查看节表。
+
+用 `inventory` 的 `query="available:"` 分页查询本地可调用 ID。回执的 `capabilities` 包含本页各项的来源、可调用状态和所需输入。仅索引和仅会话可用的条目不能作为 `rea_inspect` 视图执行。目录检索、文件分析以及手动预览均无需打开或运行目标程序。
 
 | 工作台分组 | 名称 | 官方工具 ID | 结果范围 |
 | --- | --- | --- | --- |
+| 文件 | 分析详情 | `inspect_analysis_view` | 按集合分页，默认 methods。可用 types、fields、references 或 methods:精确名称 |
+| .NET | 程序集关系图 | `project_managed_application_graph` | 查看同一程序集的类型、成员与静态关系 |
+| 软件包 | Android 应用图 | `project_android_application_graph` | 查看 APK 中组件与运行时类别统计 |
+| 软件包 | Apple 应用图 | `project_apple_application_graph` | 查看 IPA 或 ZIP 的应用包及组件统计 |
+| 软件包 | HarmonyOS 应用图 | `project_harmony_application_graph` | 查看 HAP、HSP 或 App Pack 的组件统计 |
+| 软件包 | Flutter 构建摘要 | `identify_flutter_build` | 统计 APK 的 ABI 数量和有效应用 ELF 头，显示引擎声明中的 Dart VM 数字版本及覆盖情况 |
+| 软件包 | Dart AOT 声明 | `inspect_dart_aot` | 统计 APK 中一个 ABI 的快照节数与版本标识候选数。无法从这些计数推断 SDK 版本 |
+| 原生文件 | PE 加载声明 | `inspect_pe_load_config` | 查看加载配置和线程本地存储声明统计 |
+| 原生文件 | PE 附加数据 | `inspect_pe_overlay` | 查看文件大小与附加数据区数量，不提取内容 |
+| 原生文件 | 构建保护声明 | `inspect_binary_hardening` | 仅统计映像声明数量，不评估安全性 |
+| 原生文件 | 初始化表 | `inspect_native_initializers` | 查看 ELF、Mach-O 的初始化条目统计 |
+| 原生文件 | 编译工具链 | `identify_native_toolchain` | 查看编译标识的识别状态与候选语言 |
+| 原生文件 | ELF 架构声明 | `inspect_firmware_architecture_candidates` | 汇总有效 ELF 头声明的架构、位数、字节序和扫描覆盖范围。文件中可能有多个不同架构的映像，不能推断设备型号 |
+| 原生文件 | ELF 展开表 | `inspect_elf_unwind_ranges` | 统计异常展开条目与公共信息记录 |
+| 原生文件 | PE 展开表 | `inspect_pe_unwind_ranges` | 统计异常目录中的展开条目 |
+| 原生文件 | Mach-O 函数表 | `inspect_macho_function_starts` | 统计函数起点及代码内数据条目 |
+| 文件 | 字节熵 | `inspect_byte_entropy` | 查看文件整体字节熵、分块大小和数量 |
+| 数据文件 | 快捷方式格式 | `inspect_windows_shortcut` | 只查看 Shell Link 文件头与数据块统计，不解析目标路径 |
+| 原生文件 | Electron 配置声明 | `inspect_electron_fuses` | 仅统计架构切片和配置声明数量 |
+| 数据文件 | 事件日志结构 | `inspect_evtx_archive` | 仅查看 EVTX 文件版本、块数与记录统计 |
+| 数据文件 | Playwright 跟踪摘要 | `inspect_playwright_trace` | 仅查看离线归档的事件分类计数，不显示内容或地址 |
+| 原生文件 | 内核模块声明 | `inspect_kernel_module` | 只统计未压缩 ELF 模块中的声明和版本条目 |
+| 原生文件 | 内核构建版本 | `inspect_kernel_build_config` | 仅查看 Linux 版本，不显示构建身份或配置项 |
+| 文件 | PNG 像素对比 | `compare_web_screenshots` | 比较两张已有 PNG 的尺寸与变化像素，仅离线，合计最多 10 MiB |
 | 文件 | 文件概览 | `inspect_artifact` | 格式、大小、架构、文件摘要和检查范围 |
 | 文件 | 文件对比 | `compare_artifacts` | 对比基准文件和新版文件的内容与清单变化 |
 | .NET | 程序集原生接口 | `inspect_managed_native_boundaries` | 统计托管程序集中的原生接口声明 |
@@ -69,6 +95,24 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 | 目录与环境 | OCI 镜像目录 | `inspect_oci_image_layout` | 选择包含 oci-layout 的子目录，查看布局版本和镜像统计 |
 | 目录与环境 | 运行参数 | `inspect_analysis_settings` | 查看当前本地 REA 服务的请求、返回和清单限制，无需文件 |
 
+### 查看原生详情
+
+在 **分析详情** 选择集合和输入文件。程序先在受限的本地 REA 服务中生成该文件的摘要，再由同一个服务用刚生成的证据读取所选页。调用方只能指定集合、名称和页码，不能自行传入证据、第三方路径或字段清单。每页返回 `selector`、`producer`、`sha256` 和 `total`。使用 `next_offset` 翻页，文件摘要变化时从头查询。总数只涵盖已记录的行。集合为空可得到零条结果，未记录的集合会说明无法核实。
+
+```json
+{"view":"inspect_analysis_view","path":"bin/Calculator.dll","query":"methods:Calculate","offset":0,"limit":10}
+```
+
+| 输入 | `query` 中可用的集合 |
+| --- | --- |
+| .NET 方法、类型、字段、成员引用、导出类型、调用和字段访问 | `methods`（默认）、`types`、`fields`、`member_refs`、`exported_types`、`call_edges`、`field_accesses`，均可追加 `:精确名称` |
+| .NET 引用、资源、特性声明 | `references`、`resources`、`attributes` |
+| 容器、导出、ELF 依赖、Go、Rust、设备树 | `occurrences`、`exports`、`needed`、`go_dependencies`、`rust_packages`、`nodes` |
+| LabVIEW、模型、Python、OpenAPI | `labview_blocks`、`labview_sections`、`tensors`、`code_objects`、`operations` |
+| 分块字节熵、GPU、BEAM、IL2CPP、APK 签署声明 | `entropy_blocks`、`gpu_objects`、`beam_chunks`、`il2cpp_sections`、`signers` |
+
+方法声明显示 REA 解出的参数和返回类型。字段值、特性正文、原始记录和证据 ID 不随回执发送。四种应用图沿用同一服务中的文件证据。托管图展示静态成员关系，移动应用图展示打包组件与运行时类别线索，仅支持项目内已有的 APK、IPA、ZIP、HAP、HSP 和 App Pack 文件，无法证明运行时行为。
+
 ### 分析程序或镜像目录
 
 选择 **官方 · 目录与环境**，再选择 **桌面程序目录** 或 **OCI 镜像目录**。选择项目内专用的构建子目录，点击 **运行官方工具**。桌面程序结果列出候选运行时和依据文件数，不能证明程序能够正常启动。OCI 结果仅列出布局、索引、镜像与数据块统计，不展示配置中的环境变量、命令或镜像内容。
@@ -81,7 +125,7 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 
 ### 会话调用
 
-创建线程时，AgentApp 通过 GameSproutCodex App Server 的 `dynamicTools` 注册 `rea_inspect`。由内核决定何时调用，客户端处理 `item/tool/call`，用原请求 ID 返回分析结果或失败原因。内核创建的子线程沿用父线程绑定的项目，无法确认项目身份的请求会被拒绝。先查可调用 ID，再用 ID 指定视图。两种官方对比工具都需要 `other` 作为新版文件。以下是独立的参数示例。
+创建线程时，AgentApp 通过 GameSproutCodex App Server 的 `dynamicTools` 注册 `rea_inspect`。由内核决定何时调用，客户端处理 `item/tool/call`，用原请求 ID 返回分析结果或失败原因。内核创建的子线程沿用父线程绑定的项目，无法确认项目身份的请求会被拒绝。先查可调用 ID，再用 ID 指定视图。三项官方对比工具 `compare_artifacts`、`compare_managed_members` 和 `compare_web_screenshots` 都用 `path` 指定基准文件，用 `other` 指定对比文件。内置的公开 API 对比 `compare` 也按这一顺序接收两个程序集。以下是独立的参数示例。
 
 ```json
 {"view":"inventory","query":"available:","limit":64}
@@ -107,9 +151,11 @@ REA 只对当前项目内可读的普通文件做只读静态分析，不运行�
 {"view":"inspect_analysis_settings"}
 ```
 
-未命中缓存的官方查询在工作线程启动一次受限的本地 REA 服务。宿主先检查项目归属和文件，再把核对过的字节复制到应用私有数据目录下本次独占的临时目录。REA 只能读取配套包和该次临时目录，不能启动子进程或写入用户文件。官方调用限时 25 秒，结束或取消时停止进程，确认已停止且目录身份未变后清理副本。强制结束应用或无法确认进程停止时可能留有临时目录。内置 IL 视图直接传送字节，不产生程序集副本。
+未命中缓存的官方查询在工作线程启动一次受限的本地 REA 服务。宿主先检查项目归属和文件，再把核对过的字节复制到应用私有数据目录下本次独占的临时目录。PNG 对比将两张已有的非交错 8 位 RGB 或 RGBA PNG 直接作为含长度和 SHA-256 的内存快照提交，合计最多 10 MiB，不打开浏览器。REA 只能读取配套包和该次临时目录，不能启动子进程或写入用户文件。官方调用限时 25 秒，结束或取消时停止进程，确认已停止且目录身份未变后清理副本。强制结束应用或无法确认进程停止时可能留有临时目录。内置 IL 视图直接传送字节，不产生程序集副本。
 
-回执中 `provider=rea-mcp` 表示官方调用，`official_tool` 记录具体 ID。宿主核对服务版本和请求类型。文件分析核对 SHA-256，目录分析核对官方摘要与当前临时快照的关联，最终仅提取各项工具允许的字段。对比通过同一进程内的两份文件证据执行，核对证据关联与左右顺序。工具的完整原始对象、绝对临时路径和诊断文本不会传给模型。输出是摘要，文件概览、签名清单和依赖数量不代表已验证程序行为或签名可信性。
+只有 Flutter 和 Dart AOT 两项会在本次临时区再创建一个独立空目录，专供 REA 写入并回收自己的 APK 和库副本。宿主将这两个入口的 `TEMP`、`TMP`、`TMPDIR` 都指向此目录。项目、输入快照、运行包不授予写权限。结果不含字符串池、库路径、原始字节或设备标识。若返回 `coverage=partial`，统计只涵盖已确认的部分。
+
+回执中 `provider=rea-mcp` 表示官方调用，`official_tool` 记录具体 ID。宿主核对服务版本和请求类型。文件分析核对 SHA-256，目录分析核对官方摘要与当前临时快照的关联，最终仅提取各项工具允许的字段。文件对比和程序集成员对比复用同一进程内的两份文件证据，核对证据关联与左右顺序。PNG 对比核对两张图片的摘要、顺序、尺寸和像素统计。工具的完整原始对象、绝对临时路径和诊断文本不会传给模型。输出是摘要，文件概览、签名清单和依赖数量不代表已验证程序行为或签名可信性。
 
 ## 对比两个 .NET 程序集
 
@@ -167,10 +213,10 @@ python -I -B AgentApp/Tools/REA/check.py
 在 Windows 上安装并核验配套运行时、构建 AgentApp Release 和测试目标后，在仓库根目录运行以下命令。测试使用隔离项目、自制样本、离屏界面与模拟 App Server，调用本机真实 REA 运行时，不访问模型。缺少配套运行时会导致验收失败。
 
 ```powershell
-ctest --test-dir AgentApp/build -C Release -R '^Agent\.Tools\.Rea$' --output-on-failure
+ctest --test-dir AgentApp/build -C Release -R '^Agent\.Tools\.Rea(Collections)?$' --output-on-failure
 ```
 
-`Agent.Tools.Rea` 先核对缺包拒绝，再验证内置解析器和实际开放的官方目录。每组先执行手动预览，再通过线程注册的动态工具发送请求，按原请求 ID 校验成功和失败回执。范围包括未绑定线程、越界与链接拒绝、取消、摘要、双文件顺序、分页、缓存和临时目录清理。
+`Agent.Tools.ReaCollections` 核对原生详情选择器、分页、精确匹配以及空集合与不可用状态。`Agent.Tools.Rea` 先核对缺包拒绝，再验证内置解析器和实际开放的官方目录。每组先执行手动预览，再通过线程注册的动态工具发送请求，按原请求 ID 校验成功和失败回执。范围包括未绑定线程、越界与链接拒绝、取消、摘要、双文件顺序、分页、缓存和临时目录清理。
 
 先通过 `--verify`，再运行 `check.py`。它调用 CLI 的 `--version`，随后复用 [ReaInspection.py](../../Tests/ReaInspection.py) 的无入口 PE 测试数据，与 [ReaInspect.h](../../Modules/ToolRunModule/ReaInspect.h) 采用相同的 Node 权限和 [rea_inspect.mjs](../../Modules/ToolRunModule/rea_inspect.mjs) 解析程序。只向标准输入传一行 JSON 和紧随其后的字节。子进程可读目录限于 REA 包，样本没有磁盘路径。测试不启动桌面、模型、MCP 服务或目标程序。
 

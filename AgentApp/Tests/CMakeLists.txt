@@ -86,7 +86,7 @@ function(add_desktop_test name driver script timeout)
     target_include_directories(${driver} PRIVATE ../Modules/Interface)
     set_property(TARGET ${driver} PROPERTY FOLDER "View/Tests")
     set(extra_args)
-    if(driver STREQUAL "RealClientView")
+    if(driver STREQUAL "RealClientView" OR driver STREQUAL "EngineeringView")
         list(APPEND extra_args --exe "${test_codex_exe}")
     endif()
     add_test(NAME ${name} COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/${script}"
@@ -125,8 +125,36 @@ endif()
 add_desktop_test(Agent.Desktop.Session SessionView CheckSession.py 120)
 add_desktop_test(Agent.Desktop.UiReplay UiReplayView UiReplay.py 180)
 add_desktop_test(Agent.Desktop.RealClient RealClientView CheckRealClient.py 180)
+add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 90)
+set_tests_properties(Agent.Execution.NativeEngineering PROPERTIES
+    LABELS "integration;native;local-rea" RESOURCE_LOCK "agent_restart;rea" PROCESSORS 2)
+get_target_property(adapter_build CodexAdapterModule BINARY_DIR)
+add_test(NAME Agent.Tools.EngineeringSkills COMMAND ${test_python}
+    "${CMAKE_CURRENT_SOURCE_DIR}/CheckEngineeringSkills.py" --app "$<TARGET_FILE:AgentApp>"
+    --stamp "${adapter_build}/skills/$<CONFIG>/AgentSkillsManifest.h"
+    --scratch "${CMAKE_CURRENT_BINARY_DIR}/skills/$<CONFIG>" $<$<TARGET_EXISTS:AgentAppEngineeringTools>:--require-tools>
+    COMMAND_EXPAND_LISTS)
+set_tests_properties(Agent.Tools.EngineeringSkills PROPERTIES
+    FIXTURES_SETUP agent_engineering_skills LABELS "integration;engineering" TIMEOUT 60)
+set_property(TEST Agent.Execution.NativeEngineering APPEND PROPERTY FIXTURES_REQUIRED agent_engineering_skills)
+if(WIN32 AND TARGET AgentAppEngineeringTools)
+    foreach(suite IN ITEMS DotNetCpp AssetWeb)
+        add_test(NAME Agent.Tools.${suite} COMMAND ${test_python}
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Toolchains/${suite}Smoke.py"
+            --tools "$<TARGET_FILE_DIR:AgentApp>/EngineeringTools")
+        set_tests_properties(Agent.Tools.${suite} PROPERTIES
+            FIXTURES_REQUIRED agent_engineering_skills LABELS "integration;engineering"
+            RESOURCE_LOCK engineering PROCESSORS 2 TIMEOUT 240)
+    endforeach()
+endif()
 add_desktop_test(Agent.Tools.Rea ReaView CheckRea.py 300)
-set_tests_properties(Agent.Tools.Rea PROPERTIES LABELS "integration;local-rea" RESOURCE_LOCK rea PROCESSORS 2)
+add_test(NAME Agent.Tools.ReaCollections COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/CheckReaCollections.py"
+    --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
+    --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
+    --scratch "${CMAKE_CURRENT_BINARY_DIR}/rea-collections/$<CONFIG>")
+set_tests_properties(Agent.Tools.ReaCollections PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(Agent.Tools.Rea Agent.Tools.ReaCollections
+    PROPERTIES LABELS "integration;local-rea" RESOURCE_LOCK rea PROCESSORS 2)
 set_tests_properties(Agent.Desktop.RealClient Agent.Execution.NativeAppServer
     PROPERTIES LABELS "integration;native" PROCESSORS 2)
 set_tests_properties(Agent.Execution.NativeHistoryContract Agent.Execution.NativeAppServer Agent.Desktop.RealClient
@@ -167,7 +195,7 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     endif()
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
-        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.]Rea$|Execution[.]ProfileExit$)")
+        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.]Rea(Collections)?$|Execution[.]ProfileExit$)")
             set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
         endif()
     endforeach()

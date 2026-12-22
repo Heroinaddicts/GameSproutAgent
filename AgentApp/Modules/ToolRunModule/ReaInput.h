@@ -7,29 +7,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <functional>
-#ifdef Q_OS_UNIX
-#include <sys/stat.h>
-#endif
+#include "../Shared/ReaRuntime.h"
 
 namespace ReaInput {
 constexpr int MaxBytes=32*1024*1024;
 constexpr int MaxEntries=512;
 
-inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFileAccess::DriveBinding* drive = nullptr) {
-    if (!ProjectFileAccess::openedWithin(root,file,drive)) return false;
-#ifdef Q_OS_WIN
-    BY_HANDLE_FILE_INFORMATION info{};
-    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
-    return GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks==1
-        && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
-        && ProjectFileAccess::handlePath(handle,drive)==file.fileName();
-#elif defined(Q_OS_UNIX)
-    struct stat info{};
-    return ::fstat(file.handle(),&info)==0 && S_ISREG(info.st_mode) && info.st_nlink==1;
-#else
-    return false;
-#endif
-}
+using ReaRuntime::ordinaryFile;
+
 // The package never sees the real directory. Recreate only a checked, bounded
 // subtree inside this call's private directory. A single rejected entry aborts the
 // snapshot, rather than passing an edited layout to the provider as complete.

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QList>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QStringList>
 #include <QString>
 #include <QStringView>
 
@@ -38,6 +41,30 @@ inline const QList<Entry>& all() {
 // Neither a name in the upstream catalog nor the caller can add a runnable operation.
 inline const QList<Entry>& official() {
     static const QList<Entry> entries{
+        {"inspect_analysis_view","分析详情","文件","按集合分页，默认 methods。可用 types、fields、references 或 methods:精确名称"},
+        {"project_managed_application_graph","程序集关系图",".NET","查看同一程序集的类型、成员与静态关系"},
+        {"project_android_application_graph","Android 应用图","软件包","查看 APK 中组件与运行时类别统计"},
+        {"project_apple_application_graph","Apple 应用图","软件包","查看 IPA 或 ZIP 的应用包及组件统计"},
+        {"project_harmony_application_graph","HarmonyOS 应用图","软件包","查看 HAP、HSP 或 App Pack 的组件统计"},
+        {"identify_flutter_build","Flutter 构建摘要","软件包","查看 APK 内 ABI 数量、Dart VM 的数字版本和覆盖情况"},
+        {"inspect_dart_aot","Dart AOT 声明","软件包","查看 APK 中选定 ABI 的快照版本候选数与节数，不能推算 SDK 版本"},
+        {"inspect_pe_load_config","PE 加载声明","原生文件","查看加载配置和线程本地存储声明统计"},
+        {"inspect_pe_overlay","PE 附加数据","原生文件","查看文件大小与附加数据区数量，不提取内容"},
+        {"inspect_binary_hardening","构建保护声明","原生文件","仅统计映像声明数量，不评估安全性"},
+        {"inspect_native_initializers","初始化表","原生文件","查看 ELF、Mach-O 的初始化条目统计"},
+        {"identify_native_toolchain","编译工具链","原生文件","查看编译标识的识别状态与候选语言"},
+        {"inspect_firmware_architecture_candidates","ELF 架构声明","原生文件","仅统计文件中有效 ELF 头声明的架构、位数、字节序和扫描覆盖范围"},
+        {"inspect_elf_unwind_ranges","ELF 展开表","原生文件","统计异常展开条目与公共信息记录"},
+        {"inspect_pe_unwind_ranges","PE 展开表","原生文件","统计异常目录中的展开条目"},
+        {"inspect_macho_function_starts","Mach-O 函数表","原生文件","统计函数起点及代码内数据条目"},
+        {"inspect_byte_entropy","字节熵","文件","查看文件整体字节熵、分块大小和数量"},
+        {"inspect_windows_shortcut","快捷方式格式","数据文件","只查看 Shell Link 文件头与数据块统计，不解析目标路径"},
+        {"inspect_electron_fuses","Electron 配置声明","原生文件","仅统计架构切片和配置声明数量"},
+        {"inspect_evtx_archive","事件日志结构","数据文件","仅查看 EVTX 文件版本、块数与记录统计"},
+        {"inspect_playwright_trace","Playwright 跟踪摘要","数据文件","仅查看离线归档的事件分类计数，不显示内容或地址"},
+        {"inspect_kernel_module","内核模块声明","原生文件","只统计未压缩 ELF 模块中的声明和版本条目"},
+        {"inspect_kernel_build_config","内核构建版本","原生文件","仅查看 Linux 版本，不显示构建身份或配置项"},
+        {"compare_web_screenshots","PNG 像素对比","文件","比较两张已有 PNG 的尺寸与变化像素，仅离线，合计最多 10 MiB"},
         {"inspect_managed_native_boundaries","程序集原生接口",".NET","统计托管程序集中的原生接口声明"},
         {"recover_protobuf_descriptors","Protobuf 描述符",".NET","查看已识别的协议文件和声明统计"},
         {"inspect_uniffi_library","UniFFI 接口","原生文件","查看公开接口命名空间及声明数量"},
@@ -82,6 +109,63 @@ inline const QList<Entry>& official() {
 
 inline const Entry* officialEntry(const QString& id) {
     for (const auto& entry : official()) if (entry.id==id) return &entry;
+    return nullptr;
+}
+
+// Every selector is a reviewed projection of a REA 7.1 collection. The query
+// never supplies a producer, source object, evidence ID, path or field list.
+struct Collection {
+    QString selector, label, fileType, producer, kind, collection;
+    QStringList columns;
+    bool named=false;
+    QJsonObject view(const QJsonObject& request) const {
+        QJsonObject spec{{"kind",kind},{"collection",collection},
+                         {"offset",request.value("offset")},{"limit",request.value("limit")}};
+        if (kind=="managed-members" || kind=="model-artifact")
+            spec["fields"]=QJsonArray::fromStringList(columns);
+        const auto query=request.value("query").toString();
+        if (named && query.contains(':')) spec["names"]=QJsonArray{query.section(':',1)};
+        return spec;
+    }
+};
+
+inline const QList<Collection>& collections() {
+    static const QList<Collection> list{
+        {"methods","方法与签名",".NET 程序集","inspect_managed_members","managed-members","methods",{"name","declaring_type","signature"},true},
+        {"types","类型与成员数量",".NET 程序集","inspect_managed_members","managed-members","types",{"full_name","field_list","method_list"},true},
+        {"fields","字段与类型",".NET 程序集","inspect_managed_members","managed-members","fields",{"name","declaring_type","signature"},true},
+        {"member_refs","成员引用",".NET 程序集","inspect_managed_members","managed-members","member_refs",{"name","parent_name","signature"},true},
+        {"exported_types","导出类型",".NET 程序集","inspect_managed_members","managed-members","exported_types",{"namespace","name","forwarder"},true},
+        {"call_edges","静态调用关系",".NET 程序集","inspect_managed_members","managed-members","call_edges",{"caller","target_declaring_type","target_name"},true},
+        {"field_accesses","字段访问关系",".NET 程序集","inspect_managed_members","managed-members","field_accesses",{"method","field_declaring_type","field_name"},true},
+        {"references","程序集引用",".NET 程序集","inspect_managed_artifact","managed","references",{"name","version"}},
+        {"resources","资源声明",".NET 程序集","inspect_managed_artifact","managed","resources",{"name","visibility","data_length"}},
+        {"attributes","特性声明",".NET 程序集","inspect_managed_artifact","managed","attributes",{"type_name","value_length"}},
+        {"occurrences","归档条目类型","REA 支持的容器或程序","inspect_artifact","inventory","occurrences",{"entry_kind","artifact_format","declared_size"}},
+        {"exports","原生导出名","PE、ELF","inspect_native_exports","native-exports","exports",{"name","ordinal"}},
+        {"needed","依赖库","ELF","inspect_elf_dependencies","elf-dependencies","needed",{"name"}},
+        {"go_dependencies","Go 依赖版本","含 Go 构建信息的程序","inspect_go_binary","go","dependencies",{"version"}},
+        {"rust_packages","Rust 包","含 Rust 包清单的程序","inspect_rust_binary","rust","packages",{"name","version"}},
+        {"nodes","设备树节点","FDT","inspect_devicetree","devicetree","nodes",{"source_index","property_count"}},
+        {"labview_blocks","LabVIEW 块","LabVIEW RSRC","inspect_labview_artifact","labview-artifact","blocks",{"identifier","section_count"}},
+        {"labview_sections","LabVIEW 节","LabVIEW RSRC","inspect_labview_artifact","labview-artifact","sections",{"block","index","stored_bytes","decoded_bytes"}},
+        {"tensors","张量形状","REA 支持的模型文件","inspect_model_artifact","model-artifact","tensors",{"index","shape"}},
+        {"code_objects","代码对象声明","Python PYC","inspect_python_pyc","python-pyc","code_objects",{"name","argcount","firstlineno"}},
+        {"operations","接口方法","OpenAPI JSON","inspect_api_contract","api-contract","operations",{"method","declared_id"}},
+        {"entropy_blocks","分块字节熵","普通文件","inspect_byte_entropy","byte-entropy","blocks",{"length","entropy"}},
+        {"gpu_objects","编译目标","REA 支持的 GPU 编译产物","inspect_gpu_code_objects","gpu-code-objects","objects",{"kind","target"}},
+        {"beam_chunks","BEAM 区块","Erlang BEAM","inspect_erlang_beam","beam","chunks",{"index","name"}},
+        {"il2cpp_sections","元数据节","IL2CPP 元数据","inspect_il2cpp_metadata","il2cpp-metadata","sections",{"index","name","size","count"}},
+        {"signers","签署声明","APK","inspect_apk_signature","apk-signature","signers",{"scheme","index"}},
+    };
+    return list;
+}
+
+inline const Collection* selection(const QString& query) {
+    if (query.isEmpty()) return &collections().first();
+    const auto name=query.section(':',0,0);
+    for (const auto& c : collections())
+        if (c.selector==name && (query==name || (c.named && !query.section(':',1).trimmed().isEmpty()))) return &c;
     return nullptr;
 }
 

@@ -2,6 +2,8 @@
 #include "IProjectModule.h"
 #include "IToolRunModule.h"
 #include "../Shared/NativeProvider.h"
+#include "../Shared/ReaRuntime.h"
+#include "../../Launcher/AgentSkills.h"
 #include "CodexExecutable.h"
 
 #include <QCoreApplication>
@@ -91,6 +93,32 @@ bool assignedRoot(const IProjectModule& projects, const QString& project, const 
     for (const auto& row : projects.Projects())
         if (row.id == project) return sameDirectory(row.path,cwd);
     return false;
+}
+
+QJsonObject reaGuidanceServer(const QString& project) {
+    const auto engine = ReaRuntime::runtime(project);
+    const auto families = ReaRuntime::verifiedCatalog(engine).value("toolFamilies").toObject();
+    const QJsonArray tools{"search_guidance","read_guidance_section","guided_workflows"};
+    for (const auto& name : tools)
+        if (!families.contains(name.toString())) return {};
+
+    // Give the documentation server a read-only view of its own package.
+    // REA probes user settings at startup. Use an absent path inside that
+    // view so it cannot discover the client's settings or a project's files.
+    const QDir package(engine.package);
+    const QFileInfo home(package.filePath(".agentapp-no-config"));
+    if (home.exists() || ProjectFileAccess::isLink(home)) return {};
+    QJsonObject env{{"PATH",QDir::toNativeSeparators(QFileInfo(engine.node).absolutePath())}};
+    for (const auto* key : {"HOME","USERPROFILE","LOCALAPPDATA","APPDATA","XDG_CONFIG_HOME",
+                            "XDG_CACHE_HOME","TEMP","TMP","TMPDIR"})
+        env.insert(key,QDir::toNativeSeparators(home.filePath()));
+    const auto cwd = QDir::toNativeSeparators(engine.package);
+    const QJsonArray args{"--permission",QStringLiteral("--allow-fs-read=") + cwd,
+                          "--no-addons","--no-global-search-paths","--disallow-code-generation-from-strings",
+                          "--max-old-space-size=192",QDir::toNativeSeparators(package.filePath("scripts/rea.mjs")),"mcp"};
+    // Codex enforces enabled_tools on both model and direct MCP calls.
+    return {{"command",QDir::toNativeSeparators(engine.node)},{"args",args},{"cwd",cwd},
+            {"env",env},{"env_vars",QJsonArray{}},{"enabled",true},{"required",false},{"enabled_tools",tools}};
 }
 
 bool canRestrict(const QJsonValue& sandbox, const QJsonValue& approval, const QJsonObject& result) {
@@ -201,9 +229,9 @@ void CodexAdapterModule::Reconnect() {
 }
 
 void CodexAdapterModule::Handshake() {
-    const auto id = nextId_ + 1;
-    QTimer::singleShot(30000,transport_.get(),[this,id] {
-        if (pending_.contains(id)) {
+    handshakeId_ = nextId_ + 1;
+    QTimer::singleShot(30000,transport_.get(),[this,id=handshakeId_] {
+        if (handshakeId_ == id) {
             error_ = QStringLiteral("Codex 初始化超时，请检查运行包后重新连接。");
             transport_->Kill();
         }
@@ -218,12 +246,30 @@ void CodexAdapterModule::Handshake() {
                  return;
              }
              transport_->Write({{"method","initialized"}});
-             ready_ = true;
-             Notify("client/ready",{});
+             QJsonObject roots;
+             if (!AgentSkills::parameters(roots,error)) {
+                 error_ = std::move(error);
+                 transport_->Kill();
+                 return;
+             }
+             // Extra roots belong to this app-server process. Do not let the
+             // first skills/list race registration, including after reconnect.
+             Send("skills/extraRoots/set",std::move(roots),[this](QJsonObject,QString failure) {
+                 if (!handshakeId_ || !transport_ || !transport_->Active() || !error_.isEmpty()) return;
+                 handshakeId_ = 0;
+                 if (!failure.isEmpty()) {
+                     error_ = std::move(failure);
+                     transport_->Kill();
+                     return;
+                 }
+                 ready_ = true;
+                 Notify("client/ready",{});
+             });
          });
 }
 
 void CodexAdapterModule::Disconnected(QString reason) {
+    handshakeId_ = 0;
     ready_ = false;
     error_ = reason;
     bindings_.clear();
@@ -308,6 +354,16 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
             definition["type"] = "function";
             params["dynamicTools"] = QJsonArray{definition};
         }
+        auto config = params.value("config").toObject();
+        for (const auto& key : config.keys())
+            if (key == "mcp_servers" || key.startsWith("mcp_servers."))
+                return reject(QStringLiteral("MCP 服务只能由宿主配置。"));
+        const auto server = reaGuidanceServer(cwd);
+        binding.reaGuidance = !server.isEmpty();
+        if (binding.reaGuidance) {
+            config.insert("mcp_servers",QJsonObject{{"rea",server}});
+            params.insert("config",config);
+        }
         Send(method,std::move(params),[this,binding,model,provider,sandbox,approval,cwd,threadId,resume,fork,reply=std::move(reply)]
              (QJsonObject result,QString error) mutable {
             if (error.isEmpty()) {
@@ -336,14 +392,24 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
                         error = QStringLiteral("Codex 返回的沙箱或审批策略与所选权限不一致，未启用该会话。");
                     }
                 }
-                if (error.isEmpty())
+                if (error.isEmpty()) {
                     bindings_.insert(id,binding);
+                    if (!binding.reaGuidance)
+                        Notify("client/reaUnavailable",{{"threadId",id},{"message",QStringLiteral("未找到通过校验的配套 REA，资料查询不可用。")}});
+                }
             }
             if (resume && !error.isEmpty()) Unassign(threadId);
             if (!error.isEmpty()) result = {};
             if (reply) reply(std::move(result),std::move(error));
         });
         return;
+    }
+    if ((method == "mcpServer/tool/call" || method == "mcpServer/resource/read") && params.value("server") == "rea") {
+        const auto binding = bindings_.constFind(threadId);
+        if (binding == bindings_.cend() || !binding->reaGuidance || binding->project.isEmpty() ||
+            !binding->pendingSandbox.isEmpty() || !projects_->ProjectsReady() ||
+            binding->project != projects_->ActiveProjectId())
+            return reject(QStringLiteral("当前会话的 REA 资料查询不可用，请核对配套运行包和项目。"));
     }
     if (method == "thread/queue/delete") {
         // Withdrawal never submits input. A verified root remains eligible

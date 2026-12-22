@@ -24,46 +24,7 @@ function(agent_add_host target)
 endfunction()
 agent_add_host(AgentApp)
 
-include("${agentapp_root}/CMake/EnsureCodexRelease.cmake")
-
-# FindPython's unrestricted search can pick up a different interpreter from a
-# developer shell or an active virtualenv. Prefer registered CPython on Windows.
-function(agent_windows_python output)
-    foreach(hive IN ITEMS HKEY_LOCAL_MACHINE HKEY_CURRENT_USER)
-        set(key "${hive}\\SOFTWARE\\Python\\PythonCore")
-        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
-            cmake_host_system_information(RESULT tags QUERY WINDOWS_REGISTRY "${key}" SUBKEYS VIEW BOTH)
-        else()
-            # Older CMake can read individual registry values but cannot enumerate keys.
-            set(tags)
-            foreach(minor RANGE 9 15)
-                list(APPEND tags "3.${minor}" "3.${minor}-arm64" "3.${minor}-32")
-            endforeach()
-        endif()
-        list(SORT tags COMPARE NATURAL ORDER DESCENDING)
-        foreach(tag IN LISTS tags)
-            if(NOT tag MATCHES "^3[.](9|[1-9][0-9]+)(-[a-zA-Z0-9]+)?$")
-                continue()
-            endif()
-            get_filename_component(exe "[${key}\\${tag}\\InstallPath;ExecutablePath]" ABSOLUTE)
-            if(EXISTS "${exe}" AND NOT IS_DIRECTORY "${exe}")
-                set(${output} "${exe}" PARENT_SCOPE)
-                return()
-            endif()
-        endforeach()
-    endforeach()
-    message(FATAL_ERROR "No registered Python 3.9+ interpreter. Set -DPython3_EXECUTABLE=<absolute python.exe path>.")
-endfunction()
-
-if(APPLE AND "${Python3_EXECUTABLE}" STREQUAL "")
-    set(Python3_EXECUTABLE "/usr/bin/python3")
-elseif(CMAKE_HOST_WIN32 AND "${Python3_EXECUTABLE}" STREQUAL "")
-    agent_windows_python(Python3_EXECUTABLE)
-endif()
-if(NOT "${Python3_EXECUTABLE}" STREQUAL "")
-    agent_codex_check_python("${Python3_EXECUTABLE}")
-endif()
-find_package(Python3 3.9 REQUIRED MODULE COMPONENTS Interpreter)
+include("${agentapp_root}/CMake/AgentPython.cmake")
 set(Python3_EXECUTABLE "${Python3_EXECUTABLE}" PARENT_SCOPE)
 set(AGENTAPP_CODEX_PYTHON "${Python3_EXECUTABLE}" PARENT_SCOPE)
 
@@ -115,6 +76,36 @@ elseif(WIN32)
 endif()
 agent_codex_verify_args(verify_args "${codex_arch}" "${AGENTAPP_CODEX_GIT}")
 set(AGENTAPP_CODEX_VERIFY_ARGS "${verify_args}" PARENT_SCOPE)
+
+# Use an offline, architecture-specific package cache. A machine without
+# the optional SDKs still builds the host and reports missing dependencies.
+if(WIN32)
+    string(TOLOWER "${codex_arch}" engineering_arch)
+    if(engineering_arch MATCHES "^(amd64|x86_64)$")
+        set(engineering_arch x64)
+    endif()
+    set(engineering_packages "${agentapp_root}/../build-tools/agent-engineering/${engineering_arch}")
+    set(AGENTAPP_ENGINEERING_PACKAGES "" CACHE STRING "Absolute directory of verified offline engineering archives")
+    if(AGENTAPP_ENGINEERING_PACKAGES)
+        if(NOT IS_ABSOLUTE "${AGENTAPP_ENGINEERING_PACKAGES}" OR NOT IS_DIRECTORY "${AGENTAPP_ENGINEERING_PACKAGES}")
+            message(FATAL_ERROR "AGENTAPP_ENGINEERING_PACKAGES must be an existing absolute directory")
+        endif()
+        set(engineering_packages "${AGENTAPP_ENGINEERING_PACKAGES}")
+    endif()
+    cmake_path(NORMAL_PATH engineering_packages)
+    if(IS_DIRECTORY "${engineering_packages}")
+        add_custom_target(AgentAppEngineeringTools
+            COMMAND "${Python3_EXECUTABLE}" -I -B "${agentapp_root}/Tools/Toolchains/deploy.py"
+                --app "$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
+                --arch "${engineering_arch}" --packages "${engineering_packages}"
+            COMMENT "Verifying and staging offline engineering tools"
+            VERBATIM)
+        set_property(TARGET AgentAppEngineeringTools PROPERTY FOLDER CMake)
+        add_dependencies(AgentApp AgentAppEngineeringTools)
+    else()
+        message(STATUS "Optional engineering tools not staged (no package cache at ${engineering_packages})")
+    endif()
+endif()
 
 # Check the installed runtime even when AgentApp needs no relink. Under CMP0112
 # the two path components do not add a reverse dependency on the executable.

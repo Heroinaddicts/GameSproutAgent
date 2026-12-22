@@ -6,7 +6,7 @@ import sys
 import tempfile
 import traceback
 
-from DesktopFixture import arguments, handle_project, project_id, run
+from DesktopFixture import GUIDANCE_TOOLS, arguments, handle_project, project_id, run
 import ReaInspection
 
 
@@ -15,6 +15,30 @@ THREAD, TURN = "rea-thread", "rea-turn"
 
 def send(**message):
     print(json.dumps(message), flush=True)
+
+
+def check_guidance(params, suite, root):
+    config = params["config"]
+    if suite == "offline":
+        assert "mcp_servers" not in config
+        return
+    servers = config["mcp_servers"]
+    assert set(servers) == {"rea"}
+    server = servers["rea"]
+    assert set(server["enabled_tools"]) == GUIDANCE_TOOLS and len(server["enabled_tools"]) == len(GUIDANCE_TOOLS)
+    assert server["enabled"] is True and server["env_vars"] == []
+    package, node = Path(server["cwd"]), Path(server["command"])
+    assert package.is_absolute() and package.is_dir() and not package.is_relative_to(root / "p")
+    assert package.parts[-2:] == ("node_modules", "rea-agents")
+    assert node.is_absolute() and node.stem == "node" and node.parent.samefile(package.parents[1])
+    options = server["args"]
+    assert options[-1] == "mcp" and Path(options[-2]).samefile(package / "scripts/rea.mjs")
+    assert {"--permission", "--no-addons", "--no-global-search-paths",
+            "--disallow-code-generation-from-strings"} <= set(options)
+    assert [s for s in options if s.startswith("--allow-")] == ["--allow-fs-read=" + str(package)]
+    assert Path(server["env"]["PATH"]).samefile(node.parent)
+    assert all(Path(server["env"][key]).parent == package
+               for key in ("HOME", "TMP", "TEMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"))
 
 
 def incoming(root, threads):
@@ -100,7 +124,12 @@ def inspect(root, suite, tools, messages, threads):
 
     ReaInspection.exercise(root, suite, tools, exercise_call)
     ReaInspection.verify(suite, completed)
-    return {"suite": suite, "received": len(seen), "verified": len(completed)}
+    evidence = {"suite": suite, "received": len(seen), "verified": len(completed)}
+    if suite == "collections":
+        from ReaEngineeringOfficial import SELECTORS
+        evidence.update(selectors=sorted(SELECTORS), views=sorted(ReaInspection.inspection_views()),
+                        pages=[completed[f"rea-collection-methods-Step-{index}"][1]["items"][0] for index in (0, 1)])
+    return evidence
 
 
 def serve(root):
@@ -118,6 +147,7 @@ def serve(root):
         elif method == "skills/list":
             result = {"data": [], "nextCursor": None}
         elif method == "thread/start":
+            check_guidance(params, suite, root)
             assert tools is None and (root / "preview.json").is_file()
             assert "_projectId" not in params and "_profileId" not in params
             assert params["sandbox"] == "read-only" and (root / "p").samefile(params["cwd"])
@@ -158,7 +188,7 @@ def check(args, root, suite):
     (profile / "model-services.json").write_text(
         json.dumps(dict(version=2, defaultId=model["id"], profiles=[model])), encoding="ascii")
     try:
-        run(args, root, Path(__file__), env=env, timeout=285 if suite == "official" else 110)
+        run(args, root, Path(__file__), env=env, timeout={"official": 285, "collections": 165}.get(suite, 110))
     finally:
         failure = root / "server-failure.txt"
         if failure.exists():
@@ -166,6 +196,8 @@ def check(args, root, suite):
     evidence = json.loads((root / "verified").read_bytes())
     assert evidence["suite"] == suite and evidence["received"] > evidence["verified"]
     assert (evidence["verified"] == 0) == (suite == "offline")
+    if suite == "collections":
+        assert (root / "preview-verified").is_file()
     assert not list(profile.glob("rea-*")), "REA did not release its private directory"
     assert (root / "p" / ReaInspection.SAMPLE).read_bytes() == ReaInspection.sample()
     print("REA", evidence, flush=True)

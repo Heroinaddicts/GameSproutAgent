@@ -58,11 +58,12 @@ void ReaAnalysisDialog::populateViews() {
     const auto group = group_->currentData().toString();
     const bool official = !group.isEmpty();
     for (const auto& entry : (official ? ReaViews::official() : ReaViews::all())) {
-        if (official && entry.group!=group) continue;
+        if (official && (entry.group!=group || ReaCatalogLabels::guidance(entry.id))) continue;
         auto title = entry.label;
         if (!official && !title.startsWith(entry.group)) title.prepend(entry.group+QStringLiteral(" · "));
         view_->addItem(title,entry.id);
-        const auto tip = official ? entry.id+QStringLiteral(" · ")+entry.description : entry.description;
+        const auto tip = official ? entry.id+QStringLiteral(" · ")+ReaCatalogLabels::inputLabel(entry.id)+
+                                    QStringLiteral(" · ")+ReaCatalogLabels::describe({},entry.id).description : entry.description;
         view_->setItemData(view_->count()-1,tip,Qt::ToolTipRole);
     }
     if (!official) view_->setCurrentIndex(view_->findData("overview"));
@@ -90,7 +91,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     auto* inventory = new QPushButton(QStringLiteral("官方目录"));
     inventory->setObjectName("reaInventoryButton");
     inventory->setAutoDefault(false);
-    inventory->setToolTip(QStringLiteral("搜索已接入的官方工具和用途。取消“只看可调用”可查看完整索引。"));
+    inventory->setToolTip(QStringLiteral("搜索本地可调用的官方工具。取消“只看本地可调用”可查看会话指南及未开放原因。"));
     header->addWidget(title);
     header->addWidget(status, 0, Qt::AlignVCenter);
     header->addWidget(description, 1);
@@ -107,14 +108,15 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     group_->setMaxVisibleItems(10);
     group_->addItem(QStringLiteral("内置视图"),QString{});
     for (const auto& tool : ReaViews::official()) {
-        if (group_->findData(tool.group)<0)
+        if (!ReaCatalogLabels::guidance(tool.id) && group_->findData(tool.group)<0)
             group_->addItem(QStringLiteral("官方 · ")+tool.group,tool.group);
     }
     view_ = new QComboBox;
     view_->setObjectName("reaView");
     view_->setAccessibleName(QStringLiteral("分析视图或已接入的官方工具"));
     view_->setMaxVisibleItems(10);
-    view_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    view_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    view_->setMinimumContentsLength(14);
     label->setBuddy(group_);
     populateViews();
     auto* detail = new QLabel;
@@ -126,7 +128,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     views->addWidget(group_);
     views->addWidget(view_,1);
     selector_ = new QBoxLayout(QBoxLayout::LeftToRight);
-    selector_->addLayout(views);
+    selector_->addLayout(views,1);
     selector_->addWidget(detail,1);
     options->addWidget(label,0,0);
     options->addLayout(selector_,0,1);
@@ -165,17 +167,29 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     query_->setToolTip(QStringLiteral("最多 128 个字符，仅筛选本地分析结果，不会写入草稿。"));
     query_->setEnabled(preview_ != nullptr);
     filterLabel->setBuddy(query_);
-    filter->addWidget(query_, 1);
-    availableOnly_ = new QCheckBox(QStringLiteral("只看可调用"));
+    collection_ = new QComboBox;
+    collection_->setObjectName("reaAnalysisSelector");
+    collection_->setAccessibleName(QStringLiteral("按文件类型选择分析内容"));
+    collection_->setMaxVisibleItems(12);
+    collection_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    collection_->setMinimumContentsLength(18);
+    for (const auto& c : ReaViews::collections()) {
+        const auto name = c.label+QStringLiteral(" · ")+c.fileType;
+        collection_->addItem(name,c.selector);
+        collection_->setItemData(collection_->count()-1,name+QStringLiteral(" · ")+c.selector,Qt::ToolTipRole);
+    }
+    filter->addWidget(collection_,2);
+    filter->addWidget(query_,1);
+    availableOnly_ = new QCheckBox(QStringLiteral("只看本地可调用"));
     availableOnly_->setObjectName("reaAvailableOnly");
     availableOnly_->setChecked(true);
-    availableOnly_->setToolTip(QStringLiteral("取消勾选可同时查阅未接入的官方工具。仅索引条目不可运行。"));
+    availableOnly_->setToolTip(QStringLiteral("只列出可在本窗口运行的工具。取消勾选可查看全部工具及限制原因。"));
     availableOnly_->setEnabled(preview_ != nullptr);
     filter->addWidget(availableOnly_);
     limit_ = new QComboBox;
     limit_->setObjectName("reaPageSize");
     limit_->setAccessibleName(QStringLiteral("每页显示条目数"));
-    for (const auto size : {8,16,32,64}) limit_->addItem(QStringLiteral("每页 %1 条").arg(size),size);
+    for (const auto size : {1,8,16,32,64}) limit_->addItem(QStringLiteral("每页 %1 条").arg(size),size);
     limit_->setCurrentIndex(limit_->findData(64));
     limit_->setEnabled(preview_ != nullptr);
     filter->addWidget(limit_);
@@ -249,7 +263,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     connect(result_, &QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
         if (view_->currentData()=="inventory" && url.scheme()=="rea-official") {
             const auto* tool = ReaViews::officialEntry(url.path());
-            if (!tool || url.toString()!="rea-official:"+tool->id) return;
+            if (!tool || !inventoryLinks_.contains(tool->id) || url.toString()!="rea-official:"+tool->id) return;
             group_->setCurrentIndex(group_->findData(tool->group));
             view_->setCurrentIndex(view_->findData(tool->id));
             if (!ReaViews::needsFile(tool->id)) query_->setFocus();
@@ -268,7 +282,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         static const QRegularExpression link(QStringLiteral(R"(\Area-method:(0x06[0-9a-fA-F]{6})\z)"));
         const auto match = link.match(url.toString());
         if (!running_ && view_->currentData()=="il" && method_.isEmpty() &&
-            !assemblySha256_.isEmpty() && match.hasMatch()) {
+            !fileSha256_.isEmpty() && match.hasMatch()) {
             method_ = match.captured(1);
             instructionOffsets_ = {0};
             loadPage();
@@ -331,24 +345,55 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     };
     connect(availableOnly_, &QCheckBox::toggled, this,updateFilter);
     connect(limit_, &QComboBox::currentIndexChanged, this,updateFilter);
-    const auto updateView = [this,detail,tree,fileLabel,filterLabel,filterHint=query_->placeholderText(),
-                             resultHint=result_->placeholderText()] {
-        resetPreview();
-        const QSignalBlocker querySignals(query_);
+    const auto updateCollection = [this,detail,filterHint=query_->placeholderText(),filterTip=query_->toolTip(),
+                                   filterName=query_->accessibleName()] {
+        const QSignalBlocker block(query_);
         query_->clear();
+        const bool collection = view_->currentData()=="inspect_analysis_view";
+        const auto* selected = collection ? ReaViews::selection(collection_->currentData().toString()) : nullptr;
+        const bool exact = selected && selected->named;
+        if (selected) {
+            const auto source = QStringLiteral("适用文件 · ")+selected->fileType;
+            detail->setText(source+(exact ? QStringLiteral("　可按精确名称查找") : QStringLiteral("　可分页查看")));
+            collection_->setToolTip(collection_->currentData(Qt::ToolTipRole).toString().toHtmlEscaped());
+        }
+        collection_->setVisible(collection);
+        query_->setVisible(!collection || exact);
+        query_->setAccessibleName(exact ? QStringLiteral("精确名称，仅用于本地预览") : filterName);
+        query_->setPlaceholderText(exact ? QStringLiteral("可选，填写精确名称") : filterHint);
+        query_->setToolTip(exact ? QStringLiteral("只返回名称完全匹配的结果。留空时列出所有条目，不会将名称写入草稿。") : filterTip);
+    };
+    connect(collection_, &QComboBox::currentIndexChanged, this, [this,updateCollection] {
+        resetPreview();
+        updateCollection();
+    });
+    const auto updateView = [this,detail,tree,fileLabel,filterLabel,updateCollection,
+                             resultHint=result_->placeholderText(),hint,draftHint=hint->text()] {
+        resetPreview();
         const auto id = view_->currentData().toString();
         const bool needsPath = ReaViews::needsFile(id), directory = ReaViews::needsDirectory(id);
         const bool il = id=="il", compare = ReaViews::needsOther(id);
         const bool official = group_->currentIndex()>0;
+        const bool collection = id=="inspect_analysis_view";
+        if (collection) {
+            const QSignalBlocker block(collection_);
+            collection_->setCurrentIndex(0);
+            filterLabel->setBuddy(collection_);
+        } else filterLabel->setBuddy(query_);
+        hint->setText(collection ? QStringLiteral("草稿保留所选分析内容，不含筛选词和预览结果。编辑后可手动发送。") : draftHint);
         if (id=="inventory") {
             const QSignalBlocker filterSignals(availableOnly_);
             availableOnly_->setChecked(true);
         }
         availableOnly_->setVisible(id=="inventory");
-        detail->setText(view_->currentData(Qt::ToolTipRole).toString());
+        const auto* entry = ReaViews::officialEntry(id);
+        detail->setText(entry ? ReaCatalogLabels::inputLabel(id)+QStringLiteral(" · ")+entry->description
+                              : view_->currentData(Qt::ToolTipRole).toString());
+        view_->setToolTip(view_->currentData(Qt::ToolTipRole).toString().toHtmlEscaped());
+        updateCollection();
         if (il) detail->setText(QStringLiteral("按类型或方法名筛选，点击方法查看 IL 指令"));
         if (id=="compare") detail->setText(QStringLiteral("比较新旧版公开类型和方法。选中下方目标后，从文件树选择程序集。"));
-        if (id=="inventory") detail->setText(QStringLiteral("点击工具名仅切换选择。确认后点击“运行官方工具”。仅索引条目不可运行。"));
+        if (id=="inventory") detail->setText(QStringLiteral("点击绿色名称选择本地工具。取消“只看本地可调用”可查阅会话指南及未开放原因。"));
         if (needsPath && directory!=directoryMode_) {
             // Remember the last file and subdirectory independently.
             auto previous = path_->text();
@@ -369,15 +414,18 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         if (compare) (path_->text().isEmpty() ? baseTarget_ : otherTarget_)->setChecked(true);
         tree->setAccessibleName(directory ? QStringLiteral("选择当前项目内的子目录") : QStringLiteral("当前项目的文件"));
         tree->setVisible(needsPath && tree->model());
-        filterLabel->setText(il ? QStringLiteral("筛选方法") : id=="inventory" ? QStringLiteral("查找工具") : QStringLiteral("筛选条目"));
-        query_->setPlaceholderText(il ? QStringLiteral("可选，按类型或方法名查找，如 Calculator 或 Add") : filterHint);
-        if (id=="inventory") query_->setPlaceholderText(QStringLiteral("搜索中文名、用途、分组或工具 ID"));
+        filterLabel->setText(collection ? QStringLiteral("分析内容") : il ? QStringLiteral("筛选方法") :
+                             id=="inventory" ? QStringLiteral("查找工具") : QStringLiteral("筛选条目"));
+        if (il) query_->setPlaceholderText(QStringLiteral("可选，按类型或方法名查找，如 Calculator 或 Add"));
+        if (id=="inventory") query_->setPlaceholderText(QStringLiteral("搜索名称、分组、用途、支持范围或工具 ID"));
         inspect_->setText(official ? QStringLiteral("运行官方工具") : needsPath ? QStringLiteral("本地分析") : QStringLiteral("查询目录"));
         result_->setPlaceholderText(resultHint);
         if (!preview_) return;
+        if (id=="inventory") inventorySearch_->start();
         if (il) result_->setPlaceholderText(QStringLiteral("选择 .NET 托管 DLL 或 EXE，点击“本地分析”列出方法，再点击方法名查看 IL 指令。"));
         if (official) {
-            if (!needsPath) result_->setPlaceholderText(QStringLiteral("无需选择文件。点击“运行官方工具”查看本地运行参数。"));
+            if (collection) result_->setPlaceholderText(QStringLiteral("选择分析内容和匹配的项目文件，点击“运行官方工具”分页查看结果。"));
+            else if (!needsPath) result_->setPlaceholderText(QStringLiteral("无需选择文件。点击“运行官方工具”查看本地运行参数。"));
             else if (directory) result_->setPlaceholderText(QStringLiteral("选中项目子目录，再点击“运行官方工具”。不能选择项目根目录。"));
             else if (compare) result_->setPlaceholderText(QStringLiteral("从文件树分别选择基准文件和对比文件，再点击“运行官方工具”。"));
             else result_->setPlaceholderText(QStringLiteral("选择项目文件，再点击“运行官方工具”。"));
@@ -393,17 +441,13 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     const auto openDirectory = [this](const QString& id) {
         group_->setCurrentIndex(0);
         view_->setCurrentIndex(view_->findData(id));
-        if (id=="inventory") {
-            const QSignalBlocker filterSignals(availableOnly_);
-            availableOnly_->setChecked(true);
-        }
         query_->clear();
         query_->setFocus();
         this->preview();
     };
     connect(catalog, &QPushButton::clicked, this, [openDirectory] { openDirectory("catalog"); });
     connect(inventory, &QPushButton::clicked, this, [openDirectory] { openDirectory("inventory"); });
-    resize(QSize(920, 610).boundedTo(screen()->availableGeometry().size() - QSize(40, 80)));
+    resize(QSize(980, 680).boundedTo(screen()->availableGeometry().size() - QSize(40, 80)));
 
     auto* files = new QFileSystemModel(tree);
     files->setReadOnly(true);
@@ -485,6 +529,17 @@ QJsonObject ReaAnalysisDialog::arguments() {
     error_->hide();
     const auto id = view_->currentData().toString();
     QJsonObject args{{"view",id}};
+    if (id=="inspect_analysis_view") {
+        const auto key = collection_->currentData().toString();
+        const auto* selected = ReaViews::selection(key);
+        if (!selected || selected->selector!=key) {
+            error_->setText(QStringLiteral("请选择一种支持的分析内容。"));
+            error_->show();
+            collection_->setFocus();
+            return {};
+        }
+        args["query"] = key;
+    }
     if (!ReaViews::needsFile(id)) return args;
     const auto path = projectTarget(path_, ReaViews::needsDirectory(id));
     if (path.isEmpty()) return {};
@@ -509,8 +564,9 @@ void ReaAnalysisDialog::resetPreview() {
     running_.reset();
     setBusy(false);
     pages_->hide();
+    inventoryLinks_.clear();
     method_.clear();
-    assemblySha256_.clear();
+    fileSha256_.clear();
     listOffsets_ = {0};
     instructionOffsets_ = {0};
     nextOffset_ = -1;
@@ -534,13 +590,27 @@ void ReaAnalysisDialog::loadPage() {
     args["limit"] = limit_->currentData().toInt();
     if (!method_.isEmpty()) {
         args["method"] = method_;
-        args["expected_sha256"] = assemblySha256_;
+        args["expected_sha256"] = fileSha256_;
+    } else if (args["view"]=="inspect_analysis_view") {
+        const auto selector = args["query"].toString();
+        const auto* selected = ReaViews::selection(selector);
+        if (selected->named && !query_->text().isEmpty()) {
+            const auto available = query_->maxLength()-selector.size()-1;
+            const auto query = selector+":"+query_->text();
+            if (query.size()>query_->maxLength() || ReaViews::selection(query)!=selected) {
+                error_->setText(QStringLiteral("请填写有效的精确名称（最多 %1 个字符），或留空查看全部。").arg(available));
+                error_->show();
+                query_->setFocus();
+                return;
+            }
+            args["query"] = query;
+        } else if (selected==ReaViews::selection({})) args.remove("query");
     } else {
         auto query = query_->text();
         if (args["view"]=="inventory" && availableOnly_->isChecked()) {
             const auto prefix = QStringLiteral("available:");
             if (query.size()+prefix.size()>query_->maxLength()) {
-                error_->setText(QStringLiteral("只看可调用工具时，筛选词最多 %1 个字符。").arg(query_->maxLength()-prefix.size()));
+                error_->setText(QStringLiteral("只看本地可调用工具时，筛选词最多 %1 个字符。").arg(query_->maxLength()-prefix.size()));
                 error_->show();
                 query_->setFocus();
                 return;
@@ -551,6 +621,7 @@ void ReaAnalysisDialog::loadPage() {
     }
     if (offsets().last()) args["offset"] = offsets().last();
     running_ = std::make_shared<std::atomic_bool>(false);
+    inventoryLinks_.clear();
     setBusy(true);
     result_->setPlainText(args["view"]=="inventory" ? QStringLiteral("正在查询官方目录…") : QStringLiteral("正在本地分析…"));
     const QPointer<ReaAnalysisDialog> dialog(this);
@@ -566,29 +637,38 @@ void ReaAnalysisDialog::loadPage() {
         }
         const bool instructions = !dialog->method_.isEmpty();
         const auto data = QJsonDocument::fromJson(body.toUtf8()).object();
-        if (args["view"]=="il") {
+        const auto* collection = args["view"]=="inspect_analysis_view" ? ReaViews::selection(args["query"].toString()) : nullptr;
+        if (ok && collection && (data["selector"]!=collection->selector || data["producer"]!=collection->producer)) {
+            dialog->resetPreview();
+            dialog->result_->setPlainText(QStringLiteral("分析结果与所选内容或来源不符，请重新分析。"));
+            return;
+        }
+        if (args["view"]=="il" || args["view"]=="inspect_analysis_view") {
             const auto digest = data["sha256"].toString();
             static const QRegularExpression sha256(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
-            // A MethodDef is meaningful only for the assembly that produced the list.
+            // Never combine pages or resolve a MethodDef across file versions.
             if (data["code"]=="VERSION_CHANGED" ||
                 (ok && (!sha256.match(digest).hasMatch() ||
-                        (!dialog->assemblySha256_.isEmpty() && dialog->assemblySha256_ != digest)))) {
+                        (!dialog->fileSha256_.isEmpty() && dialog->fileSha256_ != digest)))) {
                 dialog->resetPreview();
-                dialog->result_->setPlainText(QStringLiteral("程序集已变化或无法核对版本，请重新点击“本地分析”刷新方法列表。"));
+                dialog->result_->setPlainText(QStringLiteral("文件已变化或无法核对版本，请重新分析并刷新列表。"));
                 return;
             }
-            if (ok) dialog->assemblySha256_ = digest;
+            if (ok) dialog->fileSha256_ = digest;
         }
         const auto& offsets = dialog->offsets();
         dialog->nextOffset_ = ok ? data.value("next_offset").toInt(-1) : -1;
         dialog->previous_->setEnabled(offsets.size()>1);
         dialog->next_->setEnabled(dialog->nextOffset_>offsets.last());
         dialog->back_->setVisible(instructions);
-        const auto prefix = instructions ? QStringLiteral("指令 · ") :
-            args["view"]=="il" ? QStringLiteral("方法 · ") : QString{};
-        dialog->page_->setText(prefix+QStringLiteral("第 %1 页").arg(offsets.size()));
+        const auto prefix = instructions ? QStringLiteral("指令 · ") : args["view"]=="il" ? QStringLiteral("方法 · ") :
+            collection ? collection->label+QStringLiteral(" · ") : QString{};
+        auto page = prefix+QStringLiteral("第 %1 页").arg(offsets.size());
+        if (ok && (args["view"]=="inventory" || collection) && data["total"].toInt()>0)
+            page += QStringLiteral(" · 共 %1 项").arg(data["total"].toInt());
+        dialog->page_->setText(page);
         dialog->pages_->setVisible(instructions || offsets.size()>1 || dialog->next_->isEnabled());
-        dialog->result_->setHtml(ReaResult::reaResult(args,body,!ok));
+        dialog->result_->setHtml(ReaResult::reaResult(args,data,!ok,dialog->inventoryLinks_));
     });
 }
 
@@ -599,7 +679,11 @@ void ReaAnalysisDialog::accept() {
     const auto id = args["view"].toString();
     if (const auto* tool = ReaViews::officialEntry(id)) {
         const auto request = QStringLiteral("请用 REA 官方工具“%2”（rea_inspect，view=%1）").arg(tool->id,tool->label);
-        if (!ReaViews::needsFile(id)) {
+        if (id=="inspect_analysis_view") {
+            const auto* selected = ReaViews::selection(args["query"].toString());
+            request_ = request + QStringLiteral("查看当前项目文件“%1”的%2（query=%3）。仅做只读静态分析，不运行文件。")
+                .arg(args["path"].toString(),selected->label,selected->selector);
+        } else if (!ReaViews::needsFile(id)) {
             request_ = request + QStringLiteral("查看本地运行参数，无需选择文件。");
         } else {
             const auto target = ReaViews::needsOther(id)
@@ -611,7 +695,7 @@ void ReaAnalysisDialog::accept() {
         if (id=="catalog")
             request_=QStringLiteral("请用 REA 查询可用视图和本地运行时信息（view=catalog）。");
         else if (availableOnly_->isChecked())
-            request_=QStringLiteral("请用 REA 查询官方工具目录，只列出可调用的工具（view=inventory，query=available:）。");
+            request_=QStringLiteral("请用 REA 查询官方工具目录，只列出本地可调用的工具（view=inventory，query=available:）。");
         else
             request_=QStringLiteral("请用 REA 查询官方工具目录，按分组概括工具名称和可调用状态（view=inventory）。");
     } else if (id=="compare") {
@@ -621,7 +705,7 @@ void ReaAnalysisDialog::accept() {
         auto target = ReaViews::label(id);
         if (id=="il")
             target += method_.isEmpty() ? QStringLiteral(" 方法列表")
-                : QStringLiteral(" 指令（方法 %1，expected_sha256=%2）").arg(method_, assemblySha256_);
+                : QStringLiteral(" 指令（方法 %1，expected_sha256=%2）").arg(method_, fileSha256_);
         request_ = QStringLiteral("请用 REA 查看当前项目中二进制文件“%1”的%2。仅做只读静态分析，概括结果，不运行文件。")
                        .arg(args["path"].toString(), target);
     }

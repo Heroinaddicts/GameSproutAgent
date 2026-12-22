@@ -1,10 +1,11 @@
 #pragma once
 
 #include "ReaViews.h"
+#include "../../Modules/Shared/ReaCatalogLabels.h"
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringList>
 
 namespace ReaResult {
@@ -64,36 +65,41 @@ inline QString reaCatalogRows(const QJsonArray& items) {
 
 // Trust only the exact inventory record format. Link destinations and captions
 // come from the local registration, never from arbitrary receipt text.
-inline QString reaInventoryRows(const QJsonArray& items) {
+inline QString reaInventoryRows(const QJsonArray& items, const QJsonObject& data, QSet<QString>& links) {
     static const QRegularExpression record(QStringLiteral(R"(\A([a-z0-9_-]+) · ([a-z0-9_]+)\z)"));
+    const auto callable = data["callable"].toArray();
+    const auto capabilities = data["capabilities"].toObject();
     QString html = QStringLiteral("<table width='100%' cellspacing='0' cellpadding='6'><tr bgcolor='#e8efe6'>"
-                                  "<td>官方工具</td><td>用途</td><td>状态</td></tr>");
+                                  "<td width='43%'>官方工具与分组</td><td>支持范围与说明</td></tr>");
     for (qsizetype i=0; i<items.size(); ++i) {
         const auto text = items.at(i).toString();
         const auto match = record.match(text);
         html += i%2 ? "<tr bgcolor='#f5f8f4'>" : "<tr>";
         if (!match.hasMatch()) {
-            html += "<td colspan='3'>"+text.toHtmlEscaped()+"</td></tr>";
+            html += "<td colspan='2'>"+text.toHtmlEscaped()+"</td></tr>";
             continue;
         }
         const auto id = match.captured(2);
-        const auto* tool = ReaViews::officialEntry(id);
-        const auto code = "<span style='font-family:Consolas,monospace;color:#58705e'>"+id.toHtmlEscaped()+"</span>";
-        if (tool) {
-            html += "<td><a style='color:#196449;font-weight:600' href='rea-official:"+tool->id+"'>"+
-                    tool->label.toHtmlEscaped()+"</a> · "+tool->group.toHtmlEscaped()+"<br>"+code+"</td><td>"+
-                    tool->description.toHtmlEscaped()+QStringLiteral("</td><td style='color:#196449'>已接入</td>");
-        } else {
-            html += "<td>"+code+"</td><td style='color:#58705e'>"+QStringLiteral("官方分组 · ")+
-                    match.captured(1).toHtmlEscaped()+QStringLiteral("</td><td style='color:#58705e'>仅索引</td>");
+        auto row = ReaCatalogLabels::describe(match.captured(1),id);
+        auto name = row.title.toHtmlEscaped();
+        const bool registered = ReaViews::officialEntry(id) && !ReaCatalogLabels::guidance(id);
+        const bool enabled = registered && callable.contains(id) && capabilities.value(id).toObject()["callable"].toBool();
+        if (enabled) {
+            links.insert(id);
+            name = "<a style='color:#196449;font-weight:600' href='rea-official:"+id+"'>"+name+"</a>";
+        } else if (registered) {
+            row.scope = QStringLiteral("仅索引 · 本次目录未确认可调用");
         }
-        html += "</tr>";
+        const auto color = enabled ? QStringLiteral("#196449") : QStringLiteral("#586c5f");
+        html += "<td>"+(name.isEmpty() ? QString{} : name+QStringLiteral(" · "))+row.group.toHtmlEscaped()+
+                "<br><span style='font-family:Consolas,monospace;color:#58705e'>"+id.toHtmlEscaped()+"</span></td>"
+                "<td><span style='font-weight:600;color:"+color+"'>"+row.scope.toHtmlEscaped()+"</span><br>"+
+                row.description.toHtmlEscaped()+"</td></tr>";
     }
     return html+"</table>";
 }
 
-inline QString reaResult(const QJsonObject& target, const QString& body, bool failed) {
-    auto data = QJsonDocument::fromJson(body.toUtf8()).object();
+inline QString reaResult(const QJsonObject& target, const QJsonObject& data, bool failed, QSet<QString>& links) {
     QJsonObject fields = target;
     for (const auto key : {"path", "view", "other"})
         if (data.value(key).isString()) fields.insert(key, data.value(key));
@@ -116,6 +122,9 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
         if (data.value("cache_hit").toBool()) html += QStringLiteral(" <span style='color:#196449'>· 本地缓存</span>");
         html += "</p>";
     }
+    if (fields["view"]=="inspect_analysis_view")
+        html += QStringLiteral("<p style='margin:4px 0;color:#58705e'>文件 SHA-256 · ")+
+                data["sha256"].toString().toHtmlEscaped()+"</p>";
     const bool il = fields["view"]=="il";
     const bool instructions = il && (data.contains("method") || target.contains("method"));
     const auto offset = qMax(0,data.value("offset").toInt());
@@ -127,7 +136,7 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
         return html + QStringLiteral("对比回执缺少增删方向，请重新分析。");
     if (il) html += ilRows(items,count,instructions);
     else if (fields["view"]=="catalog" && count) html += reaCatalogRows(items);
-    else if (fields["view"]=="inventory" && count) html += reaInventoryRows(items);
+    else if (fields["view"]=="inventory" && count) html += reaInventoryRows(items,data,links);
     else for (qsizetype i = 0; i < count; ++i) {
         if (!items.at(i).isString()) continue;
         auto value = items.at(i).toString().toHtmlEscaped();
@@ -145,7 +154,7 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
     if (items.isEmpty()) {
         if (fields["view"]=="inventory") {
             notes << (target["query"].toString().startsWith("available:",Qt::CaseInsensitive)
-                ? QStringLiteral("未找到匹配的可调用工具。请清除关键词，或取消勾选“只看可调用”以包含仅索引条目。")
+                ? QStringLiteral("未找到匹配的本地工具。取消勾选“只看本地可调用”可查阅会话指南和仅索引条目。")
                 : QStringLiteral("未找到匹配的官方工具。请清除关键词，或改用工具名称、用途、分组或 ID 搜索。"));
         } else notes << (il && !instructions ? QStringLiteral("未找到匹配的方法，请修改筛选条件。")
                                               : QStringLiteral("没有匹配的条目"));

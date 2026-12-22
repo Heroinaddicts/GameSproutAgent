@@ -3,13 +3,20 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 
-#include <QCoreApplication>
+#include <QApplication>
+#include <QComboBox>
+#include <QDialog>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPointer>
+#include <QPushButton>
+#include <QTextBrowser>
 #include <QThread>
 
 namespace {
@@ -20,7 +27,9 @@ class ReaView final : public AgentApp::IAgentView {
     IToolRunModule* tools_ = nullptr;
     QDir root_;
     QString id_;
-    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, Finished } step_ = Project;
+    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, First, Next, Back, Finished } step_ = Project;
+    QPointer<QDialog> dialog_;
+    QJsonArray pages_;
     bool pending_ = false;
     bool offline_ = false;
 
@@ -72,8 +81,82 @@ class ReaView final : public AgentApp::IAgentView {
         if (step == Cancel) cancelled->store(true);
     }
 
+    void showDetails(const QJsonObject& evidence) {
+        for (auto* window : QApplication::topLevelWidgets()) {
+            auto* open = window->findChild<QPushButton*>("reaAnalysisButton");
+            if (!open || !open->isVisible() || !open->isEnabled()) continue;
+            open->click();
+            dialog_ = window->findChild<QDialog*>("reaAnalysisDialog");
+            break;
+        }
+        if (!dialog_ || !dialog_->isVisible()) return fail("REA dialog unavailable");
+        const auto combo = [this](const char* id) { return dialog_->findChild<QComboBox*>(id); };
+        auto* group = combo("reaViewGroup");
+        auto* view = combo("reaView");
+        auto* collection = combo("reaAnalysisSelector");
+        auto* limit = combo("reaPageSize");
+        auto* input = dialog_->findChild<QLineEdit*>("reaFilePath");
+        auto* name = dialog_->findChild<QLineEdit*>("reaQuery");
+        auto* previewButton = dialog_->findChild<QPushButton*>("reaPreviewButton");
+        auto* error = dialog_->findChild<QLabel*>("reaError");
+        if (!group || !view || !collection || !limit || !input || !name || !previewButton || !error)
+            return fail("incomplete REA controls");
+        QStringList views, selectors;
+        int detailsGroup = -1;
+        for (int i=0; i<group->count(); ++i) {
+            group->setCurrentIndex(i);
+            if (view->findData("inspect_analysis_view") >= 0) detailsGroup = i;
+            for (int j=0; j<view->count(); ++j) views << view->itemData(j).toString();
+        }
+        for (int i=0; i<collection->count(); ++i) selectors << collection->itemData(i).toString();
+        views.sort();
+        selectors.sort();
+        if (detailsGroup < 0 || QJsonArray::fromStringList(views) != evidence["views"].toArray()
+            || QJsonArray::fromStringList(selectors) != evidence["selectors"].toArray())
+            return fail("UI operation list differs from verified REA coverage");
+        group->setCurrentIndex(detailsGroup);
+        view->setCurrentIndex(view->findData("inspect_analysis_view"));
+        collection->setCurrentIndex(collection->findData("references"));
+        if (!collection->isVisible() || name->isVisible()) return fail("unsupported exact-name filter");
+        collection->setCurrentIndex(collection->findData("methods"));
+        limit->setCurrentIndex(limit->findData(1));
+        if (!name->isVisible() || !limit->isVisible() || !previewButton->isEnabled()) return fail("no method filter");
+        name->setText("Step");
+        input->setText("../q/outside.bin");
+        previewButton->click();
+        if (!error->isVisible() || error->text().isEmpty()) return fail("outside preview not blocked");
+        input->setText("Service/inspect_managed_members.bin");
+        pages_ = evidence["pages"].toArray();
+        if (pages_.size()!=2 || pages_.first()==pages_.last()) return fail("missing paired method receipts");
+        step_ = First;
+        previewButton->click();
+    }
+
+    void checkPage() {
+        if (!dialog_ || !dialog_->isVisible()) return fail("REA dialog closed");
+        auto* run = dialog_->findChild<QPushButton*>("reaPreviewButton");
+        auto* next = dialog_->findChild<QPushButton*>("reaNextPage");
+        auto* back = dialog_->findChild<QPushButton*>("reaPreviousPage");
+        auto* output = dialog_->findChild<QTextBrowser*>("reaPreviewResult");
+        if (!run || !next || !back || !output) return fail("missing preview navigation");
+        if (!run->isEnabled()) return;
+        const int index = step_ == Next ? 1 : 0;
+        const auto text = output->toPlainText();
+        if (!text.contains(pages_.at(index).toString()) || text.contains(pages_.at(1-index).toString())
+            || next->isEnabled() != (index == 0) || back->isEnabled() != (index == 1))
+            return fail("wrong method page: " + text.left(320));
+        if (step_ == First) { step_ = Next; return next->click(); }
+        if (step_ == Next) { step_ = Back; return back->click(); }
+        dialog_->reject();
+        QFile verified(root_.filePath("preview-verified"));
+        if (!verified.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return fail("cannot record UI result");
+        step_ = Finished;
+        QCoreApplication::quit();
+    }
+
     void Update(AgentApp::AgentViewApi*) override {
         if (pending_ || step_ == Finished) return;
+        if (step_ == First || step_ == Next || step_ == Back) return checkPage();
         if (step_ == Project) {
             if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
             if (!projects_->ProjectsReady()) return;
@@ -112,6 +195,10 @@ class ReaView final : public AgentApp::IAgentView {
             step_ = Await;
             sessions_->Send("Inspect the local fixture.");
         } else if (step_ == Await && root_.exists("verified") && view["canSend"].toBool()) {
+            QFile verified(root_.filePath("verified"));
+            if (!verified.open(QIODevice::ReadOnly)) return fail("missing peer result");
+            const auto evidence = QJsonDocument::fromJson(verified.readAll()).object();
+            if (evidence["suite"] == "collections") return showDetails(evidence);
             step_ = Finished;
             QCoreApplication::quit();
         }

@@ -1,0 +1,97 @@
+#pragma once
+
+#include "ReaStaticProjection.h"
+#include "ReaViews.h"
+
+namespace ReaOfficial {
+
+using ReaViews::Collection;
+using ReaViews::selection;
+
+inline QString clipped(const QString& row) {
+    return row.size()>240 ? row.left(row.at(238).isHighSurrogate() ? 238 : 239)+QChar(0x2026) : row;
+}
+
+// Deliberately omit method bodies, constants, attribute values and byte blobs.
+inline QString memberRow(const QJsonObject& row) {
+    const auto name=row.value("name");
+    const auto sig=row.value("signature").toObject();
+    if (!name.isString() || sig.isEmpty()) return {};
+    const auto owner=row.value("declaring_type").toString(row.value("parent_name").toString());
+    auto result=declaration(owner)+"::"+declaration(name);
+    if (sig.value("parse_status")!="decoded") return result+QStringLiteral(" · 签名未解析");
+    if (sig.value("kind")=="field") return result+" : "+declaration(sig.value("field_type"));
+    const auto args=sig.value("parameter_types").toArray();
+    if (!sig.value("parameter_types").isArray() || sig.value("parameter_count").toInt(-1)!=args.size()) return {};
+    QStringList params;
+    for (const auto& value : args) {
+        if (params.size()==24) { params << QStringLiteral("…"); break; }
+        params << declaration(value);
+    }
+    return result+"("+params.join(", ")+") → "+declaration(sig.value("return_type"));
+}
+
+inline QString detailRow(const Collection& c,const QJsonObject& row) {
+    if (row.isEmpty()) return {};
+    if (c.kind=="managed-members") {
+        if (c.columns.contains("signature")) return memberRow(row);
+        if (c.collection=="types") {
+            const int methods=row.value("method_list").toObject().value("count").toInt(-1);
+            const int fields=row.value("field_list").toObject().value("count").toInt(-1);
+            if (!row.value("full_name").isString() || methods<0 || fields<0) return {};
+            return QStringLiteral("%1 · 方法 %2 · 字段 %3").arg(declaration(row.value("full_name"))).arg(methods).arg(fields);
+        }
+    }
+    QStringList parts;
+    for (const auto& column : c.columns) {
+        const auto value=row.value(column);
+        if (value.isUndefined()) continue;
+        QString text;
+        if (column=="shape") {
+            if (!value.isArray()) return {};
+            QStringList dimensions;
+            for (const auto& dimension : value.toArray()) {
+                if (dimensions.size()>=32) { dimensions << QStringLiteral("…"); break; }
+                dimensions << declaration(dimension);
+            }
+            text="["+dimensions.join(",")+"]";
+        } else if (value.isBool()) text=value.toBool() ? "true" : "false";
+        else if (value.isDouble()) text=QString::number(value.toDouble(),'g',15);
+        else if (value.isNull() || value.isString()) text=declaration(value);
+        else return {};
+        parts << column+"="+text;
+    }
+    return parts.join(QStringLiteral(" · "));
+}
+
+inline QJsonObject detailPage(const Collection& c,const QJsonObject& data,const QJsonObject& view,
+                              const QString& sha,bool partial) {
+    const auto coverage=data.value("coverage").toObject();
+    const auto page=data.value("page").toObject();
+    if (!page.isEmpty() && page.value("collection")!=c.collection) return {};
+    const auto items=c.kind=="managed" ? data.value("item") :
+        c.kind=="beam" ? page.value("items") :
+        c.kind=="managed-members" || c.kind=="rust" || c.kind=="go" ? page.value("rows") : data.value("items");
+    const int offset=view.value("offset").toInt(),limit=view.value("limit").toInt();
+    const int count=coverage.value("examined").toInt(-1),total=coverage.value("total").toInt(-1);
+    const auto next=coverage.value("next_offset");
+    if (!items.isArray() || count!=items.toArray().size() || count>limit || total<0 ||
+        count>qMax(0,total-offset) || (!count && offset<total) ||
+        coverage.value("status")!=(count ? "page" : "empty") || !coverage.value("exhausted").isBool()) return {};
+    const bool more=offset+count<total;
+    if (coverage.value("exhausted").toBool()==more || (more ? next.toInt(-1)!=offset+count : !next.isNull())) return {};
+    QJsonArray rows;
+    for (const auto& v : items.toArray()) {
+        const auto row=detailRow(c,v.toObject());
+        if (row.isEmpty()) return {};
+        rows.append(clipped(row));
+    }
+    auto summary=QStringLiteral("官方工具 · inspect_analysis_view · %1 · %2 · 本页 %3 项，已记录 %4 项")
+        .arg(c.producer,c.selector).arg(count).arg(total);
+    if (partial) summary+=QStringLiteral(" · 来源覆盖不完整");
+    QJsonObject result{{"ok",true},{"summary",summary},{"items",rows},{"truncated",partial || more},
+                       {"selector",c.selector},{"producer",c.producer},{"sha256",sha},{"total",total}};
+    if (more) result["next_offset"]=next;
+    return result;
+}
+} // namespace ReaOfficial

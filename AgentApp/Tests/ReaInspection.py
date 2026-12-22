@@ -180,7 +180,7 @@ def prepare(root, env, suite, agent):
     (root / "p/Service").mkdir(parents=True)
     (root / "q").mkdir()
     (root / "p" / SAMPLE).write_bytes(sample())
-    if suite == "official":
+    if suite in ("official", "collections"):
         ReaOfficial.prepare(root)
         return
     (root / "p" / MANAGED).write_bytes(managed_sample())
@@ -216,7 +216,9 @@ def exercise(root, suite, tools, tool_result):
     fields = schema["properties"]
     assert schema["required"] == [] and schema["additionalProperties"] is False, schema
     assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit"}, fields
-    mismatch = set(fields["view"]["enum"]).symmetric_difference(inspection_views())
+    declared = fields["view"]["enum"]
+    assert len(declared) == len(set(declared)), declared
+    mismatch = set(declared).symmetric_difference(inspection_views())
     assert not mismatch, mismatch
     assert fields["method"]["type"] == "string"
     assert fields["expected_sha256"]["pattern"] == "^[a-f0-9]{64}$"
@@ -239,6 +241,10 @@ def exercise(root, suite, tools, tool_result):
 
     if suite == "official":
         ReaOfficial.exercise(root, inspect, reject)
+        return
+    if suite == "collections":
+        import ReaEngineeringOfficial
+        ReaEngineeringOfficial.collections(root, inspect, reject)
         return
 
     reject("sensitive", {"path":"Service/.env"}, "OUT_OF_SCOPE")
@@ -384,6 +390,10 @@ def exercise(root, suite, tools, tool_result):
 
 
 def verify(suite, completed):
+    if suite == "collections":
+        import ReaEngineeringOfficial
+        ReaEngineeringOfficial.verify(completed)
+        return
     if suite == "official":
         ReaOfficial.verify(completed)
         return

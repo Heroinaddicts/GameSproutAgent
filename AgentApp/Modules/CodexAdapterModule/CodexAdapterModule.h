@@ -50,6 +50,7 @@ private:
         QByteArray stamp;
         QString pendingSandbox; // Hot resume awaiting a confirmed permission reduction.
         bool child = false;
+        bool reaGuidance = false;
     };
 
     IProjectModule* projects_ = nullptr;
@@ -59,6 +60,7 @@ private:
     bool ready_ = false;
     bool reconnecting_ = false;
     QString error_;
+    qint64 handshakeId_ = 0;
     qint64 nextId_ = 0;
     quint64 nextSubscription_ = 0;
     QMap<quint64,Listener> listeners_;

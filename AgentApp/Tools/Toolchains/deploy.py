@@ -1,0 +1,265 @@
+"""Install or verify the pinned Windows engineering tools. Only --fetch uses the network."""
+
+import argparse
+from contextlib import ExitStack
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import tarfile
+import tempfile
+import zipfile
+
+
+FFMPEG = {
+    "arm64": ("winarm64", "0d91981355769963cc162f9d7c8c9ac549afd3052e100f18ff50a55cf35a9bf6"),
+    "x64": ("win64", "b98f12e741dfbf29efaa58d9501a1be39bb695d64000d52c7831ed79de238005"),
+}
+DIRECTXTEX = {
+    "arm64": ("_arm64", "e5851e419edf2bd3b86fd314eaf21e27637863bad7b1970f81c3fb8fc7f50696",
+              "9fb570babffa8e8e38276d6b110c24cfa6432fad325a014bf203ada03d1d8ef9"),
+    "x64": ("", "0148eb9e284d3f9e21e792f289c544d83588710594c78f362a69533e1359cd8b",
+            "0b45ededa2cd2ef99e90bdbbc4c201ed96e1cf6497ce188c8a6aedca91f7fa3c"),
+}
+# The optional upstream LLVM archive uses a shorter name in the offline cache.
+LLVM_ARCHIVE = "llvm-arm64.tar.zst"
+LLVM_ROOT = "clang+llvm-23.1.7-aarch64-pc-windows-msvc/"
+LLVM_SHA256 = "2e4f02678e1c895e9fcc86b2da544fb35b3622d8b2dc46a591b54980ed462d7b"
+LLVM_URL = ("https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/"
+            "clang%2Bllvm-23.1.7-aarch64-pc-windows-msvc.tar.zst")
+LICENSES = (
+    ("wabt", "LICENSE", "WebAssembly/wabt/1.0.42/LICENSE",
+     "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+    ("directxtex", "LICENSE", "microsoft/DirectXTex/dec2026/LICENSE",
+     "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"),
+    ("llvm", "LICENSE.txt", "llvm/llvm-project/llvmorg-23.1.7/llvm/LICENSE.TXT",
+     "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"),
+)
+
+
+def packages(arch):
+    platform, digest = FFMPEG[arch]
+    name = f"ffmpeg-n8.1.4-43-gfc652537fd-{platform}-lgpl-8.1"
+    yield ("https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
+           f"autobuild-2026-12-21-12-44/{name}.zip", digest, name, "ffmpeg",
+           ("bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE.txt"))
+    # WABT publishes one Windows x64 package, also used under Windows on ARM.
+    yield ("https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz",
+           "62f1eb2b51aa57cf0f0b8ba333bf2c72a049930aa9c5de01dcad271c4fe48c88",
+           "wabt-1.0.42", "wabt", ("bin/wasm-validate.exe", "bin/wat2wasm.exe", "bin/wasm2wat.exe"))
+    yield ("https://registry.npmjs.org/gltf-validator/-/gltf-validator-2.0.0-dev.3.10.tgz",
+           "4e03dbdc3bc0d1342afd5d2d7ae341a7e3474502ccb872b02dbbaddaee0fdec6",
+           "package", "gltf-validator", ("index.js", "module.mjs", "gltf_validator.dart.js",
+           "package.json", "validation.schema.json", "NOTICES", "LICENSE", "ISSUES.md", "README.md"))
+    suffix, diag, conv = DIRECTXTEX[arch]
+    for name, fingerprint in (("texdiag", diag), ("texconv", conv)):
+        yield (f"https://github.com/microsoft/DirectXTex/releases/download/dec2026/{name}{suffix}.exe",
+               fingerprint, None, "directxtex", (name + ".exe",))
+    for name, version, fingerprint in (
+        ("netstandard.library", "2.0.3", "3eb87644f79bcffb3c0331dbdac3c7837265f2cdf58a7bfd93e431776f77c9ba"),
+        ("microsoft.netcore.platforms", "1.1.0", "15e338d24b5c39b4099389cc612841eb51ff13c07bb4829f97d39b27420e7023"),
+    ):
+        filename = f"{name}.{version}.nupkg"
+        yield (f"https://api.nuget.org/v3-flatcontainer/{name}/{version}/{filename}",
+               fingerprint, None, "nuget", (filename,))
+
+
+def inputs(args):
+    for package in packages(args.arch):
+        yield (package[0].rsplit("/", 1)[-1], *package)
+    llvm = args.with_llvm or (not args.fetch and args.arch == "arm64"
+                              and os.path.lexists(args.packages / LLVM_ARCHIVE))
+    if llvm:
+        yield LLVM_ARCHIVE, LLVM_URL, LLVM_SHA256, LLVM_ROOT, "llvm", ()
+    for folder, name, remote, sha in LICENSES:
+        if folder == "llvm" and not llvm:
+            continue
+        local = f"{folder}-{name}"
+        if args.fetch or (folder == "llvm" and args.with_llvm) or os.path.lexists(args.packages / local):
+            yield local, "https://raw.githubusercontent.com/" + remote, sha, None, folder, (name,)
+
+
+def direct(path, *, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if (not kind or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or path.resolve(strict=True) != path):
+        raise ValueError(f"Expected a direct, unlinked path: {path}")
+    return info
+
+
+def digest(stream, output=None):
+    sha = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        sha.update(block)
+        if output is not None:
+            output.write(block)
+    return sha.hexdigest()
+
+
+def fetch(path, url, expected):
+    import urllib.request
+
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        download = Path(scratch) / path.name
+        with client.open(url, timeout=60) as response, download.open("xb") as out:
+            if digest(response, out) != expected:
+                raise ValueError(f"Unexpected SHA-256 for {path.name}")
+        # Publish only a complete download, without replacing any cache entry.
+        os.link(download, path)
+
+
+def unpack(stream, zipped, root, folder, names, accept):
+    # Open only the explicitly declared members. Never extract an archive path.
+    if root is None:
+        return accept(f"{folder}/{names[0]}", stream)
+    with (zipfile.ZipFile(stream) if zipped else tarfile.open(fileobj=stream, mode="r:gz")) as archive:
+        for name in names:
+            member = f"{root}/{name}"
+            if zipped:
+                info = archive.getinfo(member)
+                if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"Invalid ZIP member: {member}")
+                source = archive.open(info)
+            else:
+                info = archive.getmember(member)
+                if not info.isfile():
+                    raise ValueError(f"Invalid tar member: {member}")
+                source = archive.extractfile(info)
+            with source:
+                accept(f"{folder}/{name}", source)
+
+
+def unpack_llvm(stream, accept):
+    try:
+        from compression import zstd
+    except ImportError as exc:
+        raise ValueError("LLVM deployment requires Python 3.14+ with compression.zstd") from exc
+    options = {zstd.DecompressionParameter.window_log_max: 30}
+    drivers = {"bin/clang.exe", "bin/clang-cl.exe"}
+    selected = set()
+    with zstd.ZstdFile(stream, options=options) as source, \
+            tarfile.open(fileobj=source, mode="r|", stream=True, bufsize=1024 * 1024) as archive:
+        for member in archive:
+            if member.isdir() or not member.name.startswith(LLVM_ROOT):
+                continue
+            name = member.name[len(LLVM_ROOT):]
+            if name not in drivers and not name.startswith("lib/clang/23/include/"):
+                continue
+            if (not member.isfile() or member.linkname or name.casefold() in selected or
+                    any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_+.-]*", part) or part.endswith(".")
+                        for part in name.split("/"))):
+                raise ValueError(f"Invalid LLVM member: {member.name}")
+            selected.add(name.casefold())
+            with archive.extractfile(member) as data:
+                accept("llvm/" + name, data)
+    if not drivers <= selected or len(selected) != 308:
+        raise ValueError("Expected both Clang drivers and the complete LLVM 23 resource headers")
+
+
+def collect(args, accept=None):
+    for local, url, expected, root, folder, names in inputs(args):
+        path = args.packages / local
+        if args.fetch and not os.path.lexists(path):
+            fetch(path, url, expected)
+        info = direct(path)
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
+                raise ValueError(f"Unexpected package or SHA-256: {path}")
+            if not args.fetch:
+                stream.seek(0)
+                if path.name == LLVM_ARCHIVE:
+                    unpack_llvm(stream, accept)
+                else:
+                    unpack(stream, path.suffix == ".zip", root, folder, names, accept)
+            after = direct(path)
+            if not os.path.samestat(info, after) or after.st_mtime_ns != info.st_mtime_ns:
+                raise ValueError(f"Package changed during verification: {path}")
+
+
+def verify(root, files):
+    directories = {parent for key in files for parent in (root / key).parents if root in parent.parents}
+    for directory in [root, *directories]:
+        direct(directory, directory=True)
+        for path in directory.iterdir():
+            if path not in directories and path.relative_to(root).as_posix() not in files:
+                raise ValueError(f"Unexpected toolchain entry: {path}")
+    for key, expected in files.items():
+        path = root / key
+        info = direct(path)
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
+                raise ValueError(f"Modified engineering tool: {path}")
+
+
+def deploy(args, root):
+    # Existing trees are strictly read-only. Create only missing packages, and
+    # roll back exactly our own entries without renaming directories full of
+    # newly created Windows executables, which may have open system handles.
+    install = not args.verify and not os.path.lexists(root)
+    files = {}
+    with ExitStack() as rollback:
+        if install:
+            root.mkdir()
+            rollback.callback(root.rmdir)
+
+        def accept(key, stream):
+            if not install:
+                files[key] = digest(stream)
+                return
+            directory = root
+            for part in key.split("/")[:-1]:
+                directory /= part
+                if not os.path.lexists(directory):
+                    directory.mkdir()
+                    rollback.callback(directory.rmdir)
+                direct(directory, directory=True)
+            path = root / key
+            with path.open("xb") as out:
+                rollback.callback(path.unlink)
+                files[key] = digest(stream, out)
+
+        collect(args, accept)
+        verify(root, files)
+        rollback.pop_all()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--packages", required=True, type=Path)
+    parser.add_argument("--arch", required=True, type=str.lower, choices=FFMPEG)
+    parser.add_argument("--app", type=Path, help="Absolute launcher path (may be pre-link)")
+    parser.add_argument("--with-llvm", action="store_true", help="Fetch or require ARM64 LLVM and its license")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Read-only comparison against the pinned packages")
+    mode.add_argument("--fetch", action="store_true", help="Only fill missing cache files, without deploying")
+    args = parser.parse_args()
+    if args.with_llvm and args.arch != "arm64":
+        parser.error("--with-llvm is only available for arm64")
+    if not args.fetch and not args.app:
+        parser.error("--app is required for deployment and verification")
+    for path in (args.packages, args.app):
+        if path and (not path.is_absolute() or ".." in path.parts):
+            parser.error("Only absolute paths without traversal are accepted")
+    if args.fetch:
+        args.packages.mkdir(parents=True, exist_ok=True)
+    direct(args.packages, directory=True)
+    if args.fetch:
+        collect(args)
+        print("Verified engineering packages:", args.packages)
+        return
+    root = args.app.parent / "EngineeringTools"
+    if not args.verify:
+        root.parent.mkdir(parents=True, exist_ok=True)
+    direct(root.parent, directory=True)
+    deploy(args, root)
+    print("Verified engineering tools:", root)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+        raise SystemExit(f"Toolchain deployment failed: {error}")

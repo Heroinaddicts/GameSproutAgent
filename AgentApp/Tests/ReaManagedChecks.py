@@ -98,24 +98,34 @@ def check_rea_managed(inspect):
                        ("resources", "public Demo.Images · embedded")):
         result = page(view)
         assert any(term in line for line in result["items"]), result
-    assert page("compare", other=before)["items"] == []
+    unchanged = page("compare", other=before)
+    assert unchanged["items"] == unchanged["directions"] == [], unchanged
     delta = page("compare", other=after)
     lines = delta["items"]
-    assert not delta["truncated"] and len(lines) == 6, delta
-    expected = ("- type Demo.Box/Old", "- method Demo.Box::Step(i4)", "- method Demo.Box/Old::Tick()",
-                "+ type Demo.Box/New", "+ method Demo.Box::Step(bool)", "+ method Demo.Box/New::Tick()")
-    assert all(line.startswith(prefix) for line, prefix in zip(lines, expected)), delta
+    directions = ["removed"] * 3 + ["added"] * 3
+    assert not delta["truncated"] and delta["directions"] == directions, delta
+    assert lines == [
+        "type Demo.Box/Old", "method Demo.Box::Step(i4) -> i4 · default",
+        "method Demo.Box/Old::Tick() -> void · default",
+        "type Demo.Box/New", "method Demo.Box::Step(bool) -> i4 · default",
+        "method Demo.Box/New::Tick() -> void · default",
+    ], delta
     reverse = page("compare", left=after, other=before)
-    assert [line[1:] for line in reverse["items"]] == [line[1:] for line in lines[3:] + lines[:3]], reverse
+    assert reverse["items"] == lines[3:] + lines[:3] and reverse["directions"] == directions, reverse
     first = page("compare", other=after, query="sTeP", limit=1)
     assert first.get("next_offset") == 1 and first["truncated"] and first["items"] == [lines[1]], first
+    assert first["directions"] == ["removed"], first
     last = page("compare", other=after, query="sTeP", limit=1, offset=1)
     assert "next_offset" not in last and not last["truncated"] and last["items"] == [lines[4]], last
+    assert last["directions"] == ["added"], last
     one, both = api_sample(alias_count=1), api_sample(alias_count=2)
-    assert page("compare", left=both, other=both)["items"] == []
-    for left, right, sign in ((one, both, "+"), (both, one, "-")):
-        change, = page("compare", left=left, other=right)["items"]
-        assert change.startswith(sign + " method Demo.Box::Step(") and "System.Uri" in change, change
+    unchanged = page("compare", left=both, other=both)
+    assert unchanged["items"] == unchanged["directions"] == [], unchanged
+    for left, right, direction in ((one, both, "added"), (both, one, "removed")):
+        diff = page("compare", left=left, other=right)
+        change, = diff["items"]
+        assert diff["directions"] == [direction], diff
+        assert change.startswith("method Demo.Box::Step(") and "System.Uri" in change, change
     for data, view, other, code in (
             (sample(), "types", None, "UNSUPPORTED_FORMAT"),
             (before, "compare", b"plain text", "UNSUPPORTED_FORMAT"),

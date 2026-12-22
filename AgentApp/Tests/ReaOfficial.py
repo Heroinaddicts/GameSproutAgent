@@ -3,15 +3,19 @@ from functools import lru_cache
 import hashlib
 import json
 import re
+from DesktopFixture import GUIDANCE_TOOLS
+import ReaEngineeringOfficial as engineering
 
 
-PAIRS = {"compare_artifacts", "compare_managed_members"}
+PAIRS = {"compare_artifacts", "compare_managed_members", "compare_web_screenshots"}
 SETTINGS = "inspect_analysis_settings"
 DESKTOP = "inspect_desktop_application"
 OCI = "inspect_oci_image_layout"
 DIRECTORIES = (DESKTOP, OCI)
-EXTRA = {"index", "available", "available-tail", "chinese", "unavailable", "repeat", "first", "next",
+PAGE = 16
+EXTRA = {"index", "chinese", "unavailable", "index-only", "guide-unavailable", "repeat", "first", "next",
          "filtered", "changed", "pair-repeat", "pair-changed", SETTINGS + "-repeat"}
+EXTRA.update("native-" + view for view in GUIDANCE_TOOLS)
 EXTRA.update(view + suffix for view in DIRECTORIES for suffix in ("-repeat", "-changed"))
 
 
@@ -52,7 +56,7 @@ def cases():
         OCI: (oci_layout(), None, "OCI 1.0.0"),
     }
     for source in (ReaCoreOfficial, ReaManagedOfficial, ReaMetadataOfficial,
-                   ReaFormatOfficial, ReaDeclarationOfficial, ReaCacheOfficial):
+                   ReaFormatOfficial, ReaDeclarationOfficial, ReaCacheOfficial, engineering):
         batch = source.cases()
         assert fixtures.keys().isdisjoint(batch), source
         fixtures.update(batch)
@@ -65,7 +69,8 @@ def arguments(view):
     args = {"view": view, "limit": 64}
     if view == SETTINGS:
         return args
-    args["path"] = f"Service/{view}" if view in DIRECTORIES else f"Service/{view}.bin"
+    suffix = "" if view in DIRECTORIES else engineering.EXTENSIONS.get(view, ".bin")
+    args["path"] = f"Service/{view}{suffix}"
     if view in PAIRS:
         args["other"] = f"Service/{view}-other.bin"
     return args
@@ -100,12 +105,32 @@ def check_projection(reply, args, data, other, expected):
     assert any(expected in row for row in rows), (view, expected, reply)
     if view == "recover_protobuf_descriptors":
         assert any("顶层消息 1" in line for line in rows), rows
+    if view == "inspect_firmware_architecture_candidates":
+        assert not reply["truncated"] and "next_offset" not in reply
+        assert rows == [
+            "SHA-256 " + hashlib.sha256(data).hexdigest(),
+            f"ELF · total_valid_headers=1 · coverage=complete · {len(data)}/{len(data)} 字节",
+            "cpu_family=x86_64 · elf_class=64 · byte_order=little · count=1",
+        ]
+    if view == "identify_flutter_build":
+        assert reply["truncated"] and "next_offset" not in reply
+        assert rows[1:] == ["Flutter · abi_count=1 · 有效应用 ELF 头 1 · coverage=partial", "Dart VM 3.4.5"]
+    if view == "inspect_dart_aot":
+        assert not reply["truncated"] and "next_offset" not in reply
+        assert rows[1:] == ["Dart AOT · 单个 ABI · coverage=complete", "sections=4",
+                            "version_candidates=1", "快照版本标识来源数 2 · 未映射 SDK 版本"]
+    if view in engineering.FLUTTER:
+        assert rows[0] == "SHA-256 " + hashlib.sha256(data).hexdigest()
+        assert all(marker not in str(reply) for marker in (
+            "libapp.so", "libflutter.so", "_kDart", "Dart VM version:", "(stable)", "string_pool", "0" * 32))
     if view == SETTINGS:
         assert "path" not in reply and reply["cache_hit"] is False, reply
         assert not re.search(r"SHA|[0-9a-f]{64}", str(reply), re.IGNORECASE), reply
     else:
         assert reply["path"] == args["path"], reply
-        if view in DIRECTORIES:
+        if view == engineering.DETAIL:
+            assert reply["sha256"] == hashlib.sha256(data).hexdigest() and len(rows) == 6, reply
+        elif view in DIRECTORIES:
             assert reply["cache_hit"] is False, reply
             assert re.fullmatch(r"目录 SHA-256 [0-9a-f]{64}", rows[0]), rows
         else:
@@ -163,19 +188,43 @@ def exercise(root, inspect, reject):
     assert index["total"] == index["official_tools"] == 285 and index["official_groups"] == 19, index
     assert index["available_views"] == 19 and index["callable_tools"] == count, index
     assert "cache_hit" not in index, index
-    query = {"view": "inventory", "query": "available:", "limit": 16}
-    first = run("available", query)
-    assert first["total"] == count and first["truncated"] and first["next_offset"] == 16, first
-    tail = run("available-tail", dict(query, offset=first["next_offset"], limit=64))
-    assert not tail["truncated"] and "next_offset" not in tail, tail
-    listed = first["items"] + tail["items"]
-    assert len(listed) == count and {row.split(" · ")[1] for row in listed} == fixtures.keys(), listed
-    for page in (first, tail):
+    query = {"view": "inventory", "query": "available:", "limit": PAGE}
+    listed = []
+    for offset in range(0, count, PAGE):
+        page = run(f"available-{offset}", dict(query, offset=offset))
+        end = min(count, offset + PAGE)
+        assert page["total"] == count and page["offset"] == offset and len(page["items"]) == end - offset, page
+        assert page["truncated"] is (end < count), page
+        if end < count:
+            assert page["next_offset"] == end, page
+        else:
+            assert "next_offset" not in page, page
         assert page["callable"] == [row.split(" · ")[1] for row in page["items"]], page
+        assert page["capabilities"].keys() == set(page["callable"]), page
+        for name, cap in page["capabilities"].items():
+            shape = ("none" if name == SETTINGS else "pair" if name in PAIRS else
+                     "directory" if name in DIRECTORIES else "file")
+            assert cap["callable"] is True and cap["source"] == "rea-mcp" and cap["input"] == shape, cap
+            assert cap["description"].strip(), name
+            if name == engineering.DETAIL:
+                assert cap["selectors"].keys() == engineering.SELECTORS.keys() and all(cap["selectors"].values())
+        listed.extend(page["items"])
+    assert len(listed) == count and {row.split(" · ")[1] for row in listed} == fixtures.keys(), listed
     chinese = run("chinese", dict(query, query="available:程序集"))
     assert "managed · compare_managed_members" in chinese["items"] and set(chinese["items"]) <= set(listed), chinese
-    unavailable = run("unavailable", dict(query, query="available:inspect_wasm_artifact"))
-    assert unavailable["total"] == 0 and not unavailable["items"], unavailable
+    # Guidance is exposed by its own native MCP server, never as a project file view.
+    for name in sorted(GUIDANCE_TOOLS):
+        guide = run("native-" + name, dict(query, query=name))
+        assert guide["total"] == 1 and not guide["callable"], guide
+        cap = guide["capabilities"][name]
+        assert cap["callable"] is False and cap["status"] == "native-mcp-only" and "input" not in cap, cap
+        reject("native-" + name, {"view": name}, "INVALID_ARGUMENT")
+    indexed = run("index-only", dict(query, query="inspect_wasm_artifact"))
+    cap = indexed["capabilities"]["inspect_wasm_artifact"]
+    assert cap["callable"] is False and cap["status"] == "index-only" and "input" not in cap, cap
+    for key, name in (("unavailable", "inspect_wasm_artifact"), ("guide-unavailable", "search_guidance")):
+        unavailable = run(key, dict(query, query="available:" + name))
+        assert unavailable["total"] == 0 and not unavailable["items"], unavailable
 
     single = arguments("inspect_managed_artifact")
     pair = arguments("compare_managed_members")
@@ -192,11 +241,37 @@ def exercise(root, inspect, reject):
 
     reject("official-wrong-format", dict(arguments("inspect_api_contract"), view="inspect_pe_imports"),
            "UNSUPPORTED_FORMAT")
+    for name in ("project_android_application_graph", "project_apple_application_graph",
+                 "project_harmony_application_graph"):
+        reject(name + "-wrong-package", dict(arguments(name), path=single["path"]), "UNSUPPORTED_FORMAT")
+    screenshot = arguments("compare_web_screenshots")
+    reject("image-no-pair", {"view":screenshot["view"], "path":screenshot["path"]}, "INVALID_ARGUMENT")
+    reject("image-outside", dict(screenshot, other="../q/outside.bin"), "OUT_OF_SCOPE")
     results = {}
     project = root / "p"
+
+    def flutter_call(label, args, *, wrong_format=False):
+        # Neither a successful read nor a rejected package may leave its private copy.
+        source = project / args["path"]
+        before = source.stat()
+        contents = source.read_bytes()
+        entries = set(source.parent.iterdir())
+        if wrong_format:
+            result = reject(label, args, "UNSUPPORTED_FORMAT")
+        else:
+            result = run(label, args)
+        after = source.stat()
+        assert before.st_ino == after.st_ino and before.st_mtime_ns == after.st_mtime_ns
+        assert source.read_bytes() == contents and set(source.parent.iterdir()) == entries
+        assert not list((root / "profile").glob("rea-*")), label
+        return result
+
+    for name in engineering.FLUTTER:
+        plain_apk = arguments("project_android_application_graph")["path"]
+        flutter_call(name + "-plain-apk", dict(arguments(name), path=plain_apk), wrong_format=True)
     for view, (data, other, expected) in fixtures.items():
         args = arguments(view)
-        reply = run(view, args)
+        reply = flutter_call(view, args) if view in engineering.FLUTTER else run(view, args)
         check_projection(reply, args, data, other, expected)
         assert not reply["cache_hit"], reply
         if view == SETTINGS:
@@ -258,6 +333,7 @@ def exercise(root, inspect, reject):
 
 def verify(completed):
     expected = {"rea-official-" + key for key in cases().keys() | EXTRA}
+    expected.update(f"rea-official-available-{offset}" for offset in range(0, len(cases()), PAGE))
     assert completed.keys() == expected, expected.symmetric_difference(completed)
     for view, (data, other, marker) in cases().items():
         key = "rea-official-" + view
