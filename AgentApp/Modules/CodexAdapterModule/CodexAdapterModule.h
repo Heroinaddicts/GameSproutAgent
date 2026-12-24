@@ -7,7 +7,6 @@
 #include <QJsonArray>
 #include <QMap>
 #include <QSet>
-#include <atomic>
 #include <memory>
 
 class IModelSettings;
@@ -28,37 +27,54 @@ public:
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi* api) override;
+    void Update(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) noexcept override;
 
     void Handshake();
     void Disconnected(QString reason);
-    void Send(const QString& method, QJsonObject params, Reply reply);
+    struct McpRegistration;
+    void Send(const QString& method, QJsonObject params, Reply reply,
+              std::shared_ptr<McpRegistration> registration = {});
     void PrepareThread(const QString& method, QJsonObject params, Reply reply, const QByteArray& stamp);
     void Dispatch(const QString& method, QJsonObject params, Reply reply,
-                  const QByteArray& expectedStamp = {}, const QJsonObject& server = {});
+                  const QByteArray& expectedStamp = {}, std::shared_ptr<McpRegistration> registration = {});
     void CheckSettings(const QString& threadId, Reply reply);
     void Receive(const QJsonObject& message);
     void Notify(const QString& method, const QJsonObject& params, QJsonValue id = QJsonValue::Undefined);
-    void Inspect(const QJsonValue& id, const QJsonObject& params);
     void BindChild(const QString& parent, const QString& child);
+    void RemoveProject(const QString& project);
     void Unassign(const QString& thread);
     void Forget(const QString& thread, const QString& turn = {});
 
     struct McpQuery {
+        QString name;
         QSet<QString> cursors;
         QJsonObject server;
     };
-    void McpStartup(const QString& thread, const QString& status);
+    struct McpServer {
+        QJsonArray expected;
+        QString status;
+        QJsonArray tools;
+        std::shared_ptr<McpQuery> query;
+        bool suspended = false;
+    };
+    void McpStartup(const QString& thread, const QString& name = {}, const QString& status = {});
     void McpPage(const QString& thread, const std::shared_ptr<McpQuery>& query, const QString& cursor);
-    void PublishMcp(const QString& thread, const QString& status, const QJsonArray& tools);
+    void PublishMcp(const QString& thread);
 
     struct ClientRequest {
         QString method;
         Reply reply;
+        std::shared_ptr<McpRegistration> registration;
     };
     struct ServerRequest {
         QString thread, turn;
-        std::shared_ptr<std::atomic_bool> cancelled; // Only for the local REA extension.
+    };
+    struct Resume {
+        QJsonObject params; // Client selection, before credential and grant injection.
+        QByteArray stamp;
+        QList<Reply> replies;
+        bool retired = false;
     };
     struct SettingsChange {
         QString model, permission;
@@ -72,8 +88,8 @@ private:
         QByteArray stamp, serviceStamp;
         QString pendingSandbox; // Hot resume awaiting a confirmed permission reduction.
         bool child = false;
-        bool reaConfigured = false;
-        std::shared_ptr<McpQuery> mcpQuery{};
+        std::shared_ptr<McpRegistration> registration{};
+        QMap<QString,McpServer> servers{};
         QJsonObject mcpStatus{};
         std::shared_ptr<SettingsChange> changing{};
         qint64 controlId = 0;
@@ -103,6 +119,8 @@ private:
     QMap<quint64,Listener> listeners_;
     QMap<qint64,ClientRequest> pending_;
     QMap<qint64,Reply> resolving_;
+    QHash<QString,Resume> resuming_;
+    QSet<QString> removedProjects_;
     QHash<QJsonValue,ServerRequest> incoming_;
     QHash<QString,Binding> bindings_;
 };

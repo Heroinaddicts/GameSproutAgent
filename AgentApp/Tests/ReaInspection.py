@@ -1,4 +1,4 @@
-"""Read-only REA checks for the desktop's project dynamic tool, using only inert fixture bytes."""
+"""Read-only REA checks for the desktop's project MCP service, using only inert fixture bytes."""
 import hashlib
 import json
 import os
@@ -276,7 +276,7 @@ def inspection_views():
 def exercise(root, suite, tools, tool_result):
     spec, = tools
     assert spec["name"] == "rea_inspect", spec
-    assert spec["type"] == "function" and not spec.get("namespace"), spec
+    assert "type" not in spec and "namespace" not in spec and spec["description"].strip()
     output = spec["outputSchema"]
     assert output["type"] == "object" and output["additionalProperties"] is True
     expected = dict(ok="boolean", engine="string", view="string", summary="string", items="array",

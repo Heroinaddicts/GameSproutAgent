@@ -63,7 +63,13 @@ public:
             } else if (method == "item/fileChange/patchUpdated" && actions_.value(id).value("kind") == "fileChange") {
                 actions_[id]["detail"] = paths(params.value("changes").toArray());
             } else if (method == "item/mcpToolCall/progress" && actions_.value(id).value("kind") == "mcpToolCall") {
-                publish(params.value("message").toString());
+                // Concurrent calls can report the same phase. Keep the
+                // server/tool identity and update only this native item.
+                const auto message = preview(params.value("message").toString());
+                if (message.isEmpty()) return;
+                actions_[id]["title"] = QStringLiteral("调用 MCP 工具 · ") + message;
+                publish(message);
+                progressItem_ = id;
             }
         }
     }
@@ -78,14 +84,16 @@ public:
         return result;
     }
 
-    QString progress() const { return progress_; }
+    QString progress() const {
+        return progressItem_.isEmpty() || actions_.contains(progressItem_) ? progress_ : QString{};
+    }
     bool hasRows() const { return !plan_.isEmpty() || !actions_.isEmpty(); }
     bool ended(const QString& turn) const { return ended_.contains(turn); }
     void clear() { *this = AgentActivity{}; }
 
 private:
     static constexpr int Preview = 240;
-    QString turn_, progress_, streamId_, stream_;
+    QString turn_, progress_, progressItem_, streamId_, stream_;
     bool liveProgress_ = false;
     QSet<QString> ended_, finished_, finalAnswers_;
     QMap<QString,QJsonObject> actions_;
@@ -101,6 +109,7 @@ private:
         stream_.clear();
         if (!turn.isEmpty()) {
             progress_.clear();
+            progressItem_.clear();
             liveProgress_ = false;
         }
     }
@@ -141,6 +150,7 @@ private:
         const auto value = preview(text);
         if (value.isEmpty()) return;
         progress_ = value;
+        progressItem_.clear();
         liveProgress_ = !historical;
     }
 

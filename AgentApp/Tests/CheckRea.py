@@ -1,4 +1,5 @@
 """Exercise the real desktop REA plugin using a private stdio App Server peer."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,8 +9,9 @@ import tempfile
 import time
 import traceback
 
-from DesktopFixture import GUIDANCE_TOOLS, arguments, handle_project, project_id, run
+from DesktopFixture import arguments, handle_project, project_id, run
 import ReaInspection
+import ReaTestClient
 
 
 THREAD, TURN = "rea-thread", "rea-turn"
@@ -25,35 +27,8 @@ def send(**message):
 
 def failure_code(result):
     """Never include the submitted project, diagnostic message or receipt in an assertion."""
-    try:
-        code = json.loads(result["errorMessage"])["code"]
-    except (KeyError, TypeError, ValueError):
-        return None
+    code = result.get("code")
     return code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else None
-
-
-def check_guidance(params, suite, root):
-    config = params["config"]
-    if suite == "offline":
-        assert "mcp_servers" not in config
-        return
-    servers = config["mcp_servers"]
-    assert set(servers) == {"rea"}
-    server = servers["rea"]
-    assert set(server["enabled_tools"]) == GUIDANCE_TOOLS and len(server["enabled_tools"]) == len(GUIDANCE_TOOLS)
-    assert server["enabled"] is True and server["env_vars"] == []
-    package, node = Path(server["cwd"]), Path(server["command"])
-    assert package.is_absolute() and package.is_dir() and not package.is_relative_to(root / "p")
-    assert package.parts[-2:] == ("node_modules", "rea-agents")
-    assert node.is_absolute() and node.stem == "node" and node.parent.samefile(package.parents[1])
-    options = server["args"]
-    assert options[-1] == "mcp" and Path(options[-2]).samefile(package / "scripts/rea.mjs")
-    assert {"--permission", "--no-addons", "--no-global-search-paths",
-            "--disallow-code-generation-from-strings"} <= set(options)
-    assert [s for s in options if s.startswith("--allow-")] == ["--allow-fs-read=" + str(package)]
-    assert Path(server["env"]["PATH"]).samefile(node.parent)
-    assert all(Path(server["env"][key]).parent == package
-               for key in ("HOME", "TMP", "TEMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"))
 
 
 def incoming(root, threads, suite, queried, mark):
@@ -141,7 +116,7 @@ def check_retained_sessions(root, call):
     return round(elapsed, 2)
 
 
-def inspect(root, suite, tools, messages, threads, progress):
+def inspect(root, suite, tools, invoke, messages, threads, progress):
     completed = {}
     seen = set()
     started = time.monotonic()
@@ -153,35 +128,28 @@ def inspect(root, suite, tools, messages, threads, progress):
         # never arguments, project paths or contents of tool responses.
         label = f"{suite} #{len(seen)} {key}"
         print(f"{time.monotonic() - started:.2f}s start {label}", file=progress, flush=True)
+        call_start = time.monotonic()
         body = dispatch(key, args, failed, thread, turn)
-        print(f"{time.monotonic() - started:.2f}s done  {label}", file=progress, flush=True)
+        now = time.monotonic()
+        flags = " ".join(f"{field}={body[field]}" for field in ("cache_hit", "evidence_reused")
+                         if type(body.get(field)) is bool)
+        print(f"{now - started:.2f}s done  {label} {now - call_start:.3f}s {flags}", file=progress, flush=True)
         return body
 
     def dispatch(key, args, failed, thread, turn):
-        rpc = "request-" + key
         material = suite in ("managed", "managed-project") and args.get("view") in ReaInspection.ReaOfficial.managed.VIEWS
-        send(id=rpc, method="item/tool/call", params=dict(
-            threadId=thread, turnId=turn, callId=key, tool="rea_inspect", arguments=args))
-        reply = next(messages)
-        assert reply["id"] == rpc and "error" not in reply, key if material or suite == "managed-project" else reply
-        result = reply["result"]
-        if material:
-            ReaInspection.ReaOfficial.managed.private(result)
-        assert result["success"] is (not failed), (key, failure_code(result))
+        started_at = time.monotonic()
+        body = invoke(args, thread, turn, key)
+        if body["ok"] is not (not failed):
+            # Correlate distinct service failure paths without logging the
+            # diagnostic, project, raw data or registration. No text decides success.
+            message = body.get("message", "")
+            fingerprint = hashlib.sha256(message.encode("utf-8")).hexdigest()[:16] if isinstance(message, str) else None
+            raise AssertionError((key, failure_code(body), round(time.monotonic() - started_at, 3), fingerprint))
         if failed:
-            assert set(result) == {"success", "errorMessage"}, key
-            text = result["errorMessage"]
-            assert isinstance(text, str) and text.strip(), key
-            if thread == "unbound":
-                assert "ExampleExport" not in text and ReaInspection.SAMPLE not in text
-                return
-            assert failure_code(result), key
-            body = json.loads(text)
+            assert failure_code(body), key
             assert isinstance(body.get("message"), str) and body["message"].strip(), key
         else:
-            assert set(result) == {"success", "structuredContent"}, key
-            body = result["structuredContent"]
-            assert isinstance(body, dict), key
             assert body["engine"] == "REA" and body["view"] == args.get("view", "overview"), key
             assert isinstance(body["summary"], str) and body["summary"], key
             assert isinstance(body["items"], list) and all(isinstance(row, str) for row in body["items"]), key
@@ -189,11 +157,19 @@ def inspect(root, suite, tools, messages, threads, progress):
             assert type(body["truncated"]) is bool, key
         if material:
             ReaInspection.ReaOfficial.managed.private(body)
-        assert body["ok"] is result["success"], key if suite == "managed-project" else (key, body)
         return body
 
     sample = dict(path=ReaInspection.SAMPLE, view="inspect_native_exports", query="ExampleExport")
-    call("unbound", sample, True, thread="unbound")
+    # Even a bound thread may not bypass MCP by requesting host execution.
+    def deny_dynamic(thread):
+        rpc = "denied-" + thread
+        send(id=rpc, method="item/tool/call", params=dict(
+            threadId=thread, turnId=TURN, callId=rpc, tool="rea_inspect", arguments=sample))
+        reply = next(messages)
+        assert reply["id"] == rpc and "result" not in reply and reply["error"]["code"] == -32000
+        assert "ExampleExport" not in str(reply) and ReaInspection.SAMPLE not in str(reply)
+    deny_dynamic("unbound")
+    deny_dynamic(THREAD)
     preview = json.loads((root / "preview.json").read_bytes())
     response = call("preview", sample, suite == "offline")
     parent, = threads
@@ -212,7 +188,7 @@ def inspect(root, suite, tools, messages, threads, progress):
         send(method="thread/started", params=dict(thread=child))
     inherited = call("child-preview", sample, suite == "offline", thread="child", turn="child-turn")
     if suite == "runtime":
-        # The first tool reply must already be bound by the parent activity.
+        # The native child can use the inherited server before the client reads its metadata.
         send(id=metadata["id"], result=dict(thread=child))
     rejected = call("child-outside", dict(path="../q/outside.bin"), True, thread="child", turn="child-turn")
     assert rejected["code"] == "OUT_OF_SCOPE", rejected
@@ -254,7 +230,7 @@ def serve(root, peer_progress):
 
     mark("launch")
     suite = (root / "suite").read_text(encoding="ascii")
-    tools = None
+    registered = False
     threads = []
     queried = set()
     messages = incoming(root, threads, suite, queried, mark)
@@ -269,15 +245,15 @@ def serve(root, peer_progress):
         elif method == "skills/list":
             result = {"data": [], "nextCursor": None}
         elif method == "thread/start":
-            check_guidance(params, suite, root)
+            server = ReaTestClient.registration(params, suite, root)
             mark("catalog.verified")
-            assert tools is None and (root / "preview.json").is_file()
+            assert not registered and (root / "preview.json").is_file()
             assert "_projectId" not in params and "_profileId" not in params
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
             assert (root / "p").samefile(params["cwd"])
             project = project_id(root, params["cwd"])
             assert project and params["projectId"] == project
-            tools = params["dynamicTools"]
+            registered = True
             thread = dict(id=THREAD, cwd=params["cwd"], source="vscode", canAcceptDirectInput=True,
                           projectId=project, modelProvider=params["modelProvider"],
                           status={"type": "idle"}, turns=[])
@@ -286,7 +262,7 @@ def serve(root, peer_progress):
                           approvalPolicy=params["approvalPolicy"], approvalsReviewer="user")
         elif method == "thread/queue/add":
             assert set(params) == {"threadId", "clientUserMessageId", "input"}
-            assert not threads and params["threadId"] == THREAD and tools is not None
+            assert not threads and params["threadId"] == THREAD and registered
             assert params["input"] == [dict(type="text", text="Inspect the local fixture.")]
             client = params["clientUserMessageId"]
             assert isinstance(client, str) and client.strip()
@@ -302,7 +278,13 @@ def serve(root, peer_progress):
                 send(method=event, params=dict(threadId=THREAD, turnId=TURN, item=item))
             mark("turn.started")
             with (root / "tool-progress.log").open("x", encoding="utf-8") as tool_progress:
-                evidence = inspect(root, suite, tools, messages, threads, tool_progress)
+                with ReaTestClient.client(root, server) as (tools, invoke):
+                    evidence = inspect(root, suite, tools, invoke, messages, threads, tool_progress)
+            # A final denied callback also fences any outstanding status queries.
+            send(id="fence", method="item/tool/call", params=dict(threadId=THREAD, turnId=TURN,
+                 callId="fence", tool="rea_inspect", arguments={}))
+            fence = next(messages)
+            assert fence["id"] == "fence" and "result" not in fence and fence["error"]["code"] == -32000
             # The native child must get its own inventory, even when its parent
             # was started with read-only permissions and all three guidance tools.
             expected = set() if suite == "offline" else {THREAD, "child"}
@@ -372,7 +354,8 @@ def check_host(args, root, suite):
           f"starting host at {time.strftime('%H:%M:%S', time.localtime(start_ms / 1000))}", flush=True)
     succeeded = False
     try:
-        run(args, root, Path(__file__), env=env, timeout=HOST_SECONDS[suite])
+        views = [args.driver.with_name("ZReaMissingView" + args.driver.suffix)] if suite == "offline" else []
+        run(args, root, Path(__file__), env=env, timeout=HOST_SECONDS[suite], extra_views=views)
         succeeded = True
     finally:
         failure = root / "server-failure.txt"

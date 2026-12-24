@@ -58,8 +58,8 @@ void click(QWidget* widget, QPoint point = {}) {
 }
 
 class UiReplayView final : public AgentApp::IAgentView {
-    enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating,
-                 ExplicitProfile, DefaultProfile, GuideStarting, GuideFailed, GuideReady, InventoryHere, InventoryHidden, InventoryAll,
+    enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, NewPreview, PreviewReady, Project, Permission, Create, Creating,
+                 ExplicitProfile, DefaultProfile, McpStarting, McpFailed, McpRecheck, McpPartial, McpReady, InventoryHere, InventoryHidden, InventoryAll,
                  InventorySkill, InventoryPreview, OpenTools, CreateGoal, EditGoal, DropBudget, PauseGoal,
                  ResumeGoal, ClearGoal, BoardHome, BoardThreads, BoardReplies, BoardPost, BoardOffset, BoardPart, BoardTotal, BoardSearch,
                  BoardMore, ShowHooks, CancelHook, TrustHook, TrustSaved, SwitchBoard, LateBoard, Compose, EditModel, ModelPending, ModelConfirmed,
@@ -81,7 +81,7 @@ class UiReplayView final : public AgentApp::IAgentView {
                  SearchResults, PartialBody, MoreBody, SearchBody, Located, MarkdownResults, MarkdownLocation,
                  Archived, ArchivesReady, Fork, ForkConfirm, ForkReady,
                  ConfirmAccess, ChangingAccess, AccessGranted, ChooseOther, Other, RemoveService,
-                 Reconnect, Confirm, Restored, RestoringAccess, AccessRestored, RevokeAccess, ReturnOther,
+                 Reconnect, Confirm, Restored, RestoringAccess, ResumeAway, ResumeBack, AccessRestored, RevokeAccess, ReturnOther,
                  Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
                  ConfirmProject, SpareOnly, HoldHooks, RenameSpare, SpareRenamed, ReopenedHooks, MissingRoot, DeleteSpare, Empty, Finished } phase_ = Start;
@@ -96,6 +96,10 @@ class UiReplayView final : public AgentApp::IAgentView {
     const QString foreignTool_ = QStringLiteral("inspect_plist");
 #endif
 
+    bool fullReplay() const {
+        return !root_.exists("direct-interrupt") && !root_.exists("unknown-delete") &&
+            !root_.exists("stop-case") && !root_.exists("submission-case");
+    }
     template<class T> T* get(const char* name) const {
         auto* widget = window_->findChild<T*>(name);
         check(widget, QStringLiteral("missing widget ") + name);
@@ -279,7 +283,7 @@ public:
         auto* startQueued = get<QPushButton>("startQueuedButton");
         auto* immediate = get<QPushButton>("steerNowButton");
         auto* recover = get<QPushButton>("queueRecoveryButton");
-        auto* guide = get<QLabel>("reaMcpStatus");
+        auto* mcp = get<QLabel>("reaMcpStatus");
         auto* sidebar = get<QWidget>("agentSidebar");
         auto* thinking = get<QTextBrowser>("agentThinking");
         const auto summary = thinking->toPlainText();
@@ -355,9 +359,55 @@ public:
             check(skill->currentText().contains(QStringLiteral("暂无")) &&
                   skill->toolTip().contains(QStringLiteral("操作说明")), "no empty skill explanation");
             get<QMenu>("projectMenu")->close();
+            if (fullReplay()) {
+                press("reaAnalysisButton");
+                check(!get<QPushButton>("reaInsertButton")->isEnabled() && !mcp->isVisible() &&
+                      get<QLabel>("reaGuideStatus")->text().contains(QStringLiteral("未选会话")),
+                      "a project-only preview offers a thread action");
+                press("reaInventoryButton");
+                check(get<QComboBox>("reaView")->currentData() == "inventory" && !get<QLabel>("reaError")->isVisible(),
+                      "project preview rejected directory selection before dispatch");
+                check(!get<QPushButton>("reaPreviewButton")->isEnabled(),
+                      get<QTextBrowser>("reaPreviewResult")->toPlainText().isEmpty()
+                          ? "project preview never entered the running state"
+                          : "local service returned synchronously before cancellation");
+                press("reaCancelPreviewButton");
+                check(get<QTextBrowser>("reaPreviewResult")->toPlainText().contains(QStringLiteral("已取消")) &&
+                      get<QPushButton>("reaPreviewButton")->isEnabled(), "preview did not honor cancellation");
+                // Close while a second request is still in flight.
+                press("reaInventoryButton");
+                check(get<QPushButton>("reaCancelPreviewButton")->isVisible() && !get<QPushButton>("reaPreviewButton")->isEnabled(),
+                      "second project preview not pending at close");
+                press("reaCancelButton");
+                phase_ = NewPreview;
+                break;
+            }
             press("newProjectButton");
             phase_ = Project;
             break;
+        case NewPreview:
+            press("reaAnalysisButton");
+            check(get<QTextBrowser>("reaPreviewResult")->toPlainText().isEmpty(), "preview crossed windows");
+            press("reaCatalogButton");
+            phase_ = PreviewReady;
+            break;
+        case PreviewReady: {
+            if (!get<QPushButton>("reaPreviewButton")->isEnabled()) return;
+            const auto* output = get<QTextBrowser>("reaPreviewResult");
+            const auto html = output->toHtml();
+            check(get<QComboBox>("reaView")->currentData() == "catalog", "project preview left the catalog");
+            check(!html.contains("rea-official:"), "late inventory reply replaced the catalog");
+            check(!output->toPlainText().isEmpty(), "local catalog completed with an empty result");
+            check(html.contains("rea-view:overview"), "local catalog missing overview link; verify the deployed REA runtime");
+            check(input->toPlainText().isEmpty(), "project-only preview changed the draft");
+            check(!get<QPushButton>("reaInsertButton")->isEnabled(), "project-only preview enabled insertion");
+            check(get<QDialog>("reaAnalysisDialog")->grab().save(root_.filePath("rea-local.png")),
+                  "project-only preview screenshot failed");
+            press("reaCancelButton");
+            press("newProjectButton");
+            phase_ = Project;
+            break;
+        }
         case Project:
             get<QLineEdit>("projectRoot")->setText(root_.filePath("project"));
             get<QLineEdit>("projectName")->setText(QStringLiteral("春禾手记"));
@@ -411,32 +461,47 @@ public:
             check(tree->currentItem() == original && !QApplication::activePopupWidget(),
                   "selection or menu escaped creating project");
             releaseReply("create");
-            phase_ = GuideStarting;
+            phase_ = McpStarting;
             break;
         }
-        case GuideStarting:
-            if (!root_.exists("guide-start-pending") || !guide->isVisible() ||
-                !guide->text().contains(QStringLiteral("核对中"))) return;
+        case McpStarting:
+            if (!root_.exists("guide-start-pending") || !mcp->isVisible() ||
+                !mcp->text().contains(QStringLiteral("核对中"))) return;
             releaseReply("guide-start");
-            phase_ = GuideFailed;
+            phase_ = McpFailed;
             break;
-        case GuideFailed:
-            if (!root_.exists("guide-failed-pending") || !guide->text().contains(QStringLiteral("不可用"))) return;
-            check(!guide->toolTip().contains("hidden-peer-diagnostic") && get<QPushButton>("reaAnalysisButton")->isEnabled(),
-                  "guide failure disabled local preview or exposed the raw failure");
+        case McpFailed:
+            if (!root_.exists("guide-failed-pending") || !mcp->text().contains(QStringLiteral("不可用"))) return;
+            check(mcp->toolTip().contains(QStringLiteral("重新连接")) && !mcp->toolTip().contains("hidden-peer-diagnostic") &&
+                  !mcp->toolTip().contains("rea_inspect") &&
+                  get<QPushButton>("reaAnalysisButton")->isEnabled(),
+                  "MCP failure disabled local preview, exposed diagnostics or accepted a stale tool list");
             press("reaAnalysisButton");
-            check(get<QLabel>("reaGuideStatus")->text() == guide->text() && get<QPushButton>("reaPreviewButton")->isEnabled(),
-                  "local preview unavailable during guide failure");
+            check(get<QLabel>("reaGuideStatus")->text() == mcp->text() && get<QPushButton>("reaPreviewButton")->isEnabled(),
+                  "local preview unavailable during MCP failure");
             releaseReply("guide-failed");
-            phase_ = GuideReady;
+            phase_ = McpRecheck;
             break;
-        case GuideReady:
-            if (!guide->text().contains(QStringLiteral("已就绪"))) return;
-            check(get<QLabel>("reaGuideStatus")->text() == guide->text() && guide->toolTip().contains("search_guidance") &&
-                  guide->toolTip().contains("read_guidance_section") && guide->toolTip().contains("guided_workflows"),
+        case McpRecheck:
+            if (!root_.exists("guide-recheck-pending") || !mcp->text().contains(QStringLiteral("核对中"))) return;
+            releaseReply("guide-recheck");
+            phase_ = McpPartial;
+            break;
+        case McpPartial:
+            if (!root_.exists("guide-partial-pending") || !mcp->text().contains(QStringLiteral("不可用"))) return;
+            check(get<QLabel>("reaGuideStatus")->text() == mcp->text() &&
+                  !mcp->toolTip().contains("search_guidance") && !mcp->toolTip().contains("rea_inspect") &&
+                  get<QPushButton>("reaPreviewButton")->isEnabled(), "incomplete MCP catalog advertised ready tools");
+            releaseReply("guide-partial");
+            phase_ = McpReady;
+            break;
+        case McpReady:
+            if (!mcp->text().contains(QStringLiteral("已就绪"))) return;
+            check(get<QLabel>("reaGuideStatus")->text() == mcp->text() && mcp->toolTip().contains("search_guidance") &&
+                  mcp->toolTip().contains("rea_inspect") && get<QLabel>("reaGuideStatus")->toolTip() == mcp->toolTip() &&
+                  mcp->toolTip().contains("read_guidance_section") && mcp->toolTip().contains("guided_workflows"),
                   "open dialog did not reflect the registered native tools");
-            if (!root_.exists("direct-interrupt") && !root_.exists("unknown-delete") &&
-                !root_.exists("stop-case") && !root_.exists("submission-case")) {
+            if (fullReplay()) {
                 press("reaInventoryButton");
                 phase_ = InventoryHere;
                 break;
@@ -1097,6 +1162,8 @@ public:
                 queue->currentData() != "queued-native") return;
             check(!send->isEnabled() && !immediate->isVisible() && !root_.exists("explicit-resumed"),
                   "reconnect with a pending queue started work without consent");
+            check(!mcp->toolTip().contains("rea_inspect") && !mcp->text().contains(QStringLiteral("已就绪")),
+                  "disconnected thread retained the former MCP registration before resume");
             press("sessionToolsButton");
             phase_ = CancelResume;
             break;
@@ -1452,7 +1519,7 @@ public:
             break;
         case ColdRecovery:
             if (!row("worker") || !row("primary") || tree->currentItem() != row("primary") ||
-                !recover->isVisible() || !guide->text().contains(QStringLiteral("已就绪")) ||
+                !recover->isVisible() || !mcp->text().contains(QStringLiteral("已就绪")) ||
                 !text.contains(QStringLiteral("变更清单")) || permission->currentIndex() < 0) return;
             check(plan->isChecked() && input->toPlainText().isEmpty() && !text.contains(QStringLiteral("请检查文档格式。")) &&
                   !permission->isEnabled() && !plan->isEnabled() && !erase->isEnabled() && !remove->isEnabled(),
@@ -1462,13 +1529,13 @@ public:
             break;
         case ColdChild:
             if (!text.contains(QStringLiteral("子线程已核对"))) return;
-            check(!recover->isVisible() && guide->text().contains(QStringLiteral("未核对")) &&
-                  !guide->toolTip().contains("search_guidance"), "recovery or guide tools escaped their thread");
+            check(!recover->isVisible() && mcp->text().contains(QStringLiteral("未核对")) &&
+                  !mcp->toolTip().contains("rea_inspect") && !mcp->toolTip().contains("search_guidance"), "recovery or MCP tools escaped their thread");
             select("primary");
             phase_ = ColdReturn;
             break;
         case ColdReturn:
-            if (!recover->isVisible() || permission->currentIndex() < 0 || !guide->text().contains(QStringLiteral("已就绪"))) return;
+            if (!recover->isVisible() || permission->currentIndex() < 0 || !mcp->text().contains(QStringLiteral("已就绪"))) return;
             check(!permission->isEnabled() && !plan->isEnabled(), "pending input allowed changing effective policy");
             press("queueRecoveryButton");
             phase_ = ColdReview;
@@ -1523,10 +1590,10 @@ public:
                   !window_->findChild<QDialog*>("sessionToolsDialog"),"late message board crossed into child");
             check(!plan->isVisible() && !get<QLabel>("sessionModelReroute")->isVisible() &&
                   !get<QLabel>("sessionReviewer")->isVisible(), "live settings leaked into agent view");
-            check(root_.exists("guide-worker-queried") && guide->text() == QStringLiteral("REA 指南未注册") &&
-                  !guide->toolTip().contains("guided_workflows") && !guide->toolTip().contains("search_guidance") &&
-                  !guide->toolTip().contains("read_guidance_section"),
-                  "child inherited parent's guide status");
+            check(root_.exists("guide-worker-queried") && mcp->text() == QStringLiteral("REA MCP 未注册") &&
+                  !mcp->toolTip().contains("guided_workflows") && !mcp->toolTip().contains("rea_inspect") && !mcp->toolTip().contains("search_guidance") &&
+                  !mcp->toolTip().contains("read_guidance_section"),
+                  "child inherited parent's MCP status");
             check(!immediate->isVisible() && !text.contains("c318be1") && summary.isEmpty() && input->isReadOnly() && input->toPlainText().isEmpty() &&
                   !send->isEnabled() && !permission->isEnabled() && permission->currentIndex() < 0 &&
                   tree->currentItem() == row("worker"),
@@ -1543,8 +1610,8 @@ public:
         case Inspect:
             if (!actions.contains("docs/editor/") || !actions.contains("selection_history_controller.cpp") ||
                 !actions.contains(QStringLiteral("已定位到光标跳动"))) return;
-            check(root_.exists("guide-inspector-queried") && guide->text() == QStringLiteral("REA 指南已取消") &&
-                  !guide->toolTip().contains("search_guidance"), "nested agent lost its independent guide status");
+            check(root_.exists("guide-inspector-queried") && mcp->text() == QStringLiteral("REA MCP 已取消") &&
+                  !mcp->toolTip().contains("rea_inspect") && !mcp->toolTip().contains("search_guidance"), "nested agent lost its independent MCP status");
             check(tree->currentItem() == row("inspector") && input->isReadOnly() && !erase->isEnabled() &&
                   !actions.contains("git status --short") && !summary.contains(QStringLiteral("依赖关系")) &&
                   summary.contains(QStringLiteral("对比编辑器改动")) && !text.contains(QStringLiteral("对比编辑器改动")),
@@ -1606,8 +1673,9 @@ public:
             if (!earlier->isVisible() || !text.contains(QStringLiteral("变更清单"))) return;
             if (!remove->isEnabled()) return;
             check(plan->isChecked(),"reopening the original native thread lost active plan mode");
-            check(guide->text() == QStringLiteral("REA 指南已就绪") && guide->toolTip().contains("guided_workflows"),
-                  "parent did not recover its guide inventory after child navigation");
+            check(mcp->text() == QStringLiteral("REA MCP 已就绪") && mcp->toolTip().contains("guided_workflows") &&
+                  mcp->toolTip().contains("rea_inspect"),
+                  "parent did not recover its MCP inventory after child navigation");
             context(row("primary"));
             auto* menu = get<QMenu>("threadMenu");
             check(menu->isVisible() && get<QAction>("renameThreadAction")->isEnabled() &&
@@ -2046,24 +2114,40 @@ public:
                   row("planning-fork")->parent() == row("primary")->parent() &&
                   tree->currentItem() == row("other"), "paged descendant refresh lost hierarchy or selection");
             check(!send->isEnabled() && get<QComboBox>("sessionModelProfile")->currentIndex() < 0 &&
-                  !permission->isEnabled() && permission->currentIndex() < 0, "missing service showed a live binding");
+                  !permission->isEnabled() && permission->currentIndex() < 0 && !mcp->toolTip().contains("rea_inspect"),
+                  "missing service showed a live binding or retained the previous MCP tool list");
             select("primary");
             phase_ = RestoringAccess;
             break;
+        case ResumeAway:
+            if (tree->currentItem() != row("other") || !text.contains(QStringLiteral("第二会话的历史记录"))) return;
+            check(!send->isEnabled() && !permission->isEnabled() && !mcp->toolTip().contains("rea_inspect") &&
+                  input->toPlainText() != draft_, "pending access or draft leaked to another thread");
+            select("primary");
+            phase_ = ResumeBack;
+            break;
         case RestoringAccess:
-            if (!root_.exists("resume-access-pending") || tree->currentItem() != row("primary") ||
-                input->toPlainText() != draft_) return;
+        case ResumeBack:
+            if (!root_.exists(phase_ == RestoringAccess ? "resume-waiting" : "resume-access-pending") ||
+                tree->currentItem() != row("primary") || input->toPlainText() != draft_) return;
             check(tree->isEnabled() && !permission->isEnabled() && permission->currentIndex() < 0 &&
                   permission->placeholderText().contains(QStringLiteral("核对")) && !send->isEnabled(),
                   "thread/resume showed a default or unconfirmed permission");
+            check(!mcp->toolTip().contains("rea_inspect"), "pending resume showed a stale tool list");
+            if (phase_ == RestoringAccess) {
+                select("other");
+                phase_ = ResumeAway;
+                break;
+            }
             releaseReply("resume-access");
             phase_ = AccessRestored;
             break;
         case AccessRestored:
-            if (!permission->isEnabled() || !guide->text().contains(QStringLiteral("已就绪"))) return;
+            if (!permission->isEnabled() || !mcp->text().contains(QStringLiteral("已就绪"))) return;
             check(plan->isChecked() && permission->currentData() == "danger-full-access" && send->isEnabled() &&
                   tree->currentItem() == row("primary") && input->toPlainText() == draft_,
                   "native full access lost after reconnect");
+            check(mcp->toolTip().contains("rea_inspect"), "reconnected thread did not reload the native MCP catalog");
             permission->setCurrentIndex(permission->findData("workspace-write"));
             phase_ = RevokeAccess;
             break;

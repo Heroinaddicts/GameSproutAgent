@@ -1,11 +1,9 @@
 #include "CodexAdapterModule.h"
 #include "IProjectModule.h"
-#include "IToolRunModule.h"
+#include "NativeMcp.h"
 #include "NativeRpcData.h"
 #include "../Shared/NativePermissions.h"
 #include "../Shared/NativeProvider.h"
-#include "../Shared/ReaGuidance.h"
-#include "../Shared/ReaRuntime.h"
 #include "../../Launcher/AgentSkills.h"
 #include "CodexExecutable.h"
 
@@ -65,39 +63,17 @@ bool assignedRoot(const IProjectModule& projects, const QString& project, const 
     return false;
 }
 
-QJsonObject mcpSnapshot(const QString& thread, const QString& status, const QJsonArray& tools = {}) {
+QJsonObject mcpSnapshot(const QString& thread, const QString& status, const QJsonArray& tools = {},
+                        const QJsonArray& servers = {}) {
     QString message;
-    if (status == "unknown") message = QStringLiteral("尚未核对当前会话的 REA 资料服务。");
-    else if (status == "unregistered") message = QStringLiteral("当前会话未注册 REA 资料服务。");
+    if (status == "unknown") message = QStringLiteral("尚未核对当前会话的 REA 工具。");
+    else if (status == "unregistered") message = QStringLiteral("当前会话未注册 REA 服务，请检查配套运行包。");
     else if (status == "disconnected") message = QStringLiteral("Codex 连接已断开。");
-    else if (status == "starting") message = QStringLiteral("正在核对 REA 资料工具。");
-    else if (status == "cancelled") message = QStringLiteral("REA 资料服务启动已取消。");
-    else if (status == "failed") message = QStringLiteral("无法确认完整的 REA 资料工具清单，请检查配套运行包。");
-    else if (status == "ready") message = QStringLiteral("REA 资料服务已就绪。");
-    return {{"threadId",thread},{"status",status},{"tools",tools},{"message",message}};
-}
-
-QJsonObject reaGuidanceServer(const QString& node, const QString& directory) {
-    const auto& guidanceTools = ReaGuidance::tools();
-    if (guidanceTools.isEmpty() || node.isEmpty() || directory.isEmpty()) return {};
-
-    // Give the documentation server a read-only view of its own package.
-    // REA probes user settings at startup. Use an absent path inside that
-    // view so it cannot discover the client's settings or a project's files.
-    const QDir package(directory);
-    const QFileInfo home(package.filePath(".agentapp-no-config"));
-    if (home.exists() || ProjectFileAccess::isLink(home)) return {};
-    QJsonObject env{{"PATH",QDir::toNativeSeparators(QFileInfo(node).absolutePath())}};
-    for (const auto* key : {"HOME","USERPROFILE","LOCALAPPDATA","APPDATA","XDG_CONFIG_HOME",
-                            "XDG_CACHE_HOME","TEMP","TMP","TMPDIR"})
-        env.insert(key,QDir::toNativeSeparators(home.filePath()));
-    const auto cwd = QDir::toNativeSeparators(directory);
-    const QJsonArray args{"--permission",QStringLiteral("--allow-fs-read=") + cwd,
-                          "--no-addons","--no-global-search-paths","--disallow-code-generation-from-strings",
-                          "--max-old-space-size=192",QDir::toNativeSeparators(package.filePath(ReaRuntime::Pins::Script)),"mcp"};
-    // Codex enforces enabled_tools on both model and direct MCP calls.
-    return {{"command",QDir::toNativeSeparators(node)},{"args",args},{"cwd",cwd},
-            {"env",env},{"env_vars",QJsonArray{}},{"enabled",true},{"required",false},{"enabled_tools",guidanceTools}};
+    else if (status == "starting") message = QStringLiteral("正在核对 REA 工具。");
+    else if (status == "cancelled") message = QStringLiteral("REA 服务启动已取消。");
+    else if (status == "failed") message = QStringLiteral("无法确认 REA 服务，请检查配套运行包，在其他任务结束后重新连接 Codex。");
+    else if (status == "ready") message = QStringLiteral("REA 分析和指南工具已就绪。");
+    return {{"threadId",thread},{"status",status},{"tools",tools},{"message",message},{"servers",servers}};
 }
 
 } // namespace
@@ -122,6 +98,25 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi*) {
         });
     Reconnect();
     return true;
+}
+
+void CodexAdapterModule::Update(AgentApp::AgentModuleApi*) {
+    if (!ready_) return;
+    // A lost service invalidates its grants, not the Codex connection. Do
+    // not interrupt other projects or replay work to manufacture a new peer.
+    QStringList changed;
+    for (auto it = bindings_.cbegin(); it != bindings_.cend(); ++it) {
+        if (!it->subscribed() || !it->registration || it->project.isEmpty()) continue;
+        const auto peer = it->servers.constFind("rea");
+        if (peer == it->servers.cend()) continue;
+        const bool suspended = !it->registration->active();
+        if (peer->suspended != suspended ||
+            (suspended && projects_->ProjectsReady() && peer->status == "unknown"))
+            changed.append(it.key());
+    }
+    // A temporarily unavailable project catalog suspends the grant. Only
+    // a live grant after revalidation may cause fresh native discovery.
+    for (const auto& thread : changed) McpStartup(thread,"rea");
 }
 
 void CodexAdapterModule::Reconnect() {
@@ -161,7 +156,7 @@ void CodexAdapterModule::Reconnect() {
 
     // The packaged CLI starts a Git/HTTP marketplace sync whenever plugins
     // are enabled. Its app-server subcommand has no sync-only opt-out.
-    QStringList args{"-c","features.multi_agent_v2.enabled=true","-c","features.multi_agent_v2_dynamic_tools=true",
+    QStringList args{"-c","features.multi_agent_v2.enabled=true","-c","features.mcp_2026_07_28=true",
                      "-c","agents.enabled=true","-c","features.agent_message_board=true",
                      "-c","features.plugins=false","-c","check_for_update_on_startup=false",
                      "-c","analytics.enabled=false"};
@@ -224,9 +219,8 @@ void CodexAdapterModule::Disconnected(QString reason) {
     handshakeId_ = 0;
     ready_ = false;
     error_ = reason;
+    removedProjects_.clear();
     bindings_.clear();
-    for (const auto& request : std::as_const(incoming_))
-        if (request.cancelled) request.cancelled->store(true);
     incoming_.clear();
     auto resolving = std::exchange(resolving_,{});
     auto replies = std::exchange(pending_,{});
@@ -268,52 +262,74 @@ QJsonObject CodexAdapterModule::McpStatus(const QString& thread) const {
     return it->mcpStatus;
 }
 
-void CodexAdapterModule::PublishMcp(const QString& thread, const QString& status, const QJsonArray& tools) {
+void CodexAdapterModule::PublishMcp(const QString& thread) {
     auto it = bindings_.find(thread);
-    if (it == bindings_.end()) return;
-    const auto next = mcpSnapshot(thread,status,tools);
+    if (it == bindings_.end() || !it->subscribed() || it->project.isEmpty()) return;
+    QJsonArray rows;
+    for (auto peer = it->servers.cbegin(); peer != it->servers.cend(); ++peer)
+        rows.append(QJsonObject{{"name",peer.key()},{"status",peer->status},{"tools",peer->tools}});
+    const auto rea = it->servers.value("rea");
+    const auto next = mcpSnapshot(thread,rea.status.isEmpty() ? QStringLiteral("unregistered") : rea.status,
+                                  rea.tools,rows);
     if (it->mcpStatus == next) return;
     it->mcpStatus = next;
     if (projects_->ProjectsReady() && it->project == projects_->ActiveProjectId()) Notify("client/mcpStatus",next);
 }
 
-void CodexAdapterModule::McpStartup(const QString& thread, const QString& status) {
+void CodexAdapterModule::McpStartup(const QString& thread, const QString& name, const QString& status) {
     auto it = bindings_.find(thread);
     if (it == bindings_.end() || !it->subscribed() || it->project.isEmpty()) return;
-    it->mcpQuery.reset();
-    if (!it->pendingSandbox.isEmpty()) return PublishMcp(thread,"unknown",{});
-    if (!it->reaConfigured) return PublishMcp(thread,"unregistered",{});
-    if (status == "failed" || status == "cancelled" || status == "starting")
-        return PublishMcp(thread,status,{});
-
-    // Startup may have completed before thread/start returned. On binding,
-    // or when Codex reports ready, read this thread's actual registration.
-    const auto query = std::make_shared<McpQuery>();
-    it->mcpQuery = query;
-    PublishMcp(thread,"starting",{});
-    McpPage(thread,query,{});
+    if (!name.isEmpty() && !it->servers.contains(name)) return;
+    QList<std::shared_ptr<McpQuery>> queries;
+    for (auto peer = it->servers.begin(); peer != it->servers.end(); ++peer) {
+        if (!name.isEmpty() && name != peer.key()) continue;
+        peer->query.reset();
+        peer->tools = {};
+        peer->suspended = peer.key() == "rea" && (!it->registration || !it->registration->active());
+        if (peer->suspended) {
+            peer->status = projects_->ProjectsReady() ? "failed" : "unknown";
+        } else if (!it->pendingSandbox.isEmpty()) {
+            peer->status = "unknown";
+        } else if (status == "failed" || status == "cancelled" || status == "starting") {
+            peer->status = status;
+        } else {
+            // A startup event can precede the thread reply. Query each exact
+            // registration on bind, then refresh only the one that changed.
+            peer->status = "starting";
+            peer->query = std::make_shared<McpQuery>();
+            peer->query->name = peer.key();
+            queries.append(peer->query);
+        }
+    }
+    PublishMcp(thread);
+    for (const auto& query : queries) McpPage(thread,query,{});
 }
 
 void CodexAdapterModule::McpPage(const QString& thread, const std::shared_ptr<McpQuery>& query,
                                  const QString& cursor) {
-    if (!ready_ || bindings_.value(thread).mcpQuery != query) return;
-    QJsonObject params{{"threadId",thread},{"serverName","rea"},{"detail","toolsAndAuthOnly"}};
+    if (!ready_ || bindings_.value(thread).servers.value(query->name).query != query) return;
+    QJsonObject params{{"threadId",thread},{"serverName",query->name},{"detail","toolsAndAuthOnly"}};
     if (!cursor.isEmpty()) params.insert("cursor",cursor);
     Send("mcpServerStatus/list",std::move(params),[this,thread,query](QJsonObject result,QString error) {
-        // A newer lifecycle notification, rebind or disconnect owns the thread.
         auto it = bindings_.find(thread);
-        if (!ready_ || it == bindings_.end() || it->mcpQuery != query) return;
+        if (!ready_ || it == bindings_.end() || !it->subscribed()) return;
+        auto peer = it->servers.find(query->name);
+        if (peer == it->servers.end() || peer->query != query) return;
         const auto finish = [&](const QString& state, const QJsonArray& tools = {}) {
-            it->mcpQuery.reset();
-            PublishMcp(thread,state,tools);
+            peer->query.reset();
+            peer->status = state;
+            peer->tools = tools;
+            PublishMcp(thread);
         };
+        if (query->name == "rea" && (!it->registration || !it->registration->active()))
+            return McpStartup(thread,query->name);
         if (!error.isEmpty() || !result.value("data").isArray()) return finish("failed");
         for (const auto& value : result.value("data").toArray()) {
             const auto row = value.toObject();
             const auto environment = row.value("environmentId");
             if (row["name"].toString().isEmpty() || (!environment.isNull() && !environment.isString()))
                 return finish("failed");
-            if (row["name"] != "rea" || !environment.isNull()) continue;
+            if (row["name"] != query->name || !environment.isNull()) continue;
             if (!query->server.isEmpty()) return finish("failed");
             query->server = row;
         }
@@ -333,21 +349,21 @@ void CodexAdapterModule::McpPage(const QString& thread, const std::shared_ptr<Mc
         if (runtime != "connected" || !row["toolsError"].isNull() || !row["tools"].isObject())
             return finish("failed");
         const auto actual = row["tools"].toObject();
-        const auto& guidanceTools = ReaGuidance::tools();
         QJsonArray names;
-        for (const auto& name : guidanceTools)
+        for (const auto& name : peer->expected)
             if (actual.value(name.toString()).toObject().value("name") == name) names.append(name);
-        finish(names == guidanceTools && actual.size() == names.size() ? "ready" : "failed",names);
+        finish(names == peer->expected && actual.size() == names.size() ? "ready" : "failed",names);
     });
 }
 
-void CodexAdapterModule::Send(const QString& method, QJsonObject params, Reply reply) {
+void CodexAdapterModule::Send(const QString& method, QJsonObject params, Reply reply,
+                              std::shared_ptr<McpRegistration> registration) {
     const auto id = ++nextId_;
     if (method == "thread/settings/update") {
         auto live = bindings_.find(params.value("threadId").toString());
         if (live != bindings_.end()) live->controlId = id;
     }
-    pending_.insert(id,ClientRequest{method,std::move(reply)});
+    pending_.insert(id,ClientRequest{method,std::move(reply),std::move(registration)});
     transport_->Write({{"id",id},{"method",method},{"params",std::move(params)}});
 }
 
@@ -417,24 +433,70 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
     const auto reject = [&reply](const QString& reason) { if (reply) reply({},reason); };
     if (!ready_) return reject(error_.isEmpty() ? QStringLiteral("Codex 尚未连接。") : error_);
     const auto threadId = params.value("threadId").toString();
+    if (method == "project/delete") {
+        const auto project = params.value("projectId").toString();
+        return Send(method,std::move(params),[this,project,reply=std::move(reply)](QJsonObject result,QString error) {
+            if (error.isEmpty()) RemoveProject(project);
+            if (reply) reply(std::move(result),std::move(error));
+        });
+    }
     if (params.contains("approvalsReviewer") && params.value("approvalsReviewer") != "user")
         return reject(QStringLiteral("客户端不能主动指定自动审核。"));
-    if (method == "thread/resume" && !threadId.isEmpty() && params.size() == 2 &&
-        params.value("excludeTurns") == QJsonValue(true))
-        return CheckSettings(threadId,std::move(reply));
+    const bool recheck = method == "thread/resume" && !threadId.isEmpty() && params.size() == 2 &&
+                         params.value("excludeTurns") == QJsonValue(true);
     const bool opening = method == "thread/start" || method == "thread/resume" || method == "thread/fork";
+    const auto protectedConfig = QStringLiteral("会话的工具服务只能由宿主配置。");
+    if (opening) {
+        if (params.contains("dynamicTools")) return reject(protectedConfig);
+        // The model settings client may supply model preferences, but no
+        // service, plugin, profile or executable override.
+        const auto config = params.value("config").toObject();
+        for (auto it = config.begin(); it != config.end(); ++it)
+            if (!it.key().startsWith("model_") || it.key().contains('.')) return reject(protectedConfig);
+    }
+    if (method == "config/batchWrite" || method == "config/value/write") {
+        const auto edits = method == "config/batchWrite" ? params.value("edits").toArray() : QJsonArray{params};
+        for (const auto& edit : edits) {
+            const auto path = edit.toObject().value("keyPath").toString();
+            if (path != "hooks.state" && !path.startsWith("model_providers.agentapp_"))
+                return reject(protectedConfig);
+        }
+    }
     if (!opening && !params.contains("permissions"))
         return Dispatch(method,std::move(params),std::move(reply));
     QByteArray modelStamp;
-    if (opening) {
+    if (opening && !recheck) {
         AgentModelProfile selected;
         QString error;
         if (!NativeProvider::Resolve(*models_,params.value("_profileId").toString(),selected,error))
             return reject(error);
         modelStamp = NativeProvider::modelStamp(selected);
-        if (!params.contains("permissions"))
-            return PrepareThread(method,std::move(params),std::move(reply),modelStamp);
     }
+    if (method == "thread/resume" && !threadId.isEmpty()) {
+        // The kernel keeps the first loaded runtime's stdio configuration.
+        // One outstanding resume owns its grant, including while resolving
+        // the package or the named permission catalog. Never queue a retry.
+        auto existing = resuming_.find(threadId);
+        if (existing != resuming_.end()) {
+            if (existing->retired || existing->params != params || existing->stamp != modelStamp)
+                return reject(QStringLiteral("正在核对该线程的其他恢复请求，请稍后重新打开。"));
+            existing->replies.append(std::move(reply));
+            return;
+        }
+        resuming_.insert(threadId,Resume{params,modelStamp,{std::move(reply)}});
+        reply = [this,threadId](QJsonObject result,QString error) {
+            const auto pending = resuming_.take(threadId);
+            if (pending.retired && error.isEmpty()) {
+                result = {};
+                error = QStringLiteral("恢复期间会话绑定已失效，请重新打开。");
+            }
+            for (const auto& done : pending.replies)
+                if (done) done(result,error);
+        };
+        if (recheck) return CheckSettings(threadId,std::move(reply));
+    }
+    if (opening && !params.contains("permissions"))
+        return PrepareThread(method,std::move(params),std::move(reply),modelStamp);
 
     // Named profiles belong to the effective project catalog. Check a fresh
     // list for this operation, including every page, never a UI-supplied flag.
@@ -489,24 +551,38 @@ void CodexAdapterModule::PrepareThread(const QString& method, QJsonObject params
         return Dispatch(method,std::move(params),std::move(reply));
     const auto project = params.value("_projectId").toString();
     const auto cwd = params.value("cwd").toString();
-    if (project.isEmpty() || project != projects_->ActiveProjectId() || !assignedRoot(*projects_,project,cwd)) {
+    if (project.isEmpty() || removedProjects_.contains(project) ||
+        project != projects_->ActiveProjectId() || !assignedRoot(*projects_,project,cwd)) {
         if (reply) reply({},QStringLiteral("项目或工作目录已变化，请重新打开会话。"));
         return;
     }
-    // The tool module verifies the runtime off the GUI thread. Only retain
-    // a stamp here; inject credentials after project and model revalidation.
+    // A warm resume ignores configuration overrides. Keep its original
+    // grant until thread/closed, including across a temporary unsubscribe.
+    const auto prior = bindings_.constFind(params.value("threadId").toString());
+    if (method == "thread/resume" && prior != bindings_.cend() && prior->project == project &&
+        !prior->child && prior->registration && sameDirectory(cwd,prior->cwd))
+        return Dispatch(method,std::move(params),std::move(reply),stamp,prior->registration);
+
+    // The tool module verifies the runtime off the GUI thread. Grant scopes
+    // are independent for new roots, including forks. Late grants expire
+    // without launching a peer or replaying a request after reconnect.
     const auto id = ++nextId_;
     resolving_.insert(id,std::move(reply));
-    tools_->ResolveReaRuntime(cwd,[this,guard=QPointer<CodexTransport>(transport_.get()),id,stamp,method,params=std::move(params)]
-                                 (QString node,QString package) mutable {
-        if (!guard || !resolving_.contains(id)) return;
+    tools_->ResolveReaService(project,[this,guard=QPointer<CodexTransport>(transport_.get()),id,stamp,method,cwd,project,
+                                      params=std::move(params)]
+                                     (QString node,QString package,QString pipe,QString grant) mutable {
+        if (!guard) return;
+        auto registration = std::make_shared<McpRegistration>(tools_,project,grant);
+        if (!resolving_.contains(id)) return;
         auto reply = resolving_.take(id);
-        Dispatch(method,std::move(params),std::move(reply),stamp,reaGuidanceServer(node,package));
+        registration->configure(cwd,node,package,pipe);
+        if (!registration->servers.contains("rea")) registration->revoke();
+        Dispatch(method,std::move(params),std::move(reply),stamp,std::move(registration));
     });
 }
 
 void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Reply reply,
-                                  const QByteArray& expectedStamp, const QJsonObject& server) {
+                                  const QByteArray& expectedStamp, std::shared_ptr<McpRegistration> registration) {
     const auto reject = [&reply](const QString& reason) { if (reply) reply({},reason); };
     if (!ready_) return reject(error_.isEmpty() ? QStringLiteral("Codex 尚未连接。") : error_);
     const auto threadId = params.value("threadId").toString();
@@ -516,12 +592,14 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
     if (method == "thread/start" || method == "thread/resume" || method == "thread/fork") {
         const bool resume = method == "thread/resume";
         const bool fork = method == "thread/fork";
-        if (project.isEmpty() || ((resume || fork) && threadId.isEmpty()))
+        if (project.isEmpty() || ((resume || fork) && threadId.isEmpty()) ||
+            (resume && resuming_.value(threadId).retired))
             return reject(QStringLiteral("缺少 Codex 线程所需的项目或线程标识。"));
         const auto cwd = params.value("cwd").toString();
         QString error;
         AgentProject verified;
-        if (projects_->ActiveProjectId() != project || !projects_->CheckProjectRoot(project,verified,error) ||
+        if (removedProjects_.contains(project) || projects_->ActiveProjectId() != project ||
+            !projects_->CheckProjectRoot(project,verified,error) ||
             verified.id != project || !sameDirectory(verified.path,cwd))
             return reject(QStringLiteral("请先核对 Codex 项目与工作目录。"));
         AgentModelProfile selected;
@@ -548,13 +626,11 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
             params.remove("approvalPolicy");
         }
         if (resume || fork) {
-            // The native store owns project assignment and restores the
-            // dynamic tool catalog from the source history in both cases.
+            // The native store owns project assignment in both cases.
             params.remove("projectId");
-            params.remove("dynamicTools");
             const auto prior = bindings_.constFind(threadId);
             if (prior != bindings_.cend()) {
-                if (!prior->project.isEmpty() && prior->project != project)
+                if (prior->child || (!prior->project.isEmpty() && prior->project != project))
                     return reject(QStringLiteral("该线程已绑定到其他项目。"));
                 // Only a native settings notification or CheckSettings can
                 // confirm an accepted change. Never probe using overrides.
@@ -568,17 +644,18 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
                 return reject(QStringLiteral("请先确认来源会话和分支权限。"));
         } else {
             params["projectId"] = project;
-            auto definition = tools_->Definition();
-            definition["type"] = "function";
-            params["dynamicTools"] = QJsonArray{definition};
         }
-        auto config = params.value("config").toObject();
-        for (const auto& key : config.keys())
-            if (key == "mcp_servers" || key.startsWith("mcp_servers."))
-                return reject(QStringLiteral("MCP 服务只能由宿主配置。"));
-        binding.reaConfigured = !server.isEmpty();
-        if (binding.reaConfigured) {
-            config.insert("mcp_servers",QJsonObject{{"rea",server}});
+        binding.registration = std::move(registration);
+        if (binding.registration && !binding.registration->servers.isEmpty()) {
+            auto servers = binding.registration->servers;
+            for (auto it = servers.begin(); it != servers.end(); ++it)
+                binding.servers[it.key()].expected = it.value().toObject().value("enabled_tools").toArray();
+            if (!binding.registration->active()) servers.remove("rea");
+            auto config = params.value("config").toObject();
+            if (!servers.isEmpty()) config.insert("mcp_servers",servers);
+            // A zero shared grace waits for each optional peer's bounded
+            // startup, so the first catalog sees it without requiring it.
+            config.insert("mcp_optional_startup_grace_ms",0);
             params.insert("config",config);
         }
         Send(method,std::move(params),[this,binding,cwd,threadId,resume,fork,reply=std::move(reply)]
@@ -588,8 +665,9 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
                 const auto native = result.value("thread").toObject();
                 const auto id = native.value("id").toString();
                 const auto active = bindings_.value(id);
-                if (id.isEmpty() || projects_->ActiveProjectId() != binding.project ||
-                    (resume && id != threadId) || (!resume && bindings_.contains(id)) ||
+                if (id.isEmpty() || removedProjects_.contains(binding.project) ||
+                    (resume && (id != threadId || resuming_.value(threadId).retired)) ||
+                    (!resume && bindings_.contains(id)) ||
                     (fork && (id == threadId || native["forkedFromId"] != threadId ||
                               native["ephemeral"].toBool() || !native["attachedToThreadId"].toString().isEmpty())) ||
                     native["projectId"] != binding.project || !native["parentThreadId"].toString().isEmpty() ||
@@ -616,13 +694,16 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
                 }
                 if (error.isEmpty()) {
                     bindings_.insert(id,binding);
-                    McpStartup(id,{});
+                    McpStartup(id);
+                    if (projects_->ActiveProjectId() != binding.project)
+                        error = QStringLiteral("已切换项目，请在原项目打开会话。");
                 }
             }
-            if (resume && !error.isEmpty()) Unassign(threadId);
+            // A rejected resume does not unload or detach a running tree.
+            // Its existing registration remains owned by the original root.
             if (!error.isEmpty()) result = {};
             if (reply) reply(std::move(result),std::move(error));
-        });
+        },binding.registration);
         return;
     }
     if (method == "thread/unsubscribe") {
@@ -633,27 +714,32 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
         const auto token = ++nextId_;
         live->subscription = Binding::Subscription::Releasing;
         live->controlId = token;
-        live->mcpQuery.reset();
+        for (auto& server : live->servers) server.query.reset();
         // Unsubscribe releases the listener, not necessarily the running
         // thread. Retain its identity until a verified reattach or close.
         return Send(method,std::move(params),[this,threadId,token,reply=std::move(reply)](QJsonObject result,QString error) {
             auto current = bindings_.find(threadId);
             if (current != bindings_.end() && current->controlId == token) {
                 if (error.isEmpty() && result.value("status") == "notLoaded") Forget(threadId);
-                else if (error.isEmpty() && result.value("status") == "unsubscribed")
-                    current->subscription = Binding::Subscription::Released;
-                else Unassign(threadId);
+                else current->subscription = Binding::Subscription::Released;
             }
             if (reply) reply(std::move(result),std::move(error));
         });
     }
-    if ((method == "mcpServer/tool/call" || method == "mcpServer/resource/read") && params.value("server") == "rea") {
+    if (method == "mcpServer/tool/call" || method == "mcpServer/resource/read") {
         const auto binding = bindings_.constFind(threadId);
+        const auto server = params.value("server").toString();
         if (binding == bindings_.cend() || !binding->subscribed() || binding->child ||
-            !binding->reaConfigured || binding->project.isEmpty() ||
-            !binding->pendingSandbox.isEmpty() || !projects_->ProjectsReady() ||
-            binding->project != projects_->ActiveProjectId())
-            return reject(QStringLiteral("当前会话的 REA 资料查询不可用，请核对配套运行包和项目。"));
+            !binding->servers.contains(server) || binding->project.isEmpty() || binding->changing ||
+            (server == "rea" && (!binding->registration || !binding->registration->active())) ||
+            binding->permission.isEmpty() || !binding->pendingSandbox.isEmpty() ||
+            binding->project != projects_->ActiveProjectId() || !assignedRoot(*projects_,binding->project,binding->cwd) ||
+            (params.contains("environmentId") && !params.value("environmentId").isNull()) ||
+            params.contains("_meta") || params.contains("target") || params.contains("connectorId"))
+            return reject(QStringLiteral("当前会话的 MCP 服务不可用，请核对运行包和项目授权。"));
+        // Codex enforces the registered enabled_tools list for direct calls
+        // too. It stamps the actual thread ID, never caller-supplied metadata.
+        return Send(method,std::move(params),std::move(reply));
     }
     if (method == "thread/messageBoard/read" || method == "hooks/list") {
         const auto selected = projects_->ActiveProjectId();
@@ -782,17 +868,12 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
             });
         }
     }
-    if (method == "turn/interrupt") {
-        for (const auto& request : std::as_const(incoming_))
-            if (request.cancelled && request.thread == threadId && request.turn == params.value("turnId").toString())
-                request.cancelled->store(true);
-    }
     Send(method,std::move(params),std::move(reply));
 }
 
 void CodexAdapterModule::Respond(QJsonValue requestId, QJsonObject result, QString error) {
     const auto pending = incoming_.find(requestId);
-    if (!ready_ || pending == incoming_.end() || pending->cancelled) return;
+    if (!ready_ || pending == incoming_.end()) return;
     incoming_.erase(pending);
     QJsonObject message{{"id",requestId}};
     if (error.isEmpty()) message.insert("result",result);
@@ -802,30 +883,44 @@ void CodexAdapterModule::Respond(QJsonValue requestId, QJsonObject result, QStri
 
 void CodexAdapterModule::Forget(const QString& thread, const QString& turn) {
     if (thread.isEmpty()) return;
-    if (turn.isEmpty()) bindings_.remove(thread);
+    if (turn.isEmpty()) {
+        if (auto entry = resuming_.find(thread); entry != resuming_.end()) entry->retired = true;
+        bindings_.remove(thread);
+    }
     for (auto it = incoming_.begin(); it != incoming_.end();) {
         if (it->thread != thread || (!turn.isEmpty() && it->turn != turn)) {
             ++it;
             continue;
         }
-        if (it->cancelled) it->cancelled->store(true);
         it = incoming_.erase(it);
     }
 }
 
+void CodexAdapterModule::RemoveProject(const QString& project) {
+    if (project.isEmpty() || removedProjects_.contains(project)) return;
+    // Either the native deletion notification or the delete reply can
+    // arrive first. Do not wait for the asynchronous project list refresh.
+    removedProjects_.insert(project);
+    for (const auto& pending : std::as_const(pending_))
+        if (pending.registration && pending.registration->projectId == project) pending.registration->revoke();
+    for (const auto& thread : bindings_.keys())
+        if (bindings_.value(thread).project == project) Unassign(thread);
+}
+
 void CodexAdapterModule::Unassign(const QString& thread) {
+    if (auto entry = resuming_.find(thread); entry != resuming_.end()) entry->retired = true;
     auto binding = bindings_.find(thread);
     if (binding == bindings_.end()) return;
     // Removing a project does not unload the thread. Keep the service stamp
-    // until thread/closed, but revoke input and local inspection immediately.
+    // until thread/closed, but revoke input and MCP access immediately.
     binding->project.clear();
     binding->controlId = 0;
     binding->subscription = Binding::Subscription::Released;
     binding->changing.reset();
-    binding->mcpQuery.reset();
+    binding->servers.clear();
     binding->mcpStatus = {};
-    for (const auto& request : std::as_const(incoming_))
-        if (request.thread == thread && request.cancelled) request.cancelled->store(true);
+    if (auto registration = std::exchange(binding->registration,{}); registration && !binding->child)
+        registration->revoke();
 }
 
 void CodexAdapterModule::Receive(const QJsonObject& message) {
@@ -847,8 +942,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
     const auto thread = params.value("threadId").toString();
     if (!id.isUndefined()) {
         if ((!id.isString() && !id.isDouble()) || incoming_.contains(id)) return;
-        incoming_.insert(id,ServerRequest{thread,params.value("turnId").toString(),{}});
-        if (method == "item/tool/call") return Inspect(id,params);
+        incoming_.insert(id,ServerRequest{thread,params.value("turnId").toString()});
+        if (method == "item/tool/call")
+            return Respond(id,{},QStringLiteral("客户端不执行动态工具，请使用已注册的 MCP 服务。"));
         if (listeners_.isEmpty()) return Respond(id,{},QStringLiteral("当前没有可处理该请求的客户端。"));
     } else if (method == "modelProvider/authRecoveryStarted" || method == "modelProvider/authRecoveryCompleted" ||
                method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed" ||
@@ -862,16 +958,14 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         // Consume this event locally. The native error and endpoint metadata
         // are not UI text, and scoped servers cannot stand in for our own.
         const auto status = params.value("status").toString();
-        if (params.value("name") == "rea" && params.value("environmentId").isNull() &&
+        const auto name = params.value("name").toString();
+        if (!name.isEmpty() && params.value("environmentId").isNull() &&
             (status == "ready" || status == "starting" || status == "cancelled" || status == "failed"))
-            McpStartup(thread,status);
+            McpStartup(thread,name,status);
         return;
     } else if (method == "serverRequest/resolved") {
         const auto pending = incoming_.find(params.value("requestId"));
-        if (pending != incoming_.end() && pending->thread == thread) {
-            if (pending->cancelled) pending->cancelled->store(true);
-            incoming_.erase(pending);
-        }
+        if (pending != incoming_.end() && pending->thread == thread) incoming_.erase(pending);
     } else if (method == "turn/completed") {
         const auto turn = params.value("turn").toObject().value("id").toString();
         if (!turn.isEmpty()) Forget(thread,turn);
@@ -894,11 +988,11 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
             }
         }
     } else if (method == "project/changed" && params.value("changeType") == "deleted") {
-        const auto removed = params.value("projectId").toString();
-        for (const auto& key : bindings_.keys())
-            if (bindings_.value(key).project == removed) Unassign(key);
+        RemoveProject(params.value("projectId").toString());
     } else if (method == "thread/project/updated") {
-        if (bindings_.value(thread).project != params.value("projectId").toString()) Unassign(thread);
+        auto expected = bindings_.value(thread).project;
+        if (expected.isEmpty()) expected = resuming_.value(thread).params.value("_projectId").toString();
+        if (expected != params.value("projectId").toString()) Unassign(thread);
     } else if (method == "thread/archived") {
         Unassign(thread);
     } else if (method == "thread/closed" || method == "thread/deleted") {
@@ -919,38 +1013,15 @@ void CodexAdapterModule::BindChild(const QString& parent, const QString& child) 
     if (child.isEmpty() || !bindings_.value(child).project.isEmpty()) return;
     const auto source = bindings_.constFind(parent);
     if (source == bindings_.cend() || !source->subscribed() || source->project.isEmpty() || !source->pendingSandbox.isEmpty()) return;
-    // The parent identifies the project and whether REA was configured.
-    // Native children have their own inventory, never the parent's call rights.
+    // Native children use their own live catalog. The parent's expected
+    // names scope discovery, never a client permission to call the child.
     Binding binding;
     binding.project = source->project;
+    binding.cwd = source->cwd;
     binding.child = true;
-    binding.reaConfigured = source->reaConfigured;
+    binding.registration = source->registration;
+    for (auto it = source->servers.cbegin(); it != source->servers.cend(); ++it)
+        binding.servers[it.key()].expected = it->expected;
     bindings_.insert(child,std::move(binding));
-    McpStartup(child,{});
-}
-
-void CodexAdapterModule::Inspect(const QJsonValue& id, const QJsonObject& params) {
-    auto& request = incoming_[id];
-    const auto binding = bindings_.value(request.thread);
-    auto cancelled = std::make_shared<std::atomic_bool>(false);
-    request.cancelled = cancelled;
-    auto done = [this,guard=QPointer<CodexTransport>(transport_.get()),id,cancelled](QJsonObject result) {
-        if (!guard || !ready_) return;
-        const auto pending = incoming_.find(id);
-        if (pending == incoming_.end() || pending->cancelled != cancelled) return;
-        incoming_.erase(pending);
-        if (cancelled->load()) result = IToolRunModule::NativeError(QStringLiteral("本地检查已取消。"));
-        transport_->Write({{"id",id},{"result",std::move(result)}});
-    };
-    const auto tool = params.value("tool").toString();
-    if (!binding.subscribed() || binding.project.isEmpty() || !binding.pendingSandbox.isEmpty() ||
-        request.turn.isEmpty() || params.value("callId").toString().isEmpty() ||
-        tool.isEmpty() || tools_->Definition().value("name") != tool ||
-        (params.contains("namespace") && !params.value("namespace").isNull()) ||
-        !params.value("arguments").isObject()) {
-        done(IToolRunModule::NativeError(QStringLiteral("检查工具、参数或所属项目无效，未执行。")));
-        return;
-    }
-    tools_->InspectNative(binding.project,params.value("arguments").toObject(),std::move(cancelled),std::move(done),
-                          QStringLiteral("codex:")+request.thread);
+    McpStartup(child);
 }

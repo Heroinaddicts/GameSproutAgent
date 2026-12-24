@@ -1,9 +1,9 @@
 #pragma once
 
-#include "../Shared/ProjectFileAccess.h"
+#include "../../../Modules/Shared/ProjectFileAccess.h"
 #include <QTemporaryDir>
 #include <QProcessEnvironment>
-#include "../Shared/ManagedProcess.h"
+#include "../../../Modules/Shared/ManagedProcess.h"
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QProcess>

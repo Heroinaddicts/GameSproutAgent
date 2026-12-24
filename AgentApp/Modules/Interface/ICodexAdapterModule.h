@@ -42,8 +42,10 @@ public:
     virtual void Reconnect() = 0;
     virtual bool Ready() const = 0;
     virtual QString LastError() const = 0;
-    // Unverified threads report unknown. client/mcpStatus publishes the same safe
-    // {threadId,status,tools,message} snapshot on the application thread.
+    // Unverified threads report unknown. client/mcpStatus publishes this same
+    // snapshot. servers contains {name,status,tools} for each managed native
+    // registration. Top-level status, tools and message describe REA. Never
+    // expose launch parameters, credentials, server output or peer diagnostics.
     virtual QJsonObject McpStatus(const QString& threadId) const = 0;
 
     // Project permission catalogs and terminal lists have opaque cursors and

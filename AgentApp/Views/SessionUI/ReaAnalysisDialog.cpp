@@ -111,10 +111,17 @@ void ReaAnalysisDialog::updateFileInputs(const QString& id) {
     if (pair) (path_->text().isEmpty() ? baseTarget_ : otherTarget_)->setChecked(true);
 }
 
-void ReaAnalysisDialog::setGuideStatus(const QString& status, const QString& detail) {
-    guideStatus_->setText(status);
-    guideStatus_->setToolTip(detail);
-    guideStatus_->setAccessibleDescription(detail);
+void ReaAnalysisDialog::setDraftEnabled(bool enabled) {
+    if (insert_->isEnabled() == enabled && !insert_->toolTip().isEmpty()) return;
+    insert_->setEnabled(enabled);
+    insert_->setToolTip(enabled ? QStringLiteral("追加到当前会话的草稿，不会自动发送。")
+                                : QStringLiteral("请先选择可输入的会话。本地分析无需会话。"));
+}
+
+void ReaAnalysisDialog::setMcpStatus(const QString& status, const QString& detail) {
+    mcpStatus_->setText(status);
+    mcpStatus_->setToolTip(detail.toHtmlEscaped());
+    mcpStatus_->setAccessibleDescription(detail);
 }
 
 ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* preview, QWidget* parent)
@@ -130,7 +137,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     title->setObjectName("agentTitle");
     auto* status = new QLabel(QStringLiteral("本地只读"));
     status->setObjectName("badge");
-    auto* description = new QLabel(QStringLiteral("本地预览独立运行，不执行目标，不调用模型。"));
+    auto* description = new QLabel(QStringLiteral("本地预览无需模型或会话，不运行所选文件。"));
     description->setObjectName("muted");
     description->setWordWrap(true);
     auto* catalog = new QPushButton(QStringLiteral("可用视图"));
@@ -144,10 +151,11 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     header->addWidget(title);
     header->addWidget(status, 0, Qt::AlignVCenter);
     header->addWidget(description, 1);
-    guideStatus_ = new QLabel;
-    guideStatus_->setObjectName("reaGuideStatus");
-    guideStatus_->setTextFormat(Qt::PlainText);
-    header->addWidget(guideStatus_);
+    mcpStatus_ = new QLabel;
+    mcpStatus_->setObjectName("reaGuideStatus");
+    mcpStatus_->setAccessibleName(QStringLiteral("当前会话的 REA MCP 状态"));
+    mcpStatus_->setTextFormat(Qt::PlainText);
+    header->addWidget(mcpStatus_);
     header->addWidget(catalog);
     header->addWidget(inventory);
     layout->addLayout(header);
@@ -390,9 +398,10 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     auto* buttons = new QDialogButtonBox;
     auto* close = buttons->addButton(QStringLiteral("关闭"), QDialogButtonBox::RejectRole);
     close->setObjectName("reaCancelButton");
-    auto* insert = buttons->addButton(QStringLiteral("插入草稿"), QDialogButtonBox::ActionRole);
-    insert->setObjectName("reaInsertButton");
-    insert->setAutoDefault(false);
+    insert_ = buttons->addButton(QStringLiteral("插入草稿"), QDialogButtonBox::ActionRole);
+    insert_->setObjectName("reaInsertButton");
+    insert_->setAutoDefault(false);
+    setDraftEnabled(false);
     cancel_ = buttons->addButton(QStringLiteral("取消分析"), QDialogButtonBox::ActionRole);
     cancel_->setObjectName("reaCancelPreviewButton");
     cancel_->setAutoDefault(false);
@@ -405,7 +414,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
                                            "QPushButton:hover:enabled {background:#12513a;}"));
     layout->addWidget(buttons);
     connect(close, &QPushButton::clicked, this, &QDialog::reject);
-    connect(insert, &QPushButton::clicked, this, &ReaAnalysisDialog::accept);
+    connect(insert_, &QPushButton::clicked, this, &ReaAnalysisDialog::accept);
     connect(inspect_, &QPushButton::clicked, this, &ReaAnalysisDialog::preview);
     connect(cancel_, &QPushButton::clicked, this, [this] {
         resetPreview();
@@ -770,11 +779,11 @@ void ReaAnalysisDialog::loadPage() {
     running_ = std::make_shared<std::atomic_bool>(false);
     inventoryLinks_.clear();
     setBusy(true);
-    result_->setPlainText(args["view"]=="inventory" ? QStringLiteral("正在查询官方目录…") : QStringLiteral("正在本地分析…"));
+    result_->setPlainText(args["view"]=="inventory" ? QStringLiteral("正在查询官方目录…") : QStringLiteral("等待本地 REA 服务返回分析结果…"));
     const QPointer<ReaAnalysisDialog> dialog(this);
     // Token identity also handles A -> B -> A while a worker is still completing.
     preview_->InspectLocal(projectId_, args, running_, [dialog, args, token=running_](bool ok, const QString& body) {
-        if (!dialog || dialog->running_!=token) return;
+        if (!dialog || !dialog->isVisible() || dialog->running_!=token) return;
         dialog->running_.reset();
         dialog->setBusy(false);
         if (token->load()) {
@@ -820,12 +829,12 @@ void ReaAnalysisDialog::loadPage() {
 }
 
 void ReaAnalysisDialog::accept() {
-    if (!isVisible()) return;
+    if (!isVisible() || !insert_->isEnabled()) return;
     const auto args = arguments();
     if (args.isEmpty()) return;
     const auto id = args["view"].toString();
     if (const auto* tool = ReaViews::officialEntry(id)) {
-        const auto request = QStringLiteral("请用 REA 官方工具“%2”（rea_inspect，view=%1）").arg(tool->id,tool->label);
+        const auto request = QStringLiteral("请通过 REA MCP 的 rea_inspect 使用官方视图“%2”（view=%1）").arg(tool->id,tool->label);
         if (id=="inspect_analysis_view") {
             const auto* selected = ReaViews::selection(args["query"].toString());
             request_ = request + QStringLiteral("查看当前项目文件“%1”的%2（query=%3）。仅做只读静态分析，不运行文件。")

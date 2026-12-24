@@ -2,8 +2,12 @@
 #include "FoundationExport.h"
 #include "PluginHost.h"
 #include "StartupTrace.h"
+#include <ReaManifest.h>
 #ifdef AGENTAPP_TEST_HOST
 #include "../Tests/TestHostBootstrap.h"
+#include <McpFixtureManifest.h>
+#include <QJsonArray>
+#include <QJsonObject>
 #endif
 #ifdef AGENTAPP_CODEX_RELEASE
 #include <CodexManifest.h>
@@ -220,6 +224,9 @@ int launch(int argc, char** argv) {
     trace::mark("qapplication", "end");
     // Keep the profile namespace stable even when a launcher lowercases argv[0].
     QCoreApplication::setApplicationName(QStringLiteral("AgentApp"));
+    static_assert(sizeof(AGENTAPP_REA_SERVICE_SHA256) == 65 && sizeof(AGENTAPP_REA_MCP_SHA256) == 65);
+    app.setProperty("agentapp.reaServiceSha256", QByteArrayLiteral(AGENTAPP_REA_SERVICE_SHA256));
+    app.setProperty("agentapp.reaMcpSha256", QByteArrayLiteral(AGENTAPP_REA_MCP_SHA256));
 #ifdef AGENTAPP_CODEX_RELEASE
     static_assert(sizeof(AGENTAPP_CODEX_MANIFEST_SHA256) == 65);
     QCoreApplication::instance()->setProperty("agentapp.codexManifestSha256",
@@ -227,6 +234,12 @@ int launch(int argc, char** argv) {
 #endif
 #ifdef AGENTAPP_TEST_HOST
     if (!testHost.configure()) return EXIT_FAILURE;
+    if (app.arguments().contains(QStringLiteral("--test-mcp-fixture"))) {
+        static_assert(sizeof(AGENTAPP_MCP_FIXTURE_SHA256) == 65);
+        app.setProperty("agentapp.mcpPeers", QJsonArray{QJsonObject{
+            {"name", "fixture"}, {"directory", "AgentMcpFixture"},
+            {"sha256", QStringLiteral(AGENTAPP_MCP_FIXTURE_SHA256)}, {"tools", QJsonArray{"echo"}}}});
+    }
 #endif
     std::filesystem::path root;
     if (!trace::check("plugin_root", [&] { return selectPluginRoot(root); })) return EXIT_FAILURE;
@@ -273,8 +286,8 @@ int main(int argc, char** argv) {
         std::string_view name(argv[i]);
         if (name.starts_with("--")) name.remove_prefix(1);
         name = name.substr(0, name.find('='));
-        if (name == "-smoke-test" || name == "-plugin-dir") {
-            std::fputs("AgentApp: --smoke-test and --plugin-dir require AgentAppTestHost.\n", stderr);
+        if (name == "-smoke-test" || name == "-plugin-dir" || name == "-test-mcp-fixture") {
+            std::fputs("AgentApp: --smoke-test, --plugin-dir and --test-mcp-fixture require AgentAppTestHost.\n", stderr);
 #ifdef AGENTAPP_MAC_BUNDLE
             if (name == "-plugin-dir") std::fputs(bundlePluginError, stderr);
 #endif

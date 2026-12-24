@@ -14,6 +14,8 @@ MODULES = ("CodexAdapterModule", "ProjectModule", "SessionModule", "ToolRunModul
 ENGINEERING_SKILLS = {"dotnet-engineering", "cpp-engineering", "asset-engineering", "web-engineering"}
 GUIDANCE_TOOLS = {"search_guidance", "guided_workflows", "read_guidance_section"}
 
+REA_TOOLS = GUIDANCE_TOOLS | {"rea_inspect"}
+
 
 def _projects(root):
     path = Path(root) / "peer-projects.json"
@@ -75,7 +77,7 @@ def handle_project(root, req, send):
         assert isinstance(params["threadId"], str) and params["threadId"]
         assert params["serverName"] == "rea" and params["detail"] == "toolsAndAuthOnly"
         assert not params.get("cursor")
-        tools = {name: {"name": name} for name in sorted(GUIDANCE_TOOLS)}
+        tools = {name: {"name": name} for name in sorted(REA_TOOLS)}
         server = dict(name="rea", environmentId=None, runtimeStatus="connected", tools=tools, toolsError=None)
         send(id=req["id"], result=dict(data=[server], nextCursor=None))
         return True
@@ -188,7 +190,7 @@ def arguments():
     return args
 
 
-def run(args, root, server=None, *, env=None, timeout=45):
+def run(args, root, server=None, *, env=None, timeout=45, mcp_fixture=False, extra_views=()):
     """Run a single isolated launch. A second call with the same root tests cold startup."""
     root = Path(root).resolve(strict=True)
     agent = args.agent
@@ -211,6 +213,12 @@ def run(args, root, server=None, *, env=None, timeout=45):
                  AGENTAPP_DATA_DIR=str(profile), AGENT_FIXTURE_ROOT=str(root),
                  GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                  HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1")
+    repo = Path(__file__).resolve().parents[2]
+    if os.name == "nt" and repo not in agent.parents:
+        # An isolated copy has no repository ancestors for runtime discovery.
+        # This override is private to TestHost. Explicit missing-runtime and
+        # mutable copy tests keep their own roots.
+        child.setdefault("AGENTAPP_REA_ROOT", str(repo / "runtime/rea"))
     if server is None:
         for key in ("AGENTAPP_CODEX_EXE", "AGENT_PROTOCOL_SCRIPT", "AGENT_PROTOCOL_PYTHON"):
             child.pop(key, None)
@@ -230,7 +238,12 @@ def run(args, root, server=None, *, env=None, timeout=45):
                 source = agent.parent / "Logic" / kind / (name + driver.suffix)
                 shutil.copy2(source, target)
         shutil.copy2(driver, Path(staging) / "Logic" / "View")
-        result = subprocess.run([agent, "--plugin-dir=" + staging], cwd=root, env=child, timeout=timeout,
+        for view in extra_views:
+            shutil.copy2(view.resolve(strict=True), Path(staging) / "Logic" / "View")
+        command = [agent, "--plugin-dir=" + staging]
+        if mcp_fixture:
+            command.append("--test-mcp-fixture")
+        result = subprocess.run(command, cwd=root, env=child, timeout=timeout,
                                 stdin=subprocess.DEVNULL, capture_output=True)
         if result.returncode:
             for stream in (result.stdout, result.stderr):

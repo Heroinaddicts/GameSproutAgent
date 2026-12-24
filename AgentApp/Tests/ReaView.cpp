@@ -22,6 +22,7 @@
 #include <QRegularExpression>
 #include <QTextBrowser>
 #include <QThread>
+#include <QUuid>
 
 namespace {
 class ReaView final : public AgentApp::IAgentView {
@@ -33,7 +34,7 @@ class ReaView final : public AgentApp::IAgentView {
     QFile progress_;
     QByteArray lastStage_;
     QString id_;
-    enum Step { Project, Unknown, Outside, Cancel, NativeCancel, Manual, Open, Send, Await, First, Next, Back, Revisit, Filtered,
+    enum Step { Project, Unknown, Outside, Cancel, WindowCancel, Manual, Open, Send, Await, First, Next, Back, Revisit, Filtered,
                 Verify, WrongDocument, Import, Finished } step_ = Project;
     QPointer<QDialog> dialog_;
     QPointer<QPlainTextEdit> draft_;
@@ -63,7 +64,7 @@ class ReaView final : public AgentApp::IAgentView {
         if (!progress_.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered)) return false;
         stage("launch");
         offline_ = root_.exists("offline");
-        return tools_->Definition()["name"] == "rea_inspect";
+        return sessions_->Snapshot()["threadId"].toString().isEmpty();
     }
 
     void fail(const QString& reason) {
@@ -75,12 +76,13 @@ class ReaView final : public AgentApp::IAgentView {
 
     void preview(Step next, const QString& expected) {
         stage(step_ == Unknown ? "preview.unregistered" : step_ == Outside ? "preview.scope" :
-              step_ == Cancel ? "preview.cancel" : "preview.manual");
+              step_ == Cancel ? "preview.cancel" : step_ == WindowCancel ? "preview.window-cancel" : "preview.manual");
         pending_ = true;
         auto cancelled = std::make_shared<std::atomic_bool>(false);
         const auto project = step_ == Unknown ? QStringLiteral("unregistered") : id_;
         const auto path = step_ == Outside ? QStringLiteral("../q/outside.bin") : QStringLiteral("Service/sample data.bin");
         const auto step = step_;
+        const auto scope = step == WindowCancel ? windowId() : QString{};
         tools_->InspectLocal(project, {{"view","inspect_native_exports"},{"path",path},{"query","ExampleExport"}}, cancelled,
             [this,next,step,expected](bool ok, const QString& text) {
                 if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ || step_ != step)
@@ -88,9 +90,19 @@ class ReaView final : public AgentApp::IAgentView {
                 const auto document = QJsonDocument::fromJson(text.toUtf8());
                 const auto result = document.object();
                 if (ok != expected.isEmpty() || result.value("ok") != ok ||
-                    (!ok && result.value("code") != expected) ||
+                    (!ok && (result.value("code") != expected || result.value("message").toString().isEmpty())) ||
                     (ok && result.value("items").toArray() != QJsonArray{QStringLiteral("导出 ExampleExport")}))
-                    return fail(text.left(300));
+                {
+                    // Only emit known public categories, never the body or diagnostic text.
+                    const auto code = result.value("code").toString();
+                    const auto category = (code == "REA_UNAVAILABLE" || code == "INVALID_WORKSPACE" ||
+                                           code == "CANCELLED" || code == "OUT_OF_SCOPE" || code == "REA_INPUT_LIMIT")
+                        ? code : QStringLiteral("other");
+                    return fail(QStringLiteral("local preview expected %1, got %2; JSON object=%3, message present=%4")
+                        .arg(expected.isEmpty() ? QStringLiteral("success") : expected,
+                             ok ? QStringLiteral("success") : category)
+                        .arg(document.isObject()).arg(!result.value("message").toString().isEmpty()));
+                }
                 if (step == Manual) {
                     stage("preview.manual.done");
                     const auto bytes = document.toJson(QJsonDocument::Compact);
@@ -100,46 +112,36 @@ class ReaView final : public AgentApp::IAgentView {
                 }
                 pending_ = false;
                 step_ = next;
-            });
+            }, scope);
         // The host must honor a cancellation between scheduling and delivery.
-        if (step == Cancel) cancelled->store(true);
+        if (step == Cancel || step == WindowCancel) cancelled->store(true);
     }
 
-    void cancelNative() {
-        stage("preview.native-cancel");
-        pending_ = true;
-        auto cancelled = std::make_shared<std::atomic_bool>(false);
-        tools_->InspectNative(id_, {{"view","inspect_native_exports"},{"path","Service/sample data.bin"}}, cancelled,
-            [this](QJsonObject result) {
-                const auto error = QJsonDocument::fromJson(result["errorMessage"].toString().toUtf8()).object();
-                if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ ||
-                    step_ != NativeCancel || result.size() != 2 || result["success"] != QJsonValue(false) ||
-                    error["ok"] != QJsonValue(false) || error["code"] != "CANCELLED" || error["message"].toString().isEmpty())
-                    return fail("invalid native cancellation reply");
-                pending_ = false;
-                step_ = Manual;
-            }, QStringLiteral("codex:cancelled-preview"));
-        cancelled->store(true);
+    static QString windowId() {
+        return QStringLiteral("ui:") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     }
 
-    void independentPage(const QJsonObject& evidence, int offset) {
-        stage(offset ? "preview.independent.next" : "preview.independent.first");
-        // Callers without a trusted session may read a page, but must not
-        // inherit another invocation's retained evidence.
+    void independentPage(const QJsonObject& evidence, int offset, bool separateWindows = false) {
+        stage(separateWindows ? (offset ? "preview.window.second" : "preview.window.first")
+                              : (offset ? "preview.independent.next" : "preview.independent.first"));
+        // Neither unbound calls nor separate windows may share a prior analysis
+        // even for the same project, file, query and pagination sequence.
+        const auto scope = separateWindows ? windowId() : QString{};
         pending_ = true;
         const QJsonObject args{{"view","inspect_analysis_view"},{"query","methods"},
                                {"path","Service/inspect_managed_members.bin"},{"offset",offset},{"limit",3}};
         tools_->InspectLocal(id_, args, std::make_shared<std::atomic_bool>(false),
-            [this,evidence,offset](bool ok, const QString& text) {
+            [this,evidence,offset,separateWindows](bool ok, const QString& text) {
                 const auto page = QJsonDocument::fromJson(text.toUtf8()).object();
                 if (!pending_ || step_ != Await || QThread::currentThread() != QCoreApplication::instance()->thread()
                     || !ok || page["offset"] != offset || page["items"].toArray().size() != 3 || page["total"] != 6
                     || page["evidence_reused"] != false || page["cache_hit"] != false)
-                    return fail("invalid or shared unbound REA page");
-                if (!offset) return independentPage(evidence, 3);
+                    return fail("invalid or shared REA page in an independent scope");
+                if (!offset) return independentPage(evidence, 3, separateWindows);
+                if (!separateWindows) return independentPage(evidence, 0, true);
                 pending_ = false;
                 showPreview(evidence);
-            });
+            }, scope);
     }
 
     void showPreview(const QJsonObject& evidence) {
@@ -222,7 +224,7 @@ class ReaView final : public AgentApp::IAgentView {
         const auto text = output->toPlainText();
         if (!text.contains(pages_.at(index).toString()) || text.contains(pages_.at(1-index).toString())
             || next->isEnabled() != (index == 0) || back->isEnabled() != (index == 1))
-            return fail("wrong method page: " + text.left(320));
+            return fail("wrong method page");
         if (step_ == First) { step_ = Next; return next->click(); }
         if (step_ == Next) { step_ = Back; return back->click(); }
         if (step_ == Back) { step_ = Revisit; return next->click(); }
@@ -357,8 +359,8 @@ class ReaView final : public AgentApp::IAgentView {
         }
         if (step_ == Unknown) return preview(Outside,"INVALID_WORKSPACE");
         if (step_ == Outside) return preview(Cancel,"OUT_OF_SCOPE");
-        if (step_ == Cancel) return preview(NativeCancel,"CANCELLED");
-        if (step_ == NativeCancel) return cancelNative();
+        if (step_ == Cancel) return preview(WindowCancel,"CANCELLED");
+        if (step_ == WindowCancel) return preview(Manual,"CANCELLED");
         if (step_ == Manual) return preview(Open,offline_ ? QStringLiteral("REA_UNAVAILABLE") : QString{});
         // Local previews have no provider prerequisite. Wait only before thread/start.
         if (step_ == Open) {

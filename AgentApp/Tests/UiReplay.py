@@ -83,7 +83,7 @@ def main():
         evidence.mkdir(exist_ok=True)
         for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
                      "activities.png", "activities-narrow.png", "thinking-narrow.png", "immediate-narrow.png",
-                     "goal.png","message-board.png","hooks.png","inventory.png","skills.png","profiles.png","terminals.png","search-hit.png"):
+                     "goal.png","message-board.png","hooks.png","rea-local.png","inventory.png","skills.png","profiles.png","terminals.png","search-hit.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")

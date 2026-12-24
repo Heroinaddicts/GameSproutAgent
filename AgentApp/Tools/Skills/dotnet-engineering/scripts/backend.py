@@ -1,10 +1,15 @@
-"""Offline integrity check shared by the Windows installer and the packaged skill."""
+"""Windows REA package verification and admission for isolated engineering tools."""
 from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
 import re
 import stat
+import sys
+import threading
+import time
 
 
 def _pins():
@@ -56,6 +61,140 @@ def checked_file(path: Path):
 PINS = _pins()
 TREE_SHA256 = PINS["BackendSha256"]
 NODE_SHA256 = {"arm64": PINS["NodeArm64"], "x64": PINS["NodeX64"]}
+
+
+_SLOTS = "Local\\GameSprout.AgentApp.Rea.v1."
+
+
+class _MemoryStatus(ctypes.Structure):
+    _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD),
+                ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                ("totalPageFile", ctypes.c_uint64), ("availablePageFile", ctypes.c_uint64),
+                ("totalVirtual", ctypes.c_uint64), ("availableVirtual", ctypes.c_uint64),
+                ("availableExtended", ctypes.c_uint64)]
+
+
+class _BasicLimits(ctypes.Structure):
+    _fields_ = [("time_limits", ctypes.c_int64 * 2), ("flags", wintypes.DWORD),
+                ("working_set", ctypes.c_size_t * 2), ("active_processes", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                ("scheduling", wintypes.DWORD)]
+
+
+class _JobLimits(ctypes.Structure):
+    _fields_ = [("basic", _BasicLimits), ("io", ctypes.c_uint64 * 6),
+                ("memory", ctypes.c_size_t * 4)]
+
+
+def _kernel():
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)  # System32
+    kernel.GetActiveProcessorCount.argtypes = (wintypes.WORD,)
+    kernel.GetActiveProcessorCount.restype = wintypes.DWORD
+    kernel.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(_MemoryStatus),)
+    kernel.GlobalMemoryStatusEx.restype = wintypes.BOOL
+    kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel.SetInformationJobObject.restype = wintypes.BOOL
+    kernel.GetCurrentProcess.argtypes = ()
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _capacity(kernel):
+    cpu = kernel.GetActiveProcessorCount(0xffff)  # ALL_PROCESSOR_GROUPS
+    memory = _MemoryStatus(length=ctypes.sizeof(_MemoryStatus))
+    if not cpu or not kernel.GlobalMemoryStatusEx(ctypes.byref(memory)) or not memory.total:
+        raise OSError("Cannot determine available REA execution capacity")
+    # Match AgentReaService. Re-read available physical memory on every pass.
+    capacity = max(1, min(8, cpu // 2, (memory.total >> 20) // 2048))
+    return min(capacity, max(0, ((memory.available >> 20) - 512) // 768))
+
+
+def _release(kernel, handle):
+    if not kernel.CloseHandle(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _contain_script(kernel):
+    # A single isolated skill process may import this file multiple times via
+    # runpy. Join once, before spawning, so even the first child starts in the
+    # job. The unnamed, non-inheritable handle must live until process exit.
+    with vars(sys).setdefault("_agentapp_rea_job_lock", threading.Lock()):
+        if hasattr(sys, "_agentapp_rea_job"):
+            return
+        job = kernel.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _JobLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if (not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                or not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())):
+            error = ctypes.get_last_error()
+            _release(kernel, job)
+            raise ctypes.WinError(error)
+        sys._agentapp_rea_job = job
+
+
+def _claim(kernel, name, *, shared=False):
+    # Only the wait marker is shared. Never signal an event or inherit it
+    # into the backend. Only creation of a new slot confers ownership.
+    ctypes.set_last_error(0)
+    handle = kernel.CreateEventW(None, True, False, name)
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    if error and not (shared and error == 183):  # ERROR_ALREADY_EXISTS
+        _release(kernel, handle)
+        if error == 183:
+            return None
+        raise ctypes.WinError(error)
+    return handle
+
+
+@contextmanager
+def rea_lease(seconds):
+    """Share the service's Windows admission limit without any project grant."""
+    deadline = time.monotonic() + seconds
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("REA execution budget exhausted")
+        return left
+
+    kernel = _kernel()
+    start = os.getpid()
+    waiting = handle = None
+    try:
+        try:
+            while not handle:
+                remaining()
+                count = _capacity(kernel)
+                for i in range(count):
+                    handle = _claim(kernel, _SLOTS + str((start + i) % count))
+                    if handle:
+                        break
+                if not handle:
+                    if not waiting:
+                        waiting = _claim(kernel, _SLOTS + "wait", shared=True)
+                    start += 1
+                    time.sleep(min(remaining(), 0.05))
+        finally:
+            if waiting:
+                _release(kernel, waiting)
+        _contain_script(kernel)
+        remaining()
+        yield remaining
+    finally:
+        if handle:
+            _release(kernel, handle)
 
 
 def check_node(executable, arch):

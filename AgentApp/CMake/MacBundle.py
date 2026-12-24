@@ -100,6 +100,7 @@ def copy(source, target):
 def resources(args, dest):
     verify_skills(args.app)
     shutil.copytree(direct(args.app.parent / "AgentSkills"), dest / "AgentSkills", symlinks=True)
+    copy(args.app.parent / "AgentReaMcp/server.mjs", dest / "AgentReaMcp/server.mjs")
     node = dest / "node/bin/node"
     copy(args.node / "bin/node", node)
     copy(args.node / "LICENSE", dest / "node/LICENSE")
@@ -173,11 +174,11 @@ def check_minimum(path, arch, *, product):
 def check_binaries(contents, arch):
     mac = direct(contents / "MacOS")
     logic = direct(mac / "Logic")
-    if {p.name for p in mac.iterdir()} != {"AgentApp", "Logic"} or \
+    if {p.name for p in mac.iterdir()} != {"AgentApp", "AgentReaService", "Logic"} or \
             {p.name for p in logic.iterdir()} != set(PLUGINS):
         raise ValueError("Unexpected macOS host or plugin directory")
     frameworks = contents / "Frameworks"
-    product = [mac / "AgentApp", frameworks / "libFoundation.dylib"]
+    product = [mac / "AgentApp", mac / "AgentReaService", frameworks / "libFoundation.dylib"]
     for kind, names in PLUGINS.items():
         paths = list(direct(logic / kind).iterdir())
         if {p.name for p in paths} != {name + ".so" for name in names}:
@@ -190,11 +191,16 @@ def check_binaries(contents, arch):
     if b"AGENTAPP_DATA_DIR" in (mac / "AgentApp").read_bytes():
         raise ValueError("Test profile bootstrap embedded in the production launcher")
     resources = contents / "Resources"
+    launcher = (mac / "AgentApp").read_bytes()
+    for bound in (mac / "AgentReaService", resources / "AgentReaMcp/server.mjs"):
+        regular(direct(bound))
+        if digest(bound).hex().encode("ascii") not in launcher:
+            raise ValueError(f"REA deployment differs from the trusted launcher input: {bound}")
     external = [resources / name for name in ("codex-runtime/codex", "node/bin/node")]
     external.extend(p / "Versions/A" / p.stem for p in frameworks.glob("*.framework"))
     external.extend((contents / "PlugIns").rglob("*.dylib"))
     for path in contents.rglob("*"):
-        if "AgentAppTestHost" in path.name or path.name.startswith(("ZAgent", "ZNative", "ZUiReplay")):
+        if "AgentAppTestHost" in path.name or path.name.startswith(("AgentMcpFixture", "ZAgent", "ZNative", "ZUiReplay")):
             raise ValueError(f"Test artifact in production bundle: {path}")
         if path.is_relative_to(resources) and (path.name == "spawn-helper" or path.suffix in (".node", ".dylib", ".so")):
             external.append(path)
@@ -249,6 +255,8 @@ def deploy_qt(args, contents):
     frameworks = contents / "Frameworks"
     app = mac / args.app.name
     copy(args.app, app)
+    service = mac / "AgentReaService"
+    copy(args.app.parent / service.name, service)
     plugins = []
     for kind, source in args.plugin:
         target = mac / "Logic" / kind / source.name
@@ -260,8 +268,13 @@ def deploy_qt(args, contents):
                            CFBundleVersion=args.version, CFBundleShortVersionString=args.version,
                            LSMinimumSystemVersion=MINIMUM_MACOS, NSHighResolutionCapable=True), stream)
     # Include plugins that link frameworks the launcher itself never references.
-    run(args.qt, contents.parent, "-no-strip", "-no-codesign",
+    run(args.qt, contents.parent, "-no-strip", "-no-codesign", f"-executable={service}",
         *(f"-executable={path}" for path in plugins))
+    # macdeployqt may rewrite the helper. Its build already used the final
+    # bundle rpath. Keep the exact signed bytes trusted by both host checks.
+    regular(direct(service))
+    copy(args.app.parent / service.name, service)
+    run("/usr/bin/codesign", "--verify", "--strict", service)
     # A fresh bundle does not inherit the Qt SDK's plugin search paths.
     (contents / "Resources").mkdir(exist_ok=True)
     (contents / "Resources/qt.conf").write_text(
@@ -274,7 +287,7 @@ def deploy_qt(args, contents):
         if path.is_symlink() and (os.path.isabs(os.readlink(path)) or
                                   not path.resolve(strict=True).is_relative_to(contents)):
             raise ValueError(f"Unsafe link in deployed application: {path}")
-    for path in (app, *plugins, frameworks / args.foundation.name):
+    for path in (app, service, *plugins, frameworks / args.foundation.name):
         localize(path, frameworks, args.arch)
     for framework in frameworks.glob("*.framework"):
         localize(framework / "Versions/A" / framework.stem, frameworks, args.arch)

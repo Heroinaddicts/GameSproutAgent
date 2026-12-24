@@ -58,7 +58,7 @@ if ($Python -notmatch '^[A-Za-z]:[\\/]' -or $Python -notmatch '\.exe$' -or ![IO.
         'Visual Studio 2026 C++ and CRT' = $VisualStudio
         'Windows SDK' = $null
         'CMake/CTest' = $CMake
-        'Qt 6 Widgets and Concurrent' = $Qt
+        'Qt 6 Widgets, Concurrent and Network' = $Qt
         'Foundation' = $FoundationDeps
         'Engineering' = "$Packages\agent-engineering"
     }

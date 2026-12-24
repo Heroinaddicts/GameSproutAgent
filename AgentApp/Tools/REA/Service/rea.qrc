@@ -4,5 +4,5 @@
     <file>rea_managed.mjs</file>
     <file>rea_formats.mjs</file>
     <file>rea_packages.mjs</file>
-    <file alias="rea_mcp.mjs">../../Tools/Skills/dotnet-engineering/scripts/rea_mcp.mjs</file>
+    <file alias="rea_mcp.mjs">../../Skills/dotnet-engineering/scripts/rea_mcp.mjs</file>
 </qresource></RCC>

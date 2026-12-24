@@ -6,17 +6,13 @@
 class IToolRunModule : public AgentApp::IAgentModule, public IReaPreview {
 public:
     virtual QJsonObject Definition() const = 0;
-    // Absolute host-verified project root. Completion on the host thread,
-    // both paths empty if the bundled runtime cannot be authenticated.
-    using RuntimeCompletion = std::function<void(QString node, QString package)>;
-    virtual void ResolveReaRuntime(const QString& project, RuntimeCompletion done) = 0;
 
-    // App Server DynamicToolCallResult, returned on the host thread.
-    using NativeCompletion = std::function<void(QJsonObject)>;
-    virtual void InspectNative(const QString& projectId, const QJsonObject& args,
-                               std::shared_ptr<std::atomic_bool> cancelled, NativeCompletion done,
-                               const QString& sessionId) = 0;
-    static QJsonObject NativeError(const QString& message) {
-        return {{"success",false},{"errorMessage",message}};
-    }
+    // Host thread only. A grant is scoped to this desktop service and project.
+    // Pass pipe and grant only to the trusted MCP frontend. Never persist them.
+    // Verified Node/package may be used independently. Pipe/grant must both
+    // be present for REA. An unverified project/runtime returns four empties.
+    using ServiceCompletion = std::function<void(QString node, QString package, QString pipe, QString grant)>;
+    virtual void ResolveReaService(const QString& projectId, ServiceCompletion done) = 0;
+    virtual void RevokeReaService(const QString& grant) = 0;
+    virtual bool ReaServiceActive(const QString& grant) const = 0;
 };

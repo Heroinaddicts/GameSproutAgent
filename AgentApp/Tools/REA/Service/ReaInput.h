@@ -1,16 +1,17 @@
 #pragma once
 
 #include "ToolProcess.h"
+#include "ReaViews.h"
 #include <QCryptographicHash>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <functional>
-#include "../Shared/ReaRuntime.h"
+#include "../../../Modules/Shared/ReaRuntime.h"
 
 namespace ReaInput {
-constexpr int MaxBytes=32*1024*1024;
+constexpr int MaxBytes=ReaViews::MaxInputBytes;
 constexpr int MaxEntries=512;
 
 using ReaRuntime::ordinaryFile;

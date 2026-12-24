@@ -86,7 +86,7 @@ function(add_desktop_test name driver script timeout)
     target_include_directories(${driver} PRIVATE ../Modules/Interface)
     set_property(TARGET ${driver} PROPERTY FOLDER "View/Tests")
     set(extra_args)
-    if(driver STREQUAL "RealClientView" OR driver STREQUAL "EngineeringView")
+    if(driver STREQUAL "RealClientView" OR driver STREQUAL "EngineeringView" OR driver STREQUAL "ReaNativeView")
         list(APPEND extra_args --exe "${test_codex_exe}")
     endif()
     add_test(NAME ${name} COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/${script}"
@@ -140,7 +140,8 @@ if(WIN32)
 endif()
 add_desktop_test(Agent.Desktop.RealClient RealClientView CheckRealClient.py 180)
 add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 180)
-set_tests_properties(Agent.Execution.NativeEngineering PROPERTIES
+add_desktop_test(Agent.Execution.NativeRea ReaNativeView CheckNativeRea.py 250)
+set_tests_properties(Agent.Execution.NativeEngineering Agent.Execution.NativeRea PROPERTIES
     LABELS "integration;native;local-rea" RESOURCE_LOCK "agent_restart;rea" PROCESSORS 2)
 get_target_property(adapter_build CodexAdapterModule BINARY_DIR)
 add_test(NAME Agent.Tools.EngineeringSkills COMMAND ${test_python}
@@ -184,6 +185,11 @@ endif()
 # Three sequential host launches in CheckRea.py, plus setup and diagnostics.
 math(EXPR rea_timeout "110 + 110 + (64 * 5 + 80) + 30")
 add_desktop_test(Agent.Tools.Rea ReaView CheckRea.py ${rea_timeout})
+add_fixture(ReaMissingView ReaMissingView.cpp ReaView ZReaMissingView)
+target_link_libraries(ReaMissingView PRIVATE Qt6::Core)
+target_include_directories(ReaMissingView PRIVATE ../Modules/Interface)
+target_compile_features(ReaMissingView PRIVATE cxx_std_20)
+add_dependencies(ReaView ReaMissingView)
 add_test(NAME Agent.Tools.ReaCollections COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/CheckReaCollections.py"
     --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
     --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -199,6 +205,37 @@ set_tests_properties(Agent.Tools.Rea Agent.Tools.ReaCollections Agent.Tools.ReaM
     PROPERTIES LABELS "integration;local-rea" RESOURCE_LOCK rea PROCESSORS 2)
 if(WIN32)
     set_property(TEST Agent.Tools.ReaManaged APPEND PROPERTY FIXTURES_REQUIRED agent_engineering_skills)
+    find_package(Qt6 REQUIRED COMPONENTS Concurrent)
+    add_executable(AgentReaProofTests ReaProofTests.cpp)
+    target_compile_features(AgentReaProofTests PRIVATE cxx_std_20)
+    target_link_libraries(AgentReaProofTests PRIVATE Qt6::Core Qt6::Concurrent)
+    target_compile_definitions(AgentReaProofTests PRIVATE NOMINMAX)
+    target_compile_options(AgentReaProofTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    set_target_properties(AgentReaProofTests PROPERTIES FOLDER "Module/Tests"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    add_custom_command(TARGET AgentReaProofTests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:Qt6::Core>" "$<TARGET_FILE:Qt6::Concurrent>"
+                "$<TARGET_FILE_DIR:AgentReaProofTests>"
+        VERBATIM)
+    add_test(NAME Agent.Tools.ReaProof COMMAND "$<TARGET_FILE:AgentReaProofTests>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/rea"
+        "${CMAKE_CURRENT_BINARY_DIR}/ReaProof/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaProof PROPERTIES
+        LABELS "integration;local-rea" RESOURCE_LOCK rea TIMEOUT 60)
+    add_native_test(Agent.Execution.McpIdentity CheckMcpIdentity.py 150)
+    set_tests_properties(Agent.Execution.McpIdentity PROPERTIES LABELS "integration;native;local-rea"
+        RESOURCE_LOCK "agent_restart;rea" PROCESSORS 2)
+    add_test(NAME Agent.Tools.ReaService COMMAND ${test_python}
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/REA/Service/check.py"
+        --app "$<TARGET_FILE:AgentApp>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/ReaService/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaService PROPERTIES
+        LABELS "integration;local-rea" RESOURCE_LOCK rea RUN_SERIAL TRUE PROCESSORS 2 TIMEOUT 240)
+    add_test(NAME Agent.Tools.ReaCapacity COMMAND ${test_python}
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Skills/tests/CheckReaCapacity.py"
+        --app "$<TARGET_FILE:AgentApp>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/ReaCapacity/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaCapacity PROPERTIES
+        LABELS "integration;engineering;local-rea" RESOURCE_LOCK rea PROCESSORS 2 TIMEOUT 120)
     foreach(suite IN ITEMS ReaEvidence ReaBatch Web25 Assets25 Platforms25 ChromiumDeployment)
         add_test(NAME Agent.Tools.${suite} COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/Check${suite}.py"
             --app "$<TARGET_FILE:AgentApp>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/${suite}/$<CONFIG>")
@@ -255,7 +292,7 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     endif()
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
-        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.](Rea(Collections|Managed|Evidence|Batch)?|Web25|Assets25|Platforms25|ChromiumDeployment)$|Execution[.]ProfileExit$)")
+        if(name MATCHES "^Agent[.](Execution[.](Native|McpIdentity)|Desktop[.]|Plugins[.]|Tools[.](Rea(Collections|Managed|Evidence|Batch|Capacity|Service|Proof)?|Web25|Assets25|Platforms25|ChromiumDeployment)$|Execution[.]ProfileExit$)")
             set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
         endif()
     endforeach()

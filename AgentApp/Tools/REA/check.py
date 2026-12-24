@@ -32,7 +32,7 @@ def main():
     install.prepare(args.scratch, create=True)
     with tempfile.TemporaryDirectory(dir=args.scratch) as work:
         ReaDelivery.check(args.root, Path(work))
-    scripts = APP / "Modules/ToolRunModule"
+    scripts = APP / "Tools/REA/Service"
     base = (scripts / "rea_inspect.mjs").read_text(encoding="utf-8")
 
     def inspect(data, view, other=None, *, query="", limit=16, **options):

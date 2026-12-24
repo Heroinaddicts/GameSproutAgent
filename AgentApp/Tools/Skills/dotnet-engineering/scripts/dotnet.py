@@ -192,15 +192,22 @@ def observations(inputs):
     return bytes(payload) + b"]}"
 
 
-def capture(command, home, env):
+def capture(command, home, env, *, timeout=30):
     # No provider diagnostics, IL listing, or full Evidence goes to the terminal.
     with tempfile.TemporaryFile(dir=home) as output:
         result = subprocess.run(command, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                                stderr=subprocess.DEVNULL, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                                stderr=subprocess.DEVNULL, timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode or not 0 < output.tell() <= 2 * ASSEMBLY_LIMIT:
             raise PreparationError("Tool rejected the input or exceeded the output limit")
         output.seek(0)
         return output.read()
+
+
+def capture_rea(command, home, env):
+    # Hold capacity only for the REA child. Compilation, ILDasm and user
+    # input preparation run outside the service's execution budget.
+    with rebuild_skill("backend").rea_lease(30) as remaining:
+        return capture(command, home, env, timeout=remaining())
 
 
 def reconstruction(tool, members, tokens, snapshot, home, env):
@@ -255,7 +262,7 @@ def check_artifact(path):
         command = [*rea_command(home), "inspect-managed-artifact", snapshot, "--json",
                    "--no-retain", "--detail", "complete", "--max-snapshot-bytes", str(ASSEMBLY_LIMIT),
                    "--max-metadata-representation-bytes", "16777216"]
-        evidence = json.loads(capture(command, home, inspection_environment(temp)))
+        evidence = json.loads(capture_rea(command, home, inspection_environment(temp)))
     facts = evidence["normalized_result"]
     artifact = facts["artifact"]
     with path.open("rb") as stream:
@@ -297,7 +304,7 @@ def prepare(args):
         cli = rea_command(home)
 
         def invoke(action, document, *flags):
-            response = json.loads(capture([*cli, action, document, "--json", "--no-retain", *flags], home, env))
+            response = json.loads(capture_rea([*cli, action, document, "--json", "--no-retain", *flags], home, env))
             if response["operation"] != action.replace("-", "_"):
                 raise PreparationError("Unexpected REA operation")
             return response

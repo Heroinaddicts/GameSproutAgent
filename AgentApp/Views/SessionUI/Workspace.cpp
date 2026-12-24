@@ -26,14 +26,14 @@
 using namespace UiParts;
 
 namespace {
-QString guideLabel(const QString& status) {
-    if (status == "ready") return QStringLiteral("REA 指南已就绪");
-    if (status == "starting") return QStringLiteral("REA 指南核对中");
-    if (status == "failed") return QStringLiteral("REA 指南不可用");
-    if (status == "cancelled") return QStringLiteral("REA 指南已取消");
-    if (status == "disconnected") return QStringLiteral("REA 指南已断开");
-    if (status == "unregistered") return QStringLiteral("REA 指南未注册");
-    return QStringLiteral("REA 指南未核对");
+QString mcpStateLabel(const QString& status) {
+    if (status == "ready") return QStringLiteral("已就绪");
+    if (status == "starting") return QStringLiteral("核对中");
+    if (status == "failed") return QStringLiteral("不可用");
+    if (status == "cancelled") return QStringLiteral("已取消");
+    if (status == "disconnected") return QStringLiteral("已断开");
+    if (status == "unregistered") return QStringLiteral("未注册");
+    return QStringLiteral("未核对");
 }
 
 QString usageText(const QJsonObject& usage) {
@@ -411,20 +411,34 @@ void Workspace::render() {
     if (recoveryDialog_ && (switched || recovery != reviewedRecovery_)) recoveryDialog_->reject();
     const auto mcp = state.value("mcpStatus").toObject();
     const bool matched = hasThread && mcp.value("threadId") == thread;
-    const auto guide = !ready ? QStringLiteral("disconnected") :
-                       matched ? mcp.value("status").toString() : QString{};
-    const auto labelText = hasThread ? guideLabel(guide) : QStringLiteral("REA 指南需选择会话");
-    QString detail = QStringLiteral("本地预览无需连接会话指南。指南通过 Codex 的 REA MCP 服务提供。");
-    if (matched && mcp.value("status") == guide) {
-        detail += "\n" + mcp.value("message").toString();
-        for (const auto& tool : mcp.value("tools").toArray()) detail += "\n" + tool.toString();
+    const auto mcpState = !ready ? QStringLiteral("disconnected") :
+                          matched ? mcp.value("status").toString() : QString{};
+    const auto labelText = QStringLiteral("REA MCP ") + (hasThread ? mcpStateLabel(mcpState) : QStringLiteral("未选会话"));
+    QString detail = QStringLiteral("会话通过 Codex 的 REA MCP 服务使用分析和指南工具。"
+                                    "本地预览无需模型或已加载的会话。");
+    if (matched && ready) {
+        const auto message = mcp.value("message").toString();
+        if (!message.isEmpty()) detail += "\n" + message;
+        if (mcpState == "ready")
+            for (const auto& tool : mcp.value("tools").toArray()) detail += "\n" + tool.toString();
+        for (const auto& entry : mcp.value("servers").toArray()) {
+            const auto peer = entry.toObject();
+            const auto name = peer.value("name").toString();
+            if (name.isEmpty() || name == "rea") continue;
+            const auto peerState = peer.value("status").toString();
+            detail += QStringLiteral("\n\n%1 MCP %2").arg(name, mcpStateLabel(peerState));
+            if (peerState == "ready")
+                for (const auto& tool : peer.value("tools").toArray()) detail += "\n" + tool.toString();
+        }
     }
+    if (hasThread && (mcpState == "failed" || mcpState == "disconnected" || mcpState == "cancelled"))
+        detail += QStringLiteral("\n请先核对其他会话的运行情况，再用“重新连接”恢复服务。原调用不会自动重发。");
     if (labelText != mcpStatus_->text() || detail != mcpStatus_->accessibleDescription()) {
         mcpStatus_->setText(labelText);
         mcpStatus_->setAccessibleDescription(detail);
         mcpStatus_->setToolTip(detail.toHtmlEscaped());
         rea_->setToolTip((labelText + "\n" + detail).toHtmlEscaped());
-        if (preview_) preview_->setGuideStatus(labelText, detail);
+        if (preview_) preview_->setMcpStatus(labelText, detail);
     }
     mcpStatus_->setVisible(hasThread);
     updateActivities(selected,busy,ready);
@@ -578,7 +592,9 @@ void Workspace::render() {
     stopTurn_ = editable && busy && ready ? state.value("activeTurnId").toString() : QString{};
     stop_->setVisible(editable && busy);
     stop_->setEnabled(!stopTurn_.isEmpty());
-    rea_->setEnabled(!unavailable && !project.isEmpty() && !readOnly_);
+    // Local preview uses the verified project. Only draft insertion needs an editable thread.
+    rea_->setEnabled(aligned && !project.isEmpty() && !unavailable && !subAgent_ && !projectPending_ && !creating);
+    if (preview_) preview_->setDraftEnabled(editable);
 
     QString status = projects_.ProjectError();
     if (status.isEmpty()) status = error;
@@ -644,18 +660,19 @@ void Workspace::showModels() {
 void Workspace::showRea() {
     AgentProject project;
     QString error;
+    if (!rea_->isEnabled() || (preview_ && preview_->isVisible())) return;
     if (!current(sessions_.Snapshot()) || !projects_.CheckProjectRoot(projectId_,project,error)) {
         status_->setText(error.isEmpty() ? QStringLiteral("请重新选择项目。") : error);
         return;
     }
     auto* dialog = new ReaAnalysisDialog(project,&tools_,this);
-    dialog->setGuideStatus(mcpStatus_->text(),mcpStatus_->accessibleDescription());
+    dialog->setMcpStatus(mcpStatus_->text(),mcpStatus_->accessibleDescription());
     preview_ = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    auto* insert = dialog->findChild<QPushButton*>("reaInsertButton");
-    if (insert) insert->setEnabled(!threadId_.isEmpty() && !readOnly_);
+    dialog->setDraftEnabled(!threadId_.isEmpty() && !input_->isReadOnly());
     connect(dialog,&QDialog::accepted,this,[this,dialog,thread=threadId_] {
-        if (threadId_ != thread || dialog->projectId() != projectId_ || input_->isReadOnly() ||
+        if (preview_ != dialog || thread.isEmpty() || threadId_ != thread || dialog->projectId() != projectId_ ||
+            projectPending_ || input_->isReadOnly() ||
             !current(sessions_.Snapshot())) return;
         auto cursor = input_->textCursor();
         cursor.movePosition(QTextCursor::End);

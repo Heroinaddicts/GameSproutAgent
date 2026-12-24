@@ -6,7 +6,7 @@ import sys
 import time
 import traceback
 
-from DesktopFixture import handle_project, project_id
+from DesktopFixture import REA_TOOLS, handle_project, project_id
 
 ROOT = Path(os.environ["AGENT_FIXTURE_ROOT"])
 PROJECT = ROOT / "project"
@@ -273,6 +273,9 @@ def serve():
     lost_file = ROOT / "lost-direct.json"
     lost = json.loads(lost_file.read_bytes()) if lost_file.exists() else None
     cold = (ROOT / "cold-recovery").exists() or lost is not None
+    # Defer the first cold resume until the user has navigated A -> B -> A.
+    pending_access = None
+    returning_to_root = False
     pending_delete = (ROOT / "unknown-delete").exists()
     queue_burst = 0
     stop_case = (ROOT / "stop-case").exists()
@@ -300,6 +303,14 @@ def serve():
         method, rpc = req.get("method"), req.get("id")
         params = req.get("params", {})
         owner = params.get("threadId")
+        if method in ("thread/start", "thread/resume", "thread/fork"):
+            # Presence in the initial native catalog must not depend on selecting a skill.
+            assert "dynamicTools" not in params
+            config = params["config"]
+            server = config["mcp_servers"]["rea"]
+            assert server["enabled"] is True and server["required"] is False
+            assert set(server["enabled_tools"]) == REA_TOOLS and len(server["enabled_tools"]) == len(REA_TOOLS)
+            assert config["mcp_optional_startup_grace_ms"] == 0
         if checking_spare and owner:
             # The second removal can check metadata for empty-preview hints
             # from the former project, never load them or inspect their queues.
@@ -393,6 +404,17 @@ def serve():
             hold_reply("guide-failed")
             notify("mcpServer/startupStatus/updated", threadId=owner, environmentId=None, name="rea", status="ready")
             continue
+        if method == "mcpServerStatus/list" and owner == MAIN and not (ROOT / "guide-partial-released").exists():
+            # A connected peer missing the analysis tool is not ready, even
+            # though all three guidance entries are present.
+            assert params == dict(threadId=owner, serverName="rea", detail="toolsAndAuthOnly")
+            hold_reply("guide-recheck")
+            incomplete = {name: {"name": name} for name in sorted(REA_TOOLS - {"rea_inspect"})}
+            row = dict(name="rea", environmentId=None, runtimeStatus="connected", tools=incomplete, toolsError=None)
+            emit(id=rpc, result=dict(data=[row], nextCursor=None))
+            hold_reply("guide-partial")
+            notify("mcpServer/startupStatus/updated", threadId=owner, environmentId=None, name="rea", status="ready")
+            continue
         if method == "mcpServerStatus/list" and owner in (CHILD, NESTED):
             assert params == dict(threadId=owner, serverName="rea", detail="toolsAndAuthOnly")
             # Each live child has its own native server inventory. The worker
@@ -418,6 +440,12 @@ def serve():
             if queue and not stop_case and not (ROOT / "queue-released").exists():
                 hold_reply("queue")
             emit(id=rpc,result=dict(data=queue if owner == MAIN else [],manualStart=False,nextCursor=None))
+            if owner == MAIN and returning_to_root and pending_access is not None:
+                # The second read/goal/queue preflight has finished. Hold the
+                # original RPC so the UI observes the pending state on return.
+                hold_reply("resume-access")
+                emit(id=pending_access[0], result=pending_access[1])
+                pending_access = None
             if owner == MAIN and stop_case and count == 1 and queue and not (ROOT / "held-remove-released").exists():
                 changing = not (ROOT / "held-start-released").exists()
                 hold_reply("held-start" if changing else "held-remove")
@@ -636,11 +664,11 @@ def serve():
                 assert (ROOT / "select-parent-released").exists(), "context menu resumed another thread"
             if restored and method == "thread/resume":
                 assert owner == MAIN and (ROOT / "access-released").is_file()
-                assert not (ROOT / "resume-access-pending").exists()
+                assert not (ROOT / "resume-waiting").exists(), "duplicate cold resume during A -> B -> A"
                 assert Path(params["cwd"]) == PROJECT and params["model"] == "fixture-model"
                 assert params["approvalPolicy"] == "never" and params["sandbox"] == "danger-full-access"
-                hold_reply("resume-access")
-                emit(id=rpc, result=thread_result(MAIN, params))
+                pending_access = (rpc, thread_result(MAIN, params))
+                (ROOT / "resume-waiting").touch()
                 continue
             assert Path(params["cwd"]) == PROJECT and params["approvalPolicy"] == "on-request"
             assert params["sandbox"] == "workspace-write"
@@ -959,6 +987,8 @@ def serve():
                 continue
             assert (restored and owner in (MAIN, OTHER)) or (stopped and owner in (MAIN, CHILD, NESTED)) or (
                 cold and owner in (MAIN, CHILD)), (owner, count, restored, stopped, cold, renamed, deleted)
+            if owner == MAIN and pending_access is not None:
+                returning_to_root = True
             if owner == MAIN and not restored and not cold and not (ROOT / "nested-finished").exists():
                 notify("turn/completed", threadId=NESTED, turn=turn("inspect", "completed"))
                 (ROOT / "nested-finished").touch()

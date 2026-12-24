@@ -316,7 +316,7 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
             || method == "item/reasoning/summaryTextDelta" || method == "item/commandExecution/outputDelta"
             || method == "item/mcpToolCall/progress") {
             if (id == current_) transcript_.update(method, params);
-            const bool activity = method == "item/plan/delta" || progressChanged;
+            const bool activity = method == "item/plan/delta" || method == "item/mcpToolCall/progress" || progressChanged;
             if (id == current_ || activity) StreamChanged(id, activity);
             return;
         }

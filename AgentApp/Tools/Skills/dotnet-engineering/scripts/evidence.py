@@ -188,7 +188,7 @@ def document_operation(args, inputs, home, env):
     path.write_bytes(encode(request))
     operation = OPERATIONS[args.action]
     command = [*dotnet.rea_command(home), operation.replace("_", "-"), path, "--json", "--no-retain"]
-    result = json.loads(dotnet.capture(command, home, env))
+    result = json.loads(dotnet.capture_rea(command, home, env))
     if args.action == "ledger":
         if result["operation"] != operation or result["evidence_format"] != 2:
             raise Refused("Expected complete REA ledger evidence")

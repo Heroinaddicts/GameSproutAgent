@@ -39,7 +39,7 @@ TERMINAL_INPUT = "isolated-background-terminals"
 PROFILE_INPUT = "isolated-permission-profile"
 SLEEP = "Start-Sleep -Seconds 30" if os.name == "nt" else "/bin/sleep 30"
 TERMINAL_CALLS = ("call-sleep-first", "call-sleep-second")
-TOOL = {"type": "function", "name": "rea_inspect", "description": "Inspect a local test fixture",
+TOOL = {"type": "function", "name": "fixture_probe", "description": "Inspect a local test fixture",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                         "required": ["path"], "additionalProperties": False}}
 

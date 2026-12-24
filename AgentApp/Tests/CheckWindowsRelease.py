@@ -25,6 +25,8 @@ Agent.Execution.NativeBoard
 Agent.Execution.NativeGoals
 Agent.Execution.NativeHooks
 Agent.Execution.NativeEngineering
+Agent.Execution.NativeRea
+Agent.Execution.McpIdentity
 Agent.Desktop.Project
 Agent.Desktop.ModelSettings
 Agent.Desktop.Session
@@ -38,6 +40,9 @@ Agent.Tools.Rea
 Agent.Tools.ReaCollections
 Agent.Tools.ReaManaged
 Agent.Tools.ReaEvidence
+Agent.Tools.ReaCapacity
+Agent.Tools.ReaService
+Agent.Tools.ReaProof
 Agent.Tools.ReaBatch
 Agent.Tools.Web25
 Agent.Tools.Assets25

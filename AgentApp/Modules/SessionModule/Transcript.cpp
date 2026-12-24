@@ -29,6 +29,8 @@ QString toolText(const QJsonObject& item) {
     const auto kind = item["type"].toString();
     const auto name = item["tool"].toString(item["name"].toString(kind));
     QStringList parts{name};
+    if (kind == "mcpToolCall" && !item["server"].toString().isEmpty())
+        parts[0].prepend(item["server"].toString() + QStringLiteral(" · "));
     const auto status = item["status"].toString();
     if (!status.isEmpty()) parts[0] += " · " + status;
     auto add = [&](const QString& text) {

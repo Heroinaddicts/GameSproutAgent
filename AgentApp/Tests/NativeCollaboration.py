@@ -191,8 +191,8 @@ class Exchange:
             if "probe" not in outputs:
                 assert not delivered("note", self.ROOT, self.FRESH, "MESSAGE")
                 self.sampling.set()
-                assert any(t.get("name") == "rea_inspect" for t in request["tools"])
-                result = "probe", self.call("probe", "rea_inspect", {"path": "sample.txt"})
+                assert any(t.get("name") == "fixture_probe" for t in request["tools"])
+                result = "probe", self.call("probe", "fixture_probe", {"path": "sample.txt"})
             else:
                 assert json.loads(outputs["probe"]) == {"sample": "child-inspected-file"}
                 assert delivered("note", self.ROOT, self.FRESH, "MESSAGE"), "send_message text missing"

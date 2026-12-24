@@ -239,6 +239,12 @@ bool unassignedRoot(const QJsonObject& thread, const QString& root) {
         && thread["ephemeral"] == false && (source == "vscode" || source == "appServer")
         && pathKey(nativePath(thread["cwd"].toString())) == pathKey(root);
 }
+
+void removeRow(QList<AgentProject>& projects, qsizetype index, QString& selected) {
+    const bool active = projects.at(index).id == selected;
+    projects.removeAt(index);
+    if (active) selected = projects.isEmpty() ? QString{} : projects.at(qMin(index, projects.size()-1)).id;
+}
 }
 
 struct ProjectModule::Listing {
@@ -254,7 +260,7 @@ struct ProjectModule::Change {
     QStringList hints, toRead;
     QJsonArray threads;
     bool submitted = false, activate = false;
-    bool removing = false, archived = false, invalidated = false;
+    bool removing = false, archived = false, invalidated = false, deletionSeen = false;
     QString ancestor;
     QStringList roots;
     QSet<QString> members, changedThreads;
@@ -397,7 +403,25 @@ bool ProjectModule::Launch(AgentApp::AgentModuleApi* api) {
         if (!request.isUndefined()) return;
         if (method == "client/ready") Connection(true, {});
         else if (method == "client/disconnected") Connection(false, params["message"].toString());
-        else if (method == "project/changed" && adapter_->Ready()) Refresh();
+        else if (method == "project/changed" && adapter_->Ready()) {
+            if (params["changeType"] == "deleted") {
+                // Codex commits the deletion and notifies before replying. No
+                // later authorization may use a pre-delete list or project.
+                listing_.reset();
+                const auto id = params["projectId"].toString();
+                QString error;
+                const auto index = FindProject(id, error);
+                if (index >= 0) {
+                    if (change_ && change_->removing && change_->submitted && change_->project.id == id)
+                        change_->deletionSeen = true;
+                    auto next = projects_;
+                    auto selected = activeId_;
+                    removeRow(next, index, selected);
+                    Publish(std::move(next), selected);
+                }
+            }
+            Refresh();
+        }
         else if (method == "thread/project/updated" && change_ && !change_->submitted
                  && !params["projectId"].isNull()) {
             // The store's import RPC accepts arbitrary existing IDs. Do not
@@ -712,10 +736,10 @@ void ProjectModule::Write(const QString& method, QJsonObject params) {
         const auto& expected = op->project;
         const auto index = expected.id.isEmpty() ? -1 : FindProject(expected.id, error);
         if (method == "project/delete") {
-            if (index < 0 || !result.isEmpty()) return Complete(QStringLiteral("无法确认项目移除结果。"));
-            next.removeAt(index);
-            if (selected == expected.id)
-                selected = next.isEmpty() ? QString{} : next.at(qMin(index, next.size()-1)).id;
+            if (!result.isEmpty()) return Complete(QStringLiteral("无法确认项目移除结果。"));
+            if (op->deletionSeen) return Complete();
+            if (index < 0) return Complete(QStringLiteral("无法确认项目移除结果。"));
+            removeRow(next, index, selected);
         } else {
             AgentProject actual;
             if (!decodeProject(result["project"].toObject(), actual)

@@ -155,7 +155,7 @@ def verify_installation(root, arch):
     return node, package, flags, env
 
 
-def run(root, entries, unpack, verify, description, *, verify_target=None):
+def run(root, entries, unpack, verify, description, *, verify_target=None, verify_published=None):
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--arch", required=True, choices=("arm64", "x64"))
     parser.add_argument("--root", type=Path, default=root)
@@ -213,6 +213,12 @@ def run(root, entries, unpack, verify, description, *, verify_target=None):
                 stack.close()
                 verify_target(candidate, args.arch)
                 candidate.rename(root)  # Windows rename cannot overwrite an existing entry.
+                if verify_published:
+                    # NTFS can deliver deferred directory last-write notifications
+                    # on first traversal after publishing a newly populated tree.
+                    # Authenticate the final namespace before handing it to the
+                    # client's strict change watch. Never relaunch the CLI here.
+                    verify_published(root, args.arch)
         elif args.install or args.verify:
             verify_target(root, args.arch)
     target = root if args.install or args.verify else args.from_runtime or args.packages
@@ -221,6 +227,7 @@ def run(root, entries, unpack, verify, description, *, verify_target=None):
 
 if __name__ == "__main__":
     try:
-        run(ROOT, packages, extract, backend.verify_runtime, __doc__, verify_target=verify_installation)
+        run(ROOT, packages, extract, backend.verify_runtime, __doc__,
+            verify_target=verify_installation, verify_published=verified_cli)
     except (OSError, ValueError, tarfile.TarError) as exc:
         raise SystemExit(f"Windows REA: {exc}") from exc

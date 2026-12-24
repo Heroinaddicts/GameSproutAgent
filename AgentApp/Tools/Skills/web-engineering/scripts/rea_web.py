@@ -190,7 +190,7 @@ class Analysis:
             env["REA_WABT_BIN_DIRECTORY"] = str(binaries)
         cmd = [*self.command(operation in WORKERS, browser, binaries), self.package / "scripts/rea.mjs",
                operation.replace("_", "-"), *arguments, "--json", "--no-retain"]
-        data = json.loads(dotnet.capture(cmd, self.work, env))
+        data = json.loads(dotnet.capture_rea(cmd, self.work, env))
         if binaries:
             wabt()
         if (data.get("operation") != operation or data.get("evidence_format") != 2
@@ -206,8 +206,9 @@ class Analysis:
 
     def domain(self, script, data):
         cmd = [*self.command(), "--input-type=module", "--eval", script, self.package]
-        result = subprocess.run(cmd, env=self.env, cwd=self.work, input=data, capture_output=True,
-                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
+        with backend.rea_lease(15) as remaining:
+            result = subprocess.run(cmd, env=self.env, cwd=self.work, input=data, capture_output=True,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=remaining())
         if result.returncode:
             raise Refused("REA rejected the static input")
         return json.loads(result.stdout)

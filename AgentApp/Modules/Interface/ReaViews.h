@@ -7,9 +7,10 @@
 #include <QString>
 #include <QStringView>
 
-// The workbench and the native dynamic tool use the same public view IDs.
+// The workbench and the native MCP tool use the same public view IDs.
 // A catalog entry is metadata only. It never supplies executable code.
 namespace ReaViews {
+inline constexpr int MaxInputBytes=32*1024*1024;
 struct Entry { QString id, label, group, description; };
 
 inline const QList<Entry>& all() {

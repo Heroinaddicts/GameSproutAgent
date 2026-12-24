@@ -21,7 +21,7 @@ class EngineeringView final : public AgentApp::IAgentView {
     IModelSettings* settings_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     ICodexAdapterModule* adapter_ = nullptr;
-    enum Stage { Project, Create, Isolation, Skills, Status, Search, Read, Workflows,
+    enum Stage { Project, Create, Isolation, Skills, Status, Echo, Search, Read, Workflows,
                  OtherTool, OtherResource, Confirm, Submit, InFlight, Reconnecting,
                  Answer, Finished } stage_ = Project;
     QElapsedTimer clock_;
@@ -116,8 +116,10 @@ class EngineeringView final : public AgentApp::IAgentView {
             if (!waiting_ || stage_ != current) return fail("unexpected native reply");
             if (current == OtherTool || current == OtherResource) {
                 if (error.isEmpty() && result["isError"] != true) return fail("unapproved access succeeded");
-                if (error.contains("-32601") || (current == OtherTool && error.contains("-32602")))
-                    return fail("invalid negative control: " + error);
+                // A scoped server without any resources must not implement resources/read.
+                // Its published catalog and a successful request after this denial are checked too.
+                if (current == OtherTool && error.contains("-32601"))
+                    return fail("missing tools/call in the negative control");
                 if (!result["structuredContent"].toObject().isEmpty() || !result["contents"].toArray().isEmpty())
                     return fail("denied call returned data");
                 evidence_[current == OtherTool ? "deniedTool" : "deniedResource"] = true;
@@ -125,6 +127,13 @@ class EngineeringView final : public AgentApp::IAgentView {
                 if (!error.isEmpty()) return fail(error);
                 if (current == Status) {
                     evidence_["status"] = result;
+                } else if (current == Echo) {
+                    const auto value = QStringLiteral("echo-回环-") + phase_;
+                    if (result["isError"].toBool() ||
+                        !result["structuredContent"].isObject() || result["structuredContent"].toObject() != QJsonObject{{"text",value}} ||
+                        !result["content"].isArray() || result["content"].toArray() != QJsonArray{QJsonObject{{"type","text"},{"text",value}}})
+                        return fail("wrong independent fixture result");
+                    evidence_["echo"] = value;
                 } else {
                     if (result["isError"].toBool()) return fail("guidance call failed");
                     const auto data = result["structuredContent"].toObject();
@@ -276,13 +285,28 @@ class EngineeringView final : public AgentApp::IAgentView {
         case Status: {
             const auto status = adapter_->McpStatus(thread_);
             if (status["status"] == "starting") return;
+            if (phase_ != "restart") {
+                const auto servers = status["servers"].toArray();
+                if (servers.size() != 2) return fail("trusted second service not registered");
+                for (const auto& row : servers)
+                    if (row.toObject()["status"] == "starting") return;
+            }
+            for (const auto& row : status["servers"].toArray()) {
+                const auto peer = row.toObject();
+                qInfo() << "MCP service" << peer["name"].toString() << peer["status"].toString()
+                        << peer["tools"].toArray();
+            }
+            qInfo() << "MCP matches listener" << (observed_.value(thread_) == status)
+                    << "session" << (state["mcpStatus"].toObject() == status);
             if (status["threadId"] != thread_ || status["status"] != "ready" ||
                 observed_.value(thread_) != status || state["mcpStatus"].toObject() != status)
                 return fail("MCP status missing or inconsistent with selected thread");
             evidence_["mcpStatus"] = status;
             // Independently inspect the full native inventory (including resources).
-            return request("mcpServerStatus/list", {{"threadId", thread_}}, Search);
+            return request("mcpServerStatus/list", {{"threadId", thread_}}, phase_ == "restart" ? Search : Echo);
         }
+        case Echo: return request("mcpServer/tool/call", {{"threadId",thread_},{"server","fixture"},
+            {"tool","echo"},{"arguments",QJsonObject{{"text",QStringLiteral("echo-回环-")+phase_}}}}, Search);
         case Search: return tool("search_guidance", {{"query", "managed"}, {"limit", 1}}, Read);
         case Read: return tool("read_guidance_section", {{"locator", locator_}}, Workflows);
         case Workflows: return tool("guided_workflows", {{"action", "list"}}, OtherTool);

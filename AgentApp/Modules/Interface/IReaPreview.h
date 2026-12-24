@@ -6,7 +6,7 @@
 #include <functional>
 #include <memory>
 
-// Both local previews and native tool requests enter and complete on the host thread.
+// Preview requests and callbacks run on the host thread. Use a distinct sessionId per window.
 class IReaPreview {
 public:
     using Completion = std::function<void(bool, QString)>;

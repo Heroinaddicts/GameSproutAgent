@@ -1,8 +1,10 @@
-"""Private skill binding for the same embedded REA client as the desktop preview."""
+"""Private skill binding for the embedded REA SDK client."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import threading
@@ -12,12 +14,17 @@ class Refused(Exception):
     """Never include provider text or local paths in public diagnostics."""
 
 
-def runner():
-    script = Path(__file__).resolve().with_name("rea_mcp.mjs")
+def sibling(name):
+    script = Path(__file__).resolve().with_name(name)
     info = script.lstat()
     if (script.is_relative_to(Path.cwd().resolve()) or not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1 or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise Refused("Use the installed REA client outside the project")
+    return script, info
+
+
+def runner():
+    script, info = sibling("rea_mcp.mjs")
     with script.open(encoding="utf-8") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise Refused("The REA client changed during startup")
@@ -47,32 +54,38 @@ class Service:
                         "--input-type=module", "--eval", script, package, *sorted(self.allowed)]
 
     def __enter__(self):
-        self.process = subprocess.Popen(self.command, cwd=self.home, env=self.env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        creationflags=subprocess.CREATE_NO_WINDOW)
-        self.deadline = threading.Timer(self.seconds, self.process.kill)
-        try:
+        # A retained Evidence session can span many calls. Own one lease
+        # until the worker has stopped, including on failed initialization.
+        with ExitStack() as stack:
+            shared, _ = sibling("backend.py")
+            lease = runpy.run_path(str(shared))["rea_lease"]
+            remaining = stack.enter_context(lease(self.seconds))
+            self.process = subprocess.Popen(self.command, cwd=self.home, env=self.env, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            creationflags=subprocess.CREATE_NO_WINDOW)
+            self.deadline = None
+            stack.callback(self._close)
+            self.deadline = threading.Timer(remaining(), self.process.kill)
             self.deadline.start()
             if self._receive().get("ready") is not True:
                 raise Refused("Unable to initialize the packaged REA service")
+            self._resources = stack.pop_all()
             return self
-        except BaseException:
-            self._close()
-            raise
 
     def _close(self):
         try:
             self.process.stdin.close()
             self.process.wait(timeout=10)
         finally:
-            self.deadline.cancel()
+            if self.deadline is not None:
+                self.deadline.cancel()
             if self.process.poll() is None:
                 self.process.kill()
                 self.process.wait()
             self.process.stdout.close()
 
     def __exit__(self, exc_type, exc, traceback):
-        self._close()
+        self._resources.close()
         if exc_type is None and self.process.returncode:
             raise Refused("The isolated REA service did not close normally")
 

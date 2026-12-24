@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 from CheckRealClient import Responses, message
-from DesktopFixture import arguments, handle_project, run, ENGINEERING_SKILLS, GUIDANCE_TOOLS
+from DesktopFixture import arguments, handle_project, run, ENGINEERING_SKILLS, REA_TOOLS
 from ReaInspection import configure_runtime
 
 
@@ -55,7 +55,7 @@ def isolation_peer(root):
             else:
                 assert queries == 4
                 send(id=req["id"], result=dict(data=[dict(name="rea", environmentId=None,
-                     runtimeStatus="connected", toolsError=None, tools={n: dict(name=n) for n in GUIDANCE_TOOLS})],
+                     runtimeStatus="connected", toolsError=None, tools={n: dict(name=n) for n in REA_TOOLS})],
                      nextCursor=None))
             continue
         if handle_project(root, req, send) or method == "initialized":
@@ -66,7 +66,8 @@ def isolation_peer(root):
         elif method in {"thread/list", "skills/list"}:
             result = dict(data=[], nextCursor=None)
         elif method == "thread/start":
-            assert set(params["config"]["mcp_servers"]["rea"]["enabled_tools"]) == GUIDANCE_TOOLS
+            assert "dynamicTools" not in params
+            assert set(params["config"]["mcp_servers"]["rea"]["enabled_tools"]) == REA_TOOLS
             parent = dict(id="parent", projectId=params["projectId"], cwd=params["cwd"], source="vscode",
                           status=dict(type="idle"), modelProvider=params["modelProvider"])
             child = dict(parent, id="child", parentThreadId="parent", source=dict(subAgent="other"),
@@ -91,6 +92,11 @@ class SkillResponses(Responses):
             phase = PHASES[len(peer.seen)]
             assert all(thread != old_thread and turn != old_turn for old_thread, old_turn in peer.seen)
             peer.seen.append((thread, turn))
+        namespaces = {tool["name"]: [entry["name"] for entry in tool["tools"]]
+                      for tool in request["tools"] if tool["type"] == "namespace"}
+        assert sorted(namespaces["mcp__rea"]) == sorted(REA_TOOLS)
+        assert namespaces.get("mcp__fixture") == (None if phase == "restart" else ["echo"])
+        assert not any(t.get("name") == "rea_inspect" for t in request["tools"])
         texts = [part["text"].replace("\r\n", "\n") for entry in request["input"]
                  if entry.get("role") == "user" for part in entry["content"]
                  if part.get("type") == "input_text"]
@@ -133,7 +139,7 @@ def exercise(args, root, peer):
     records = []
     for launch in ("first", "restart"):
         env["AGENT_ENGINEERING_PHASE"] = launch
-        child = run(args, root, env=env, timeout=75)
+        child = run(args, root, env=env, timeout=75, mcp_fixture=launch == "first")
         line, = [row for row in child.stdout.splitlines() if row.startswith(b"NATIVE_ENGINEERING ")]
         assert sentinel.read_bytes() not in child.stdout + child.stderr
         summary = json.loads(line.partition(b" ")[2])
@@ -158,17 +164,29 @@ def exercise(args, root, peer):
         assert names == ENGINEERING_SKILLS, names
         status = result["status"]
         assert not status.get("nextCursor")
-        server, = status["data"]
-        assert server["name"] == "rea" and set(server["tools"]) == GUIDANCE_TOOLS, server.keys()
+        active = result["phase"] != "restart"
+        assert sorted(s["name"] for s in status["data"]) == (["fixture", "rea"] if active else ["rea"])
+        server, = [s for s in status["data"] if s["name"] == "rea"]
+        if active:
+            fixture, = [s for s in status["data"] if s["name"] == "fixture"]
+            assert list(fixture["tools"]) == ["echo"] and fixture["runtimeStatus"] == "connected"
+            assert fixture["environmentId"] is None and fixture["toolsError"] is None
+            assert result["echo"] == "echo-回环-" + result["phase"]
+        else:
+            assert "echo" not in result
+        assert server["name"] == "rea" and set(server["tools"]) == REA_TOOLS, server.keys()
         assert server["environmentId"] is None and server["runtimeStatus"] == "connected"
         assert server["toolsError"] is None
         observed = result["mcpStatus"]
-        assert set(observed) == {"threadId", "status", "tools", "message"}
+        assert set(observed) == {"threadId", "status", "tools", "message", "servers"}
+        expected = [dict(name="rea", status="ready", tools=observed["tools"])]
+        if active:
+            expected.insert(0, dict(name="fixture", status="ready", tools=["echo"]))
+        assert sorted(observed["servers"], key=lambda s: s["name"]) == expected
         assert observed["threadId"] == result["thread"] and observed["status"] == "ready"
         assert observed["message"].strip() and sorted(observed["tools"]) == sorted(server["tools"])
         assert server["resources"] == []
-        template, = server["resourceTemplates"]
-        assert template["uriTemplate"] == "rea://evidence/{evidence_id}", template
+        assert server["resourceTemplates"] == [], "the scoped frontend must not expose the full REA backend"
         assert result["deniedTool"] and result["deniedResource"]
         search, section = result["search"], result["section"]
         assert search["status"] == "matches" and search["query"] == "managed"

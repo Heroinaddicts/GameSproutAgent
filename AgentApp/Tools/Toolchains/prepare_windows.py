@@ -232,17 +232,18 @@ def qt(a, env):
     for prefix in ([a.qt] if a.qt else candidates):
         if not all((prefix / name).is_file() for name in ("lib/cmake/Qt6/Qt6Config.cmake",
                     "lib/cmake/Qt6Widgets/Qt6WidgetsConfig.cmake", "lib/cmake/Qt6Concurrent/Qt6ConcurrentConfig.cmake",
+                    "lib/cmake/Qt6Network/Qt6NetworkConfig.cmake",
                     "lib/cmake/Qt6Core/Qt6CoreConfig.cmake", "lib/cmake/Qt6Gui/Qt6GuiConfig.cmake",
                     "bin/windeployqt.exe", "bin/moc.exe",
                     "bin/uic.exe", "bin/rcc.exe", "plugins/platforms/qoffscreen.dll", "plugins/platforms/qwindows.dll")):
             continue
         machine = codex.PE_MACHINES[a.arch]
         for name in ("bin/Qt6Core.dll", "bin/Qt6Gui.dll", "bin/Qt6Widgets.dll", "bin/Qt6Concurrent.dll",
-                     "plugins/platforms/qoffscreen.dll", "plugins/platforms/qwindows.dll"):
+                     "bin/Qt6Network.dll", "plugins/platforms/qoffscreen.dll", "plugins/platforms/qwindows.dll"):
             codex.digest(prefix / name, machine)
         a.qt = prefix
         return prefix
-    raise ValueError(f"Set -Qt to the Qt 6 MSVC {a.arch} Widgets/Concurrent prefix including host tools, DLLs and platform plugins")
+    raise ValueError(f"Set -Qt to the Qt 6 MSVC {a.arch} Widgets/Concurrent/Network prefix including host tools, DLLs and platform plugins")
 
 
 def foundation_digest(prefix, pin, triplet):
@@ -405,6 +406,7 @@ def destinations(a):
     for path in (a.builddir, a.engineering, a.runtime, a.platformroot, a.foundationdeps / "vcpkg", a.cargo_home, a.host,
                  a.builddir / "Launcher/engineering/Release/installed.json", a.builddir / "codex-release-target",
                  a.builddir / "CMakeFiles", a.builddir / "CMakeCache.txt", a.host.parent / "codex-runtime",
+                 a.builddir / "rea/Release", a.host.parent / "AgentReaMcp", a.host.parent / "AgentReaService.exe",
                  a.host.parent / "EngineeringTools"):
         absolute(str(path))
     if any(a.builddir.is_relative_to(path) for path in
@@ -483,6 +485,21 @@ def installed(a, env, check):
         check("Codex installation", check_runtime)
     else:
         print("[PENDING] Codex not deployed; run Prepare")
+    if built or os.path.lexists(a.host.parent / "AgentReaService.exe") or os.path.lexists(a.host.parent / "AgentReaMcp"):
+        def verify_rea_service():
+            service = a.host.parent / "AgentReaService.exe"
+            codex.digest(service, codex.PE_MACHINES[a.arch])
+            run([sys.executable, "-I", "-S", "-B", APP / "CMake/StageRea.py", "--verify",
+                 "--bin", a.host.parent, "--build", a.builddir / "rea/Release"], env, capture=True)
+            if built:
+                host = a.host.read_bytes()
+                for path in (service, a.host.parent / "AgentReaMcp/server.mjs"):
+                    if codex.digest(path).encode("ascii") not in host:
+                        raise ValueError(f"Release host was not linked with the current digest for {path.name}")
+            return service
+        check("REA service and MCP", verify_rea_service)
+    else:
+        print("[PENDING] REA service not deployed; run Build")
     if built or (a.host.parent / "AgentSkills").exists():
         def verify_skills():
             if not {"dotnet", "compiler", "rc", "cmake"}.issubset(a.programs):

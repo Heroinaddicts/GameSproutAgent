@@ -1,6 +1,6 @@
 # AgentApp 当前架构
 
-AgentApp 提供项目导航、模型设置、原生会话界面和 REA 静态分析。配套的 GameSproutCodex App Server 负责代理运行。工作台如何使用见[原生开发流程](AgentApp原生开发流程.md)，开发职责见[开发组分工](AgentApp开发组分工.md)。
+AgentApp 提供项目导航、模型设置、原生会话界面和 REA 只读预览入口。配套的 GameSproutCodex App Server 负责代理运行。工作台如何使用见[原生开发流程](AgentApp原生开发流程.md)，开发职责见[开发组分工](AgentApp开发组分工.md)。
 
 ## 一次发送的路径
 
@@ -14,10 +14,12 @@ flowchart LR
     Native <--> Provider["用户选择的 Responses 服务"]
     Native --> Child["原生子代理"]
     Native --> Workspace["内核工具与工作区"]
-    Adapter --> REA["rea_inspect"]
-    UI --> REA
-    Native --> Guides["REA MCP 指南"]
+    Native --> MCP["REA MCP · 分析与指南"]
+    MCP -->|rea_inspect| REA["独立 REA 执行服务"]
+    UI -->|本地预览| REA
     Native --> Skills["工程技能与原生命令"]
+    REA --> Capacity["系统共享的 REA 资源限额"]
+    Skills -->|使用 REA 时| Capacity
 ```
 
 1. 桌面端选定项目根、模型及权限。协议层只启动受控位置的配套内核，经标准输入输出进行初始化。
@@ -50,7 +52,8 @@ flowchart LR
 | [ProjectModule](../AgentApp/Modules/ProjectModule) | 读取和更新原生项目，核对工作区路径，保存界面选择、管理模型设置并同步公开服务目录。 |
 | [CodexAdapterModule](../AgentApp/Modules/CodexAdapterModule) | 受控运行包、连接握手、请求与回复配对、事件转发、模型配置和专业工具注册。 |
 | [SessionModule](../AgentApp/Modules/SessionModule) | 保存界面选择，读取原生线程及历史，展示原生父子关系、当前回合和待回复请求。 |
-| [ToolRunModule](../AgentApp/Modules/ToolRunModule) | 提供 REA 专业分析扩展，校验项目范围、工具输入、运行资源和返回内容。 |
+| [ToolRunModule](../AgentApp/Modules/ToolRunModule) | 连接独立 REA 服务，核实项目授权，转交本地预览请求和取消操作。 |
+| [AgentReaService](../AgentApp/Tools/REA/Service) | 按授权接收分析请求，复核项目和输入快照，分配资源并返回允许展示的字段。 |
 | [SessionUI](../AgentApp/Views/SessionUI) | 中文工作台、项目及会话树、对话、技能、审批、模型设置、手动 REA 预览。 |
 
 ### 项目与会话归属
@@ -118,18 +121,21 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 [REA](../AgentApp/Tools/REA/README.md) 按数据来源接入。
 
 - 受控工具使用[统一运行包声明](../AgentApp/Tools/Skills/dotnet-engineering/scripts/ReaRuntime.def)，安装、工程技能和宿主校验同一份配套版本、位置与摘要。校验失败不能改用环境中的替代程序。
-- 查阅资料时，适配器在新建、恢复和派生线程时传入原生 `mcp_servers.rea` 配置。Codex 通过 `enabled_tools` 开放指南搜索、章节阅读和工作流程查询。授权、目录分类和服务就绪核对使用同一份[指南声明](../AgentApp/Modules/Shared/ReaGuidance.h)。缺少[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)时普通会话仍可使用。
-- 指南状态来自当前线程的 `mcpServer/startupStatus/updated` 和 `mcpServerStatus/list`。适配器核对服务和实际工具清单，丢弃旧连接的迟到回执。线程尚未核对时单独标示。此状态只描述会话指南，本地文件预览和工程技能独立检查各自的依赖。
-- [官方目录](../AgentApp/Modules/ToolRunModule/ReaInspect.h)读取[宿主平台映射](../AgentApp/Modules/Shared/ReaHosts.def)。[生成脚本](../AgentApp/Modules/ToolRunModule/rea_hosts.mjs)从锁定 REA 的平台元数据导出映射，验证时重新生成并对照。工作台的工具下拉取[平台与入口说明](../AgentApp/Modules/Shared/ReaCatalogLabels.h)中 `hostSupported(id)` 与 `ReaViews::officialEntry(id)` 的交集。Windows 下 `inventory` 空查询显示 265 项，`platform_hidden=20`。完整目录 `all:` 显示 285 项，仅本地预览 `available:` 显示 64 项，后两者隐藏数均为零。筛选不改变 `official_tools=285`、`official_groups=19` 和 `available_views=16`。PE 导入表、原生导出表和 PE 资源清单统一通过 `inspect_pe_imports`、`inspect_native_exports` 和 `inspect_pe_resources` 查询。
+- 适配器通过原生 `mcp_servers.rea` 注册受控 stdio 服务。默认向获授权的普通 Agent 提供 `rea_inspect` 和[三项指南](../AgentApp/Modules/Shared/ReaGuidance.h)，无需加载技能。缺少[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)时普通会话仍可使用。
+- 会话中的 REA MCP 状态来自当前线程的 `mcpServer/startupStatus/updated` 和 `mcpServerStatus/list`。适配器核对服务和实际工具清单，丢弃旧连接的迟到回执。线程尚未核对时单独标示。本地预览和工程技能各自检查所需依赖。
+- [官方目录](../AgentApp/Tools/REA/Service/ReaInspect.h)读取[宿主平台映射](../AgentApp/Modules/Shared/ReaHosts.def)。[生成脚本](../AgentApp/Modules/ToolRunModule/rea_hosts.mjs)从锁定 REA 的平台元数据导出映射，验证时重新生成并对照。工作台的工具下拉取[平台与入口说明](../AgentApp/Modules/Shared/ReaCatalogLabels.h)中 `hostSupported(id)` 与 `ReaViews::officialEntry(id)` 的交集。Windows 下 `inventory` 空查询显示 265 项，`platform_hidden=20`。完整目录 `all:` 显示 285 项，仅本地预览 `available:` 显示 64 项，后两者隐藏数均为零。筛选不改变 `official_tools=285`、`official_groups=19` 和 `available_views=16`。PE 导入表、原生导出表和 PE 资源清单统一通过 `inspect_pe_imports`、`inspect_native_exports` 和 `inspect_pe_resources` 查询。
 - 返回摘要和受限的当前页，后续页使用 `next_offset`。等价分析复用以项目、会话、操作和输入快照一致为前提，不能跨授权范围使用证据。当前页的行数不能代替原生报告的分析范围。
 - `capabilities[id]` 的 `host_supported` 只描述平台匹配，`callable` 表示能否直接预览。`channel` 标出 `preview`、`native-mcp`、`skill` 或 `index`，`scope` 和 `description` 说明适用范围。非预览状态包括 `platform-unavailable`、`native-mcp-only`、`skill-only` 和 `index-only`。工程技能对应 21 项官方能力，包括 `trace_web_module_imports` 和 `decode_interface_builder`。列入目录不会授予执行权限。
-- 新线程的 `dynamicTools` 注册一个 `rea_inspect`，声明输入和成功结果的公共字段。原生 V2 子代理继承动态工具，适配器根据子代理活动或父线程标识绑定项目。`item/tool/call` 成功时按原请求 ID 返回 `success=true` 与 `structuredContent` 对象，失败时返回 `success=false` 与 `errorMessage`。工具错误保留错误码及安全说明。[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)生成对应文本并处理后续回合。手动预览复用相同的授权与分析，直接显示本地结果，无需模型回合。项目文件内容按不可信数据展示。
-- 工作台和工程技能共用[配套 MCP 客户端](../AgentApp/Tools/Skills/dotnet-engineering/scripts/rea_mcp.mjs)。客户端通过 SDK 的内存传输调用本地 REA 服务，REA 管理证据标识和工具执行。宿主控制输入、允许的操作和进程权限。普通文件预览不给予后端程序启动权限。
-- 查询分析详情和应用图时，工具在同一个 REA 会话内生成来源记录，再以 REA 返回的标识查询。托管图使用程序集、成员和互操作声明三种来源。[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定来源、可用筛选条件和可展示字段。工具模块按项目及原生线程或独立预览窗口隔离结果，每次重新核对输入。服务实例和文件快照只供短时复用，不保存独立证据库。
+- [原生注册](../AgentApp/Modules/CodexAdapterModule/NativeMcp.h)绑定已核实的根会话和项目，后代由内核继承相应配置。宿主仅向本次 [REA MCP 前端](../AgentApp/Tools/REA/Mcp/server.mjs)提供私有连接和授权。指南由前端调用配套 REA 接口。`rea_inspect` 与手动预览共用执行服务，服务复核项目和文件，工具参数不能指定其他项目或会话。预览无需模型或已加载会话，项目内容始终按不可信数据展示。
+- 调用和取消遵循协商后的 MCP 能力。普通调用在原请求上返回结果。复用连接时，各调用只在所属连接租约的范围内操作，释放租约会取消本租约中的未完成工作。双方协商 Tasks 扩展后，前端在同一连接和调用身份下提供任务状态、结果和取消，客户端不补发调用。
+- 执行服务和工程技能共用[配套 MCP 客户端](../AgentApp/Tools/Skills/dotnet-engineering/scripts/rea_mcp.mjs)，通过 SDK 内存传输调用 REA。REA 管理证据标识和工具执行。普通预览不给予工程后端的启动权限。
+- 查询分析详情和应用图时，工具在同一个 REA 会话内生成来源记录，再以 REA 返回的标识查询。托管图使用程序集、成员和互操作声明三种来源。[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定来源、可用筛选条件和可展示字段。执行服务按项目及原生线程或独立预览窗口隔离结果，每次重新核对输入。服务实例和文件快照只供短时复用，不保存独立证据库。
 - 两个 .NET 资料操作沿用 `rea_inspect` 的双文件输入。`path` 是托管程序集，`other` 是项目内的 JSON 资料。原生接口核对使用本次 `inspect_managed_native_boundaries` 返回的声明和外部完整观察记录。重建导入使用本次 `inspect_managed_members` 返回的成员记录和外部工具输出。托管侧引用由当前 REA 服务提供，不能从资料文件指定。REA 负责证据校验、判定覆盖范围、匹配方法及标注推断。工具回执只保留核对所需的摘要和计数，不把资料正文写进会话。
 - Flutter 构建摘要和 Dart AOT 声明使用 REA 自己的 APK 临时副本。这两项操作各自使用隔离目录，只允许写入其私有子目录。项目文件、输入快照和运行包保持只读。结果保留 REA 的覆盖状态。Dart 快照版本候选数量不用于推算 SDK 发布版本。
 
 [工程技能与工具链](../AgentApp/Tools/Toolchains/README.md)随程序部署。适配器在初始化后用 `skills/extraRoots/set` 注册校验过的技能根。技能发现、加载及命令审批由 Codex 负责。工程脚本调用对应编译器、测试器或格式检查器，独立于 REA 文件预览。技能不会自动安装依赖或在后台发起构建。
+
+[服务调度](../AgentApp/Tools/REA/Service/Dispatcher.h)将轻量目录查询与文件分析分开，按项目、来源和线程分配机会。在 Windows 上，[执行服务](../AgentApp/Tools/REA/Service/Resources.h)与[工程脚本](../AgentApp/Tools/Skills/dotnet-engineering/scripts/backend.py)用同一组本机会话命名事件限制并发。按逻辑处理器、物理内存和当前可用内存决定准入数量。工程脚本等待占用原有时限。每个 REA 子进程或 SDK 会话只占一份资源，关闭后释放。资源占用不授予项目访问权，独立脚本不使用桌面会话的授权。
 
 Windows 工程技能按任务调用受控工具。下列入口需要对应的本机依赖和项目授权。它们不增加会话 MCP 的允许清单。
 
@@ -164,7 +170,7 @@ Windows 上的 [.NET 工程技能](../AgentApp/Tools/Skills/dotnet-engineering/S
 
 工作台按用户操作请求 `model/list`，默认服务的图像生成和联网搜索能力来自 `modelProvider/capabilities/read`。内核也可能在后台刷新默认服务的模型目录。服务失败时，工作台依据原生错误类型、状态码和重试事件显示提示，隐藏服务错误原文。内核仍可能记录服务返回的内容，服务端应避免回显凭据。
 
-正式宿主和测试宿主使用不同的运行配置入口。运行包由主仓锁定的子模块提交、Cargo 构建记录和文件摘要共同验证。正式宿主不从系统 PATH 查找替代内核。配套内核的插件市场会自动发起网络同步，当前关闭该功能。AgentApp 自身的 Qt 模块和 REA 动态工具仍可用。参见[运行包流程](../AgentApp/Tools/Codex/README.md)。
+正式宿主和测试宿主使用不同的运行配置入口。运行包由主仓锁定的子模块提交、Cargo 构建记录和文件摘要共同验证。正式宿主不从系统 PATH 查找替代内核。配套内核的插件市场会自动发起网络同步，当前关闭该功能。AgentApp 自身的 Qt 模块和 受控 REA MCP 服务仍可用。参见[运行包流程](../AgentApp/Tools/Codex/README.md)。
 
 ### 验收边界
 
