@@ -48,7 +48,7 @@ class SessionModule final : public ISessionModule {
         bool strictReview = false, authRecovery = false;
         void clearReviews() { reviews.clear(); strictReview = authRecovery = false; }
         QJsonObject activityFlags() const;
-        bool queueReady = false, queueLoading = false;
+        bool queueReady = false, queueLoading = false, queueDirty = false;
         AgentActivity activity;
         quint64 lastEvent = 0;
         bool nameUpdated = false;
@@ -57,7 +57,14 @@ class SessionModule final : public ISessionModule {
         bool direct = false;
         bool posting = false;
         bool fresh = false;
+        bool recoveryChecked = false;
         QJsonObject usage, modelReroute, readState, effectiveSandbox;
+        QJsonValue goal{QJsonValue::Undefined};
+        quint64 goalStamp = 0;
+        quint64 goalPending = 0;
+        QString goalError, stopAfterGoal;
+        QJsonArray hookRuns;
+        bool activeGoal() const { return goal.toObject().value("status") == "active"; }
         QString reviewer;
         quint64 readStamp = 0, readPending = 0;
         bool busy() const { return status == "active" || !activeTurn.isEmpty(); }
@@ -65,8 +72,8 @@ class SessionModule final : public ISessionModule {
         QString title(const QString& id) const;
     };
     struct ReleaseCheck {
-        enum Phase { Loaded, Children, ArchivedChildren, Terminals, Queue, Identity, Unsubscribe };
-        QString id;
+        enum Phase { Loaded, Children, ArchivedChildren, Terminals, Queue, Identity, Goal, Unsubscribe };
+        QString id, turn;
         AgentProject project;
         QSet<QString> cursors;
         quint64 waitingView = 0;
@@ -75,6 +82,15 @@ class SessionModule final : public ISessionModule {
     struct QueuePage {
         QList<QueuedInput> rows;
         QSet<QString> ids, cursors;
+    };
+    // Navigation only. Commands always re-evaluate native state and policy.
+    struct Navigation {
+        QJsonArray rows;
+        QHash<QString, qsizetype> positions;
+        QSet<QString> blocked, activityChanges;
+        qint64 revision = 0;
+        bool dirty = true, ready = false, projectsReady = false;
+        QString activeProject;
     };
     // Successful start/resume on this connection only. A fresh thread can
     // have no persisted header yet; a warm resume can dispatch its queue.
@@ -86,14 +102,10 @@ class SessionModule final : public ISessionModule {
         QByteArray service;
         QString root;
         bool subscribed = true;
+        std::shared_ptr<ReleaseCheck> departure;
     };
     enum class OpenStage { Initial, QueueChecked, Interrupted, Recheck };
-    struct Page {
-        QList<QJsonObject> turns;
-        QSet<QString> cursors;
-        QString next;
-        Transcript history;
-    };
+    struct Page;
     struct TreeCheck {
         QString root, project;
         quint64 listing;
@@ -120,6 +132,7 @@ class SessionModule final : public ISessionModule {
         QSet<QString> listed, verifiedEmpty;
         int active = 0;
         bool selected = false;
+        bool notifyPending = false;
     };
     struct Branch {
         QString root;
@@ -184,6 +197,20 @@ class SessionModule final : public ISessionModule {
     void CheckSteerReceipt(const QString& thread, const QString& turn, const QJsonObject& item);
     void CheckSteerQueue(const QString& id, const QList<QueuedInput>& entries);
     void NativeAction(const QString& action, QJsonObject params, Reply done) override;
+    bool CollaborationRoot() const;
+    bool CanResumeThread() const;
+    void CollaborationState(QJsonObject& result, const Thread& thread) const;
+    void CollaborationAction(const QString& action, QJsonObject params, Reply done);
+    void HookAction(QJsonObject params, bool trust, Reply done);
+    void HookEvent(Thread& thread, const QString& method, const QJsonObject& params);
+    void GoalEvent(Thread& thread, const QJsonObject& params, bool cleared);
+    void GoalRequest(const QString& action, QJsonObject params, Reply done);
+    void PauseAndInterrupt(const QString& threadId, const QString& turnId, bool knownActive);
+    void InterruptTurn(const QString& threadId, const QString& turnId);
+    void BeforeResume();
+    void CheckedResume();
+    void BrowseOnly(const QString& reason);
+    void FinishResume(const QString& reason);
     void HistoryNativeAction(const QString& action, QJsonObject params, Reply done);
     void RuntimeNativeAction(const QString& action, QJsonObject params, Reply done);
     void ReadStateChanged(const QString& id, const QJsonObject& state);
@@ -206,6 +233,9 @@ class SessionModule final : public ISessionModule {
     void Removed(QSet<QString> ids);
 
     void Notify();
+    void Publish();
+    void ProjectNavigation() const;
+    void StreamChanged(const QString& id, bool activity);
     void Fail(const QString& reason);
     bool VerifyProject(QString& error) const;
     bool CheckRoot();
@@ -233,6 +263,8 @@ class SessionModule final : public ISessionModule {
     void SettingsUpdated(const QString& id, const QJsonObject& settings);
     void ChangeSettings(const QString& permission, bool plan, bool reconcile, const QString& model = {});
     void ConsiderRelease();
+    void DepartedEvent(const QString& id, const QString& method, const QJsonObject& params);
+    void ScheduleRelease(const std::shared_ptr<ReleaseCheck>& check);
     void ReattachForSettings();
     bool WaitForUnsubscribe();
     void ProbeRelease(const std::shared_ptr<ReleaseCheck>& check, QString cursor = {});
@@ -255,7 +287,7 @@ class SessionModule final : public ISessionModule {
     void Opened(bool create, const QJsonObject& initialPage = {});
     void LoadPage(const QJsonObject& initialPage = {});
     void AcceptPage(const QJsonObject& result);
-    void LoadItems(const std::shared_ptr<Page>& page, const QString& cursor = {});
+    void LoadItems(const std::shared_ptr<Page>& page);
     void PageError(const QString& error);
     void Event(const QString& method, const QJsonObject& params, const QJsonValue& requestId);
     void FileChanges(const QString& thread, const QString& turn, const QString& item,
@@ -273,11 +305,15 @@ class SessionModule final : public ISessionModule {
     quint64 notification_ = 0;
     qsizetype inFlight_ = 0;
     QHash<quint64, std::function<void()>> listeners_;
+    mutable Navigation navigation_;
+    mutable QHash<QString, QString> profilesByProvider_;
+    mutable bool profilesIndexed_ = false;
+    QTimer streamTimer_;
 
     QString path_, preferenceWarning_, error_;
     QString recoveryWarning_, recoveryWarningThread_;
     QJsonObject recoveries_;
-    QSet<QString> loadedRecoveries_, invalidRecoveries_;
+    QSet<QString> invalidRecoveries_;
     QJsonObject selected_, fullAccess_, customAccess_, stoppedTurns_;
     QSet<QString> readOnly_, namedEmpty_;
     bool preferencesReadable_ = true;
@@ -314,6 +350,10 @@ class SessionModule final : public ISessionModule {
     quint64 settingRequest_ = 0;
     QJsonValue effort_;
     QJsonObject pendingSettings_;
+    QString resumeReason_, resumeQueue_;
+    bool hookWritePending_ = false;
+    QJsonValue resumeGoal_;
+    Reply resumeDone_;
     Transcript transcript_;
     QJsonArray requests_, skills_;
 };

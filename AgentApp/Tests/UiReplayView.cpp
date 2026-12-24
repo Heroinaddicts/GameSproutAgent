@@ -8,8 +8,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
-#include <QFontDatabase>
-#include <QFontMetrics>
+#include "ReplayFont.h"
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
@@ -23,49 +22,21 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTextBrowser>
+#include <QTabWidget>
+#include <QTabBar>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 #include <cstdio>
 #include <stdexcept>
-#ifdef Q_OS_WIN
-#include <qt_windows.h>
-#endif
+#include <type_traits>
 
 namespace {
 int currentPhase = 0;
 void check(bool ok, const QString& why) {
     if (!ok) throw std::runtime_error(QStringLiteral("UiReplay phase %1: %2").arg(currentPhase).arg(why).toStdString());
 }
-
-#ifdef Q_OS_WIN
-void installOffscreenFont() {
-    // Qt's offscreen backend has no desktop font collection. Keep this local
-    // to the isolated test process and load only from the Windows font folder.
-    wchar_t directory[MAX_PATH + 1];
-    const auto size = GetWindowsDirectoryW(directory, MAX_PATH + 1);
-    check(size > 0 && size <= MAX_PATH, "cannot locate system font directory");
-    const QDir fonts(QString::fromWCharArray(directory, size) + "/Fonts");
-    for (auto* file : {"msyh.ttc", "simhei.ttf", "simsun.ttc"}) {
-        const auto id = QFontDatabase::addApplicationFont(fonts.filePath(file));
-        if (id < 0) continue;
-        for (const auto& family : QFontDatabase::applicationFontFamilies(id)) {
-            QFont font(family);
-            font.setPixelSize(14);
-            const QFontMetrics metrics(font);
-            if (!metrics.inFont(u'会') || !metrics.inFont(u'话') || !metrics.inFont(u'A')) continue;
-            if (QString::fromLatin1(file) == "msyh.ttc")
-                QFontDatabase::addApplicationFont(fonts.filePath("msyhbd.ttc"));
-            QFontDatabase::addApplicationFont(fonts.filePath("consola.ttf"));
-            QApplication::setFont(font);
-            qApp->setStyleSheet(qApp->styleSheet() + QStringLiteral("\nQWidget { font-family:\"%1\"; }").arg(family));
-            return;
-        }
-    }
-    check(false, "no system font covers both Chinese and Latin");
-}
-#endif
 
 void pointer(QWidget* widget,QEvent::Type type,const QPoint& point) {
     QMouseEvent event(type, QPointF(point), QPointF(widget->mapToGlobal(point)), Qt::LeftButton,
@@ -79,7 +50,7 @@ void click(QWidget* widget, QPoint point = {}) {
         QString::fromLatin1(widget->metaObject()->className()) + " in " +
             (widget->parent() ? widget->parent()->objectName() : QString{}) : widget->objectName();
     check(widget->isVisible() && widget->isEnabled(),QStringLiteral("control %1 unavailable, visible=%2 enabled=%3")
-        .arg(name).arg(widget->isVisible()).arg(widget->isEnabled()));
+        .arg(name + " / " + widget->window()->objectName()).arg(widget->isVisible()).arg(widget->isEnabled()));
     if (point.isNull()) point = widget->rect().center();
     check(widget->rect().contains(point), "offscreen click on " + name);
     pointer(widget,QEvent::MouseButtonPress,point);
@@ -89,14 +60,16 @@ void click(QWidget* widget, QPoint point = {}) {
 class UiReplayView final : public AgentApp::IAgentView {
     enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating,
                  ExplicitProfile, DefaultProfile, GuideStarting, GuideFailed, GuideReady, InventoryHere, InventoryHidden, InventoryAll,
-                 InventorySkill, InventoryPreview, Compose, EditModel, ModelPending, ModelConfirmed,
+                 InventorySkill, InventoryPreview, OpenTools, CreateGoal, EditGoal, DropBudget, PauseGoal,
+                 ResumeGoal, ClearGoal, BoardHome, BoardThreads, BoardReplies, BoardPost, BoardOffset, BoardPart, BoardTotal, BoardSearch,
+                 BoardMore, ShowHooks, CancelHook, TrustHook, TrustSaved, SwitchBoard, LateBoard, Compose, EditModel, ModelPending, ModelConfirmed,
                  SubmissionPending, SubmissionReconnect, SubmissionRestored, SubmissionReview, SubmissionRecovered,
-                 Receipt, Thinking, AuthRecovery, AutomaticReview, HoldRequest, Approve, SessionChoice, ConfirmSession,
+                 Receipt, Thinking, HiddenThinking, RestoredThinking, AuthRecovery, AutomaticReview, HoldRequest, Approve, SessionChoice, ConfirmSession,
                  OptionalQuestion, Ask, Answer, Form, Submit, MissingDiff, HoldDiff, Diff, Decline, Result,
                  Plan, Running, QueueReceipt, FirstQueued, DirectNarrow, DirectPending, DirectAccepted,
                  KeepDraft, AskDirect, ConfirmDirect, SkillDirected, DirectFailed, DirectReview, QueueSkill,
-                 DirectDisconnect, DirectReconnect, DirectResumed, ReviewUnconfirmed, RecoveredDirect,
-                 EditAgain, SelectQueued, ReplacedGuide, ReplacedEdit, DeniedEdit, ReopenQueue, StaleOrder, ChangeText, SavedEdit, RevertedEdit,
+                 DirectDisconnect, DirectReconnect, BrowseQueue, CancelResume, ExplicitResume, DirectResumed, ReviewUnconfirmed, RecoveredDirect,
+                 EditAgain, SelectQueued, QueueRoundTrip, ReplacedGuide, ReplacedEdit, DeniedEdit, ReopenQueue, StaleOrder, ChangeText, SavedEdit, RevertedEdit,
                  MovedUp, MovedDown, KeepQueued, AskAgain, ConfirmGuide,
                  AwaitReceipt, Steered, RecoverQueued, RecoverMessage, ProtectDraft, ReviewAgain, Restore, Dequeued, Stop, Interrupted,
                  ColdRecovery, ColdChild, ColdReturn, ColdReview, ColdRestored, Damaged, DamagedChild, DamagedReturn, Isolated,
@@ -111,11 +84,12 @@ class UiReplayView final : public AgentApp::IAgentView {
                  Reconnect, Confirm, Restored, RestoringAccess, AccessRestored, RevokeAccess, ReturnOther,
                  Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
-                 ConfirmProject, SpareOnly, RenameSpare, SpareRenamed, MissingRoot, DeleteSpare, Empty, Finished } phase_ = Start;
+                 ConfirmProject, SpareOnly, HoldHooks, RenameSpare, SpareRenamed, ReopenedHooks, MissingRoot, DeleteSpare, Empty, Finished } phase_ = Start;
     QMainWindow* window_ = nullptr;
     QElapsedTimer elapsed_;
     QDir root_;
     const QString draft_ = QStringLiteral("稍后补上发布日期。");
+    int beforePrepend_ = 0;
 #ifdef Q_OS_MACOS
     const QString foreignTool_ = QStringLiteral("decode_signal_recording");
 #else
@@ -125,6 +99,14 @@ class UiReplayView final : public AgentApp::IAgentView {
     template<class T> T* get(const char* name) const {
         auto* widget = window_->findChild<T*>(name);
         check(widget, QStringLiteral("missing widget ") + name);
+        if constexpr (std::is_base_of_v<QWidget,T>) {
+            // A cancelled dialog can still own children until DeferredDelete.
+            // Resolve repeated names in the live window, including hidden tabs.
+            if (widget->window() != window_ && !widget->window()->isVisible()) {
+                for (auto* candidate : window_->findChildren<T*>(name))
+                    if (candidate->window()->isVisible()) return candidate;
+            }
+        }
         return widget;
     }
     void press(const char* name) { click(get<QPushButton>(name)); }
@@ -177,6 +159,29 @@ class UiReplayView final : public AgentApp::IAgentView {
         while (item->parent()) item = item->parent();
         context(item);
         menuAction(name);
+    }
+    void confirmTools(const char* name) {
+        auto* box = get<QMessageBox>(name);
+        check(box->defaultButton()==box->button(QMessageBox::Cancel),"unsafe tools confirmation");
+        click(box->button(QMessageBox::Yes));
+    }
+    void toolsTab(int index) {
+        auto* tabs = get<QTabWidget>("sessionToolsTabs");
+        click(tabs->tabBar(),tabs->tabBar()->tabRect(index).center());
+        check(tabs->currentIndex()==index,"session tools tab unavailable");
+    }
+    bool goalReady(const QString& title) const {
+        return get<QPushButton>("goalRefresh")->isEnabled() &&
+               get<QLabel>("goalState")->text().startsWith(QStringLiteral("目标 · ") + title);
+    }
+    bool boardReady(const QString& snippet) const {
+        auto* list=get<QListWidget>("boardRows");
+        return list->isEnabled() && list->currentItem() && list->currentItem()->text().contains(snippet);
+    }
+    void captureTools(const QString& name) {
+        auto* dialog=get<QDialog>("sessionToolsDialog");
+        check(dialog->isVisible() && dialog->width()<=800 && dialog->height()<=600 &&
+              dialog->grab().save(root_.filePath(name + ".png")),"session tools capture failed");
     }
     void confirmNative() {
         auto* box = get<QMessageBox>("confirmNativeAction");
@@ -240,7 +245,7 @@ public:
         if (!root_.isAbsolute() || !root_.exists("project") || QGuiApplication::platformName() != "offscreen")
             return false;
 #ifdef Q_OS_WIN
-        installOffscreenFont();
+        installOffscreenFont(check);
 #endif
         return true;
     }
@@ -492,6 +497,163 @@ public:
             check(get<QCheckBox>("reaAvailableOnly")->isChecked() && !get<QCheckBox>("reaAllPlatforms")->isChecked() &&
                   result->toHtml().contains("rea-official:inspect_managed_members"), "preview filter lacks local action");
             get<QDialog>("reaAnalysisDialog")->reject();
+            phase_ = OpenTools;
+            break;
+        }
+        case OpenTools:
+            if (!get<QPushButton>("sessionToolsButton")->isEnabled()) return;
+            check(input->toPlainText().isEmpty(),"unexpected draft before collaboration");
+            press("sessionToolsButton");
+            phase_ = CreateGoal;
+            break;
+        case CreateGoal: {
+            auto* goal = get<QPlainTextEdit>("goalObjective");
+            if (goal->isReadOnly()) return;
+            check(get<QLabel>("goalState")->text().contains(QStringLiteral("未设置")), "missing empty goal");
+            goal->setPlainText(QStringLiteral("核对本周发布清单"));
+            get<QComboBox>("goalBudgetMode")->setCurrentIndex(1);
+            get<QLineEdit>("goalBudget")->setText("12000");
+            press("goalSave");
+            confirmTools("confirmGoalAction");
+            phase_ = EditGoal;
+            break;
+        }
+        case EditGoal:
+            if (!goalReady(QStringLiteral("进行中"))) return;
+            check(get<QLabel>("goalState")->text().contains(QStringLiteral("无活动回合")) &&
+                  get<QLabel>("goalUsage")->text().contains("12000") && get<QLabel>("goalUsage")->text().contains("320"),
+                  "goal usage or turn conflated");
+            captureTools("goal");
+            get<QPlainTextEdit>("goalObjective")->setPlainText(QStringLiteral("核对本周发布清单与文档"));
+            press("goalSave");
+            confirmTools("confirmGoalAction");
+            phase_ = DropBudget;
+            break;
+        case DropBudget:
+            if (!goalReady(QStringLiteral("进行中")) || get<QPushButton>("goalSave")->isEnabled()) return;
+            check(get<QLabel>("goalUsage")->text().contains("12000"),"edit lost native budget");
+            get<QComboBox>("goalBudgetMode")->setCurrentIndex(2);
+            press("goalSave");
+            confirmTools("confirmGoalAction");
+            phase_ = PauseGoal;
+            break;
+        case PauseGoal:
+            if (!goalReady(QStringLiteral("进行中")) || !get<QLabel>("goalUsage")->text().contains(QStringLiteral("未设上限"))) return;
+            press("goalToggle");
+            phase_ = ResumeGoal;
+            break;
+        case ResumeGoal:
+            if (!goalReady(QStringLiteral("已暂停"))) return;
+            press("goalToggle");
+            confirmTools("confirmGoalAction");
+            phase_ = ClearGoal;
+            break;
+        case ClearGoal:
+            if (!goalReady(QStringLiteral("进行中"))) return;
+            press("goalClear");
+            confirmTools("confirmGoalAction");
+            phase_ = BoardHome;
+            break;
+        case BoardHome:
+            if (!goalReady(QStringLiteral("未设置")) || !root_.exists("goals-checked")) return;
+            toolsTab(1);
+            phase_ = BoardThreads;
+            break;
+        case BoardThreads:
+            if (!boardReady("release")) return;
+            press("boardOpen");
+            phase_ = BoardReplies;
+            break;
+        case BoardReplies:
+            if (!boardReady(QStringLiteral("条回复"))) return;
+            press("boardOpen");
+            phase_ = BoardPost;
+            break;
+        case BoardPost:
+            if (!boardReady(QStringLiteral("核对"))) return;
+            check(get<QPushButton>("boardOpen")->text() == QStringLiteral("读取全文"), "wrong board navigation");
+            press("boardOpen");
+            phase_ = BoardOffset;
+            break;
+        case BoardOffset:
+            if (!get<QPushButton>("boardOpen")->isEnabled()) return;
+            check(get<QLabel>("boardStatus")->text().contains(QStringLiteral("未能核对")) &&
+                  get<QPlainTextEdit>("boardBody")->toPlainText() == QStringLiteral("📌 核对") &&
+                  !get<QPushButton>("boardNextPart")->isVisible(), "invalid scalar offset marked as complete");
+            releaseReply("board-offset");
+            press("boardOpen");
+            phase_ = BoardPart;
+            break;
+        case BoardPart:
+            if (!get<QPushButton>("boardNextPart")->isVisible()) return;
+            press("boardNextPart");
+            phase_ = BoardTotal;
+            break;
+        case BoardTotal:
+            if (!get<QPushButton>("boardOpen")->isEnabled()) return;
+            check(get<QLabel>("boardStatus")->text().contains(QStringLiteral("未能核对")) &&
+                  get<QPlainTextEdit>("boardBody")->toPlainText() == QStringLiteral("📌 核对") &&
+                  get<QPushButton>("boardNextPart")->isEnabled(), "changed post length corrupted a verified chunk");
+            releaseReply("board-total");
+            press("boardNextPart");
+            phase_ = BoardSearch;
+            break;
+        case BoardSearch:
+            if (!get<QLabel>("boardStatus")->text().contains(QStringLiteral("已读取全文"))) return;
+            check(get<QPlainTextEdit>("boardBody")->toPlainText() == QStringLiteral("📌 核对 <b>发布说明</b>。"),
+                  "raw Unicode post was altered, duplicated or truncated");
+            captureTools("message-board");
+            get<QLineEdit>("boardQuery")->setText(QStringLiteral("发布"));
+            press("boardSearch");
+            phase_ = BoardMore;
+            break;
+        case BoardMore:
+            if (!get<QPushButton>("boardMore")->isEnabled()) return;
+            press("boardMore");
+            phase_ = ShowHooks;
+            break;
+        case ShowHooks:
+            if (!boardReady(QStringLiteral("发布已核对"))) return;
+            check(get<QListWidget>("boardRows")->count() == 2 && !get<QPushButton>("boardMore")->isEnabled(),
+                  "board cursor or search hit missing");
+            toolsTab(2);
+            phase_ = CancelHook;
+            break;
+        case CancelHook: {
+            auto* list = get<QListWidget>("hookList");
+            auto* runs = get<QListWidget>("hookRuns");
+            if (!list->count() || !runs->count() || !runs->item(0)->text().contains(QStringLiteral("已退回"))) return;
+            check(list->count()==1 && list->item(0)->text().contains(QStringLiteral("已变更")) &&
+                  list->item(0)->text().contains(QString(12, QChar('a'))) &&
+                  !list->item(0)->text().contains("hidden-hook") && runs->count()==1 &&
+                  !runs->item(0)->text().contains("hidden-hook"), "hook trust or status leaked details");
+            captureTools("hooks");
+            press("trustHook");
+            cancel("confirmTrustHook");
+            phase_ = TrustHook;
+            break;
+        }
+        case TrustHook:
+            check(!root_.exists("hook-trusted"),"hook trusted without confirmation");
+            press("trustHook");
+            check(!get<QMessageBox>("confirmTrustHook")->text().contains("fixture-private-key") &&
+                  !get<QMessageBox>("confirmTrustHook")->text().contains("hidden-hook") &&
+                  !get<QMessageBox>("confirmTrustHook")->text().contains("hooks.json") &&
+                  get<QMessageBox>("confirmTrustHook")->text().contains("sha256:" + QString(64,QChar('a'))) &&
+                  get<QMessageBox>("confirmTrustHook")->text().contains(QStringLiteral("模型沙箱之外")) &&
+                  get<QMessageBox>("confirmTrustHook")->defaultButton() == get<QMessageBox>("confirmTrustHook")->button(QMessageBox::Cancel),
+                  "hook confirmation needs safe identity, complete version, warning and default cancellation");
+            releaseReply("hook-confirmed");
+            confirmTools("confirmTrustHook");
+            phase_ = TrustSaved;
+            break;
+        case TrustSaved: {
+            auto* list = get<QListWidget>("hookList");
+            if (!list->count() || !list->item(0)->text().contains(QStringLiteral("已信任"))) return;
+            check(!get<QPushButton>("trustHook")->isEnabled() && input->toPlainText().isEmpty() &&
+                  !text.contains(QStringLiteral("发布已核对")) && !text.contains("hidden-hook"),
+                  "native tools crossed into chat or repeated trust");
+            press("closeSessionTools");
             phase_ = Compose;
             break;
         }
@@ -668,7 +830,22 @@ public:
                   thinking->isVisible() && sidebar->isAncestorOf(get<QTextBrowser>("agentActivities")) &&
                   !text.contains(QStringLiteral("正在核对")) && !text.contains("not-public-fixture") &&
                   !summary.contains("not-public-fixture"), "public summary leaked or sidebar width is incorrect");
+            press("toggleAgentSidebar");
+            check(!sidebar->isVisible(), "thinking sidebar did not collapse");
             releaseReply("thinking");
+            phase_ = HiddenThinking;
+            break;
+        case HiddenThinking:
+            if (!root_.exists("auth-recovery-pending") ||
+                !get<QLabel>("sessionStatus")->text().contains(QStringLiteral("鉴权"))) return;
+            check(!thinking->isVisible() && !text.contains("not-public-fixture"),"hidden reasoning leaked");
+            press("toggleAgentSidebar");
+            phase_ = RestoredThinking;
+            break;
+        case RestoredThinking:
+            if (!thinking->isVisible() || !summary.contains(QStringLiteral("按用户可见变化整理"))) return;
+            check(summary.count(QStringLiteral("正在核对最近三次提交"))==1 && !summary.contains("not-public-fixture"),
+                  "public summary duplicated or private text disclosed on expand");
             phase_ = AuthRecovery;
             break;
         case AuthRecovery:
@@ -913,6 +1090,29 @@ public:
             break;
         case DirectReconnect:
             click(get<QMessageBox>("confirmReconnect")->button(QMessageBox::Yes));
+            phase_ = BrowseQueue;
+            break;
+        case BrowseQueue:
+            if (!root_.exists("direct-history") || !text.contains(QStringLiteral("变更清单")) ||
+                queue->currentData() != "queued-native") return;
+            check(!send->isEnabled() && !immediate->isVisible() && !root_.exists("explicit-resumed"),
+                  "reconnect with a pending queue started work without consent");
+            press("sessionToolsButton");
+            phase_ = CancelResume;
+            break;
+        case CancelResume:
+            if (!get<QPushButton>("resumeThread")->isVisible()) return;
+            check(!get<QLabel>("goalResumeReason")->text().isEmpty(),"missing read-only resume reason");
+            press("resumeThread");
+            cancel("confirmGoalAction");
+            phase_ = ExplicitResume;
+            break;
+        case ExplicitResume:
+            check(!root_.exists("explicit-resumed"),"cancel resumed a pending queue");
+            press("resumeThread");
+            releaseReply("explicit-resume");
+            confirmTools("confirmGoalAction");
+            press("closeSessionTools");
             phase_ = DirectResumed;
             break;
         case DirectResumed: {
@@ -1012,6 +1212,15 @@ public:
                 phase_ = KeepQueued;
                 break;
             }
+            holdButton("steerQueuedButton",false);
+            releaseReply("queue-aba");
+            phase_ = QueueRoundTrip;
+            break;
+        case QueueRoundTrip:
+            if (!root_.exists("held-guide-pending") || !steer->isEnabled() || queue->currentData()!="to-steer") return;
+            check(queue->currentText().contains(QStringLiteral("请保留原有顺序")), "queue replayed obsolete item");
+            releaseCancelled("steerQueuedButton",false);
+            check(!window_->findChild<QMessageBox*>("confirmSkillSteer"),"reverted queue activated an old press");
             holdButton("steerQueuedButton",false);
             releaseReply("held-guide");
             phase_ = ReplacedGuide;
@@ -1292,11 +1501,26 @@ public:
             check(!remove->isEnabled() &&
                   !get<QWidget>("requestPanel")->isVisible(), "child approval leaked or allowed project removal");
             input->setPlainText(draft_);
+            press("sessionToolsButton");
+            toolsTab(1);
+            phase_ = SwitchBoard;
+            break;
+        case SwitchBoard:
+            if (!boardReady("release")) return;
+            get<QLineEdit>("boardQuery")->setText(QStringLiteral("切换"));
+            press("boardSearch");
+            phase_ = LateBoard;
+            break;
+        case LateBoard:
+            if (!root_.exists("board-switch-pending")) return;
             select("worker");
+            releaseReply("board-switch");
             phase_ = Child;
             break;
         case Child:
             if (!text.contains(QStringLiteral("子线程已核对"))) return;
+            check(!get<QPushButton>("sessionToolsButton")->isVisible() && !text.contains("late-board-content") &&
+                  !window_->findChild<QDialog*>("sessionToolsDialog"),"late message board crossed into child");
             check(!plan->isVisible() && !get<QLabel>("sessionModelReroute")->isVisible() &&
                   !get<QLabel>("sessionReviewer")->isVisible(), "live settings leaked into agent view");
             check(root_.exists("guide-worker-queried") && guide->text() == QStringLiteral("REA 指南未注册") &&
@@ -1399,6 +1623,21 @@ public:
             check(!text.contains("c318be1") && input->toPlainText() == draft_, "history or draft crossed threads");
             check(summary.contains(QStringLiteral("依赖关系")) && !summary.contains(QStringLiteral("最近三次提交")),
                   "private or earlier history appeared on the current page");
+            check(!sidebar->isVisible() && !summary.contains(QStringLiteral("对比编辑器改动")),
+                  "hidden sidebar retained the other thread's summary");
+            press("toggleAgentSidebar");
+            const auto current = thinking->toPlainText();
+            check(thinking->isVisible() && current==summary && current.count(QStringLiteral("依赖关系"))==1 &&
+                  !current.contains(QStringLiteral("最近三次提交")) && !current.contains(QStringLiteral("对比编辑器改动")) &&
+                  !current.contains("not-public-fixture"),
+                  "opening current summary changed its content");
+            press("toggleAgentSidebar");
+            check(tree->isVisible() && !sidebar->isVisible(),"closing current summary lost navigation");
+            auto* history = get<QTextBrowser>("messageHistory");
+            const auto selected = history->document()->find(QStringLiteral("面向开发者的变更清单"));
+            check(!selected.isNull(), "cannot select a recent message");
+            history->setTextCursor(selected);
+            beforePrepend_ = selected.selectionStart();
             click(earlier);
             phase_ = Deferred;
             break;
@@ -1407,6 +1646,9 @@ public:
             if (earlier->isVisible() || !text.contains(QStringLiteral("查看完整结果"))) return;
             check(!text.contains("c318be1") && !root_.exists("output-requested"),"tool output was not deferred");
             auto* history = get<QTextBrowser>("messageHistory");
+            check(history->textCursor().selectedText()==QStringLiteral("面向开发者的变更清单") &&
+                  history->textCursor().selectionStart()>beforePrepend_,
+                  "prepending history changed the selected words or their message");
             auto cursor = history->document()->find(QStringLiteral("查看完整结果"));
             check(!cursor.isNull() && cursor.charFormat().anchorHref().startsWith("tooloutput:"),
                   "missing per-item output link");
@@ -1424,7 +1666,7 @@ public:
             releaseReply("output");
             phase_ = Older;
             break;
-        case Older:
+        case Older: {
             if (earlier->isVisible() || !text.contains("c318be1")) return;
             check(text.count("c318be1") == 1 && text.count(QStringLiteral("变更清单")) == 1 &&
                   !text.contains(QStringLiteral("正在核对最近三次提交")) && summary.count(QStringLiteral("最近三次提交")) == 1 &&
@@ -1432,9 +1674,18 @@ public:
                   text.count(QStringLiteral("拟定计划")) == 1 && text.contains(QStringLiteral("再按影响范围分组")) &&
                   text.indexOf("c318be1") < text.indexOf(QStringLiteral("变更清单")) && input->toPlainText() == draft_,
                   "history order, deduplication or draft failed");
+            check(!sidebar->isVisible(),"history loading unexpectedly opened the sidebar");
+            press("toggleAgentSidebar");
+            const auto expanded = thinking->toPlainText();
+            check(thinking->isVisible() && expanded==summary && expanded.count(QStringLiteral("依赖关系"))==1 &&
+                  !expanded.contains(QStringLiteral("对比编辑器改动")) && !expanded.contains("not-public-fixture"),
+                  "opening prepended summary changed its content");
+            press("toggleAgentSidebar");
+            check(tree->isVisible() && !sidebar->isVisible(),"closing expanded history lost navigation");
             window_->resize(800,600);
             phase_ = Narrow;
             break;
+        }
         case Narrow:
             check(window_->width() <= 800 && window_->height() <= 600, "workbench minimum too large");
             capture("narrow");
@@ -1898,9 +2149,15 @@ public:
             click(get<QMessageBox>("removeProjectDialog")->button(QMessageBox::Yes));
             phase_ = SpareOnly;
             break;
-        case SpareOnly: {
+        case SpareOnly:
             if (tree->topLevelItemCount() != 1 || !remove->isEnabled()) return;
             check(tree->topLevelItem(0)->text(0) == "spare" && !row("other"), "wrong remaining project");
+            press("sessionToolsButton");
+            phase_ = HoldHooks;
+            break;
+        case HoldHooks: {
+            if (!root_.exists("hooks-rename-pending")) return;
+            check(!get<QPushButton>("refreshHooks")->isEnabled(), "project hooks must be pending");
             tree->setFocus();
             QKeyEvent key(QEvent::KeyPress,Qt::Key_F10,Qt::ShiftModifier);
             QApplication::sendEvent(tree,&key);
@@ -1913,11 +2170,23 @@ public:
             check(dialog->textValue() == "spare", "keyboard menu targeted the wrong project");
             dialog->setTextValue(QStringLiteral("备用项目"));
             dialog->accept();
+            const auto* tools = window_->findChild<QDialog*>("sessionToolsDialog");
+            check((!tools || !tools->isVisible()) && !get<QPushButton>("sessionToolsButton")->isEnabled(),
+                  "project rename left stale tools open");
+            releaseReply("hooks-rename");
             phase_ = SpareRenamed;
             break;
         }
         case SpareRenamed:
             if (!project(QStringLiteral("备用项目")) || !remove->isEnabled()) return;
+            press("sessionToolsButton");
+            phase_ = ReopenedHooks;
+            break;
+        case ReopenedHooks:
+            if (!root_.exists("hooks-reopened") || !get<QPushButton>("refreshHooks")->isEnabled()) return;
+            check(get<QLabel>("hooksStatus")->text().contains(QStringLiteral("当前项目")) &&
+                  !get<QListWidget>("hookList")->count(), "hooks did not recover after project rename");
+            press("closeSessionTools");
             check(root_.rename("spare","retired-spare"),"could not detach isolated fixture directory");
             press("refreshThreadsButton");
             phase_ = MissingRoot;

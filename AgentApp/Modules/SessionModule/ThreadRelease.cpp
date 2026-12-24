@@ -1,4 +1,5 @@
 #include "SessionModule.h"
+#include "../Shared/NativeGoal.h"
 #include "../Shared/NativeQueueCheck.h"
 #include "../Shared/NativeProvider.h"
 #include "../Shared/NativePermissions.h"
@@ -10,16 +11,56 @@
 void SessionModule::ConsiderRelease() {
     if (!connectionSubscription_ || !adapter_->Ready() || current_.isEmpty() || !resumed_ || !loaded_
         || releases_.contains(current_) || !treeVerified_ || listingPending_ || !CanManage(current_)
-        || !live_.contains(current_) || ProtectedThreads().contains(current_) || Subtree(current_).size() != 1)
+        || Subtree(current_).size() != 1)
         return;
-    const auto& thread = threads_.value(current_);
-    if (!thread.projectRoot || !thread.direct || thread.fresh || thread.status != "idle" || thread.readPending
-        || !thread.queueReady || thread.queueLoading || !thread.activeFlags.isEmpty()
-        || thread.authRecovery || thread.strictReview || !thread.reviews.isEmpty()) return;
+    auto live = live_.find(current_);
+    const auto& thread = threads_.constFind(current_).value();
+    if (live == live_.end() || !live->subscribed || live->project != project_.id
+        || !thread.projectRoot || !thread.direct || thread.fresh || thread.readPending || thread.goalPending
+        || thread.activeGoal()
+        || thread.posting || thread.queueLoading || !thread.queueReady || !thread.queued.isEmpty()
+        || recoveries_.contains(current_) || invalidRecoveries_.contains(current_)) return;
     auto check = std::make_shared<ReleaseCheck>();
     check->id = current_;
     check->project = project_;
-    releases_.insert(current_, check);
+    if (thread.busy()) {
+        // A project change can hide the row before the native turn ends.
+        // Keep only the departure on this connection's verified binding.
+        check->turn = thread.activeTurn;
+        live->departure = std::move(check);
+        return;
+    }
+    if (thread.status == "idle" && !ProtectedThreads().contains(current_)) ScheduleRelease(check);
+}
+
+void SessionModule::DepartedEvent(const QString& id, const QString& method, const QJsonObject& params) {
+    auto live = live_.find(id);
+    if (live == live_.end() || !live->departure || id == current_) return;
+    const auto& check = live->departure;
+    const auto turn = params["turn"].toObject();
+    if (method == "turn/started") {
+        check->turn = turn["id"].toString();
+        return;
+    }
+    if (method == "turn/completed") {
+        const auto status = turn["status"];
+        if (turn["id"].toString().isEmpty() || (!check->turn.isEmpty() && turn["id"] != check->turn)
+            || (status != "completed" && status != "interrupted" && status != "failed")) return;
+        check->turn.clear();
+    } else if (method != "thread/status/changed" || params["status"].toObject()["type"] != "idle"
+               || !check->turn.isEmpty()) return;
+    // Coalesce the terminal turn and status notifications. A new selection
+    // or binding supersedes this work before any RPC is issued.
+    QTimer::singleShot(0, &settingsDeadline_, [this, id, check] {
+        auto binding = live_.find(id);
+        if (binding == live_.end() || binding->departure != check || !check->turn.isEmpty()) return;
+        binding->departure.reset();
+        if (id != current_ && !releases_.contains(id)) ScheduleRelease(check);
+    });
+}
+
+void SessionModule::ScheduleRelease(const std::shared_ptr<ReleaseCheck>& check) {
+    releases_.insert(check->id, check);
     QTimer::singleShot(0, &settingsDeadline_, [this, check] { ProbeRelease(check); });
 }
 
@@ -41,11 +82,18 @@ void SessionModule::ProbeRelease(const std::shared_ptr<ReleaseCheck>& check, QSt
     if (releases_.value(id) != check) return;
     const auto abandon = [this, id] { releases_.remove(id); };
     const auto binding = live_.constFind(id);
-    if (id == current_ || binding == live_.cend() || binding->project != check->project.id
+    if (id == current_ || binding == live_.cend() || !binding->subscribed || binding->project != check->project.id
+        || !sameRoot(binding->root, check->project.path) || !projects_->ProjectsReady()
+        || steering_.contains(id) || queueChanges_.contains(id) || recoveries_.contains(id) || invalidRecoveries_.contains(id)
         || deleting_.contains(id) || removed_.contains(id) || archived_.contains(id)
         || renaming_.contains(id) || (history_ && history_->value == id)
-        || (threads_.contains(id) && (threads_.value(id).status != "idle" || Subtree(id).size() != 1))
         || ProtectedThreads().contains(id) || !adapter_->Ready()) return abandon();
+    const auto thread = threads_.constFind(id);
+    if (thread != threads_.cend() && (project_ != check->project || !thread->projectRoot
+        || thread->provider != binding->provider || !thread->direct || thread->status != "idle"
+        || thread->fresh || thread->readPending || thread->queueLoading || !thread->queueReady
+        || !thread->activeFlags.isEmpty() || thread->authRecovery || thread->strictReview
+        || !thread->reviews.isEmpty() || Subtree(id).size() != 1)) return abandon();
     for (const auto& pending : std::as_const(requests_))
         if (pending.toObject()["params"].toObject()["threadId"].toString().isEmpty()) return abandon();
 
@@ -79,6 +127,9 @@ void SessionModule::ProbeRelease(const std::shared_ptr<ReleaseCheck>& check, QSt
         method = "thread/read";
         params["includeTurns"] = false;
         break;
+    case ReleaseCheck::Goal:
+        method = "thread/goal/get";
+        break;
     case ReleaseCheck::Unsubscribe: {
         AgentProject actual;
         QString error;
@@ -109,7 +160,10 @@ void SessionModule::ProbeRelease(const std::shared_ptr<ReleaseCheck>& check, QSt
             return;
         }
         if (!error.isEmpty() || id == current_) return abandon();
-        if (check->phase == ReleaseCheck::Identity) {
+        if (check->phase == ReleaseCheck::Goal) {
+            if (!NativeGoal::valid(id, result.value("goal")) || result["goal"].toObject()["status"] == "active")
+                return abandon();
+        } else if (check->phase == ReleaseCheck::Identity) {
             const auto thread = result["thread"].toObject();
             if (thread["id"] != id || thread["projectId"] != check->project.id
                 || thread["modelProvider"] != live_.value(id).provider
@@ -149,6 +203,7 @@ void SessionModule::ReattachForSettings() {
             && live->permission == prior.permission && prior.project == project_.id
             && prior.provider == thread.provider && prior.service == serviceStamp_
             && sameRoot(prior.root, project_.path) && thread.projectRoot && thread.direct
+            && !thread.goal.isUndefined() && !thread.activeGoal()
             && thread.status == "idle" && !thread.fresh && thread.queueRequest == queue && thread.queueReady
             && thread.queued.isEmpty() && !thread.busy() && !thread.posting && !deleting_.contains(id)
             && !recoveries_.contains(id) && !invalidRecoveries_.contains(id) && requests_.isEmpty()

@@ -82,6 +82,10 @@ class SessionView final : public AgentApp::IAgentView {
     QString firstProject_, otherProject_, projectError_;
     bool openingProject_ = false;
     bool historyPending_ = false;
+    bool activated_ = false;
+    QSet<QString> goalStatuses_;
+    QJsonObject hookReview_;
+    bool partialPage_ = false;
     QJsonObject historyResult_;
     QString historyError_;
     qint64 beforePlanInput_ = 0;
@@ -97,13 +101,19 @@ class SessionView final : public AgentApp::IAgentView {
                  SteerRejected, Unconfirmed, AttachmentRefused, AttachmentRemoved, Removed, Stopped, HeldAfterStop, Continued, LeavePlan, FullAccess, ReadOnly,
                  Lost, SandboxRefused, ApprovalRefused, Restored, Earlier, Navigation, AgentSelected, Creating,
                  Returned, RenameFailed, Renamed, ActiveDescendant, DeleteFailed, Deleting, Deleted,
-                 ActiveRefused, HistoryReady, ForeignRefused, Searched, Compacted, Archived, ArchiveList,
+                 ActiveRefused, HistoryReady, ForeignRefused, Searched, Compacted, ActiveGoalRefused,
+                 UnknownGoalRefused, Archived, ArchiveList,
                  ForeignRestoreRefused, Unarchived, Forked, BranchSelected, UnverifiedQueue, ColdWithdrawn, FirstDraft, SecondDraft,
                  DraftBack, Elevated, ActiveFull, HeldQueue, InterruptedFull, SwitchAway, RaceActive, RaceQueued, TurnChanged, RestrictionFailed,
                  Withdraw, Withdrawn, AccessReady, AccessAlias, AccessTurn, AccessWindow, AccessRejected,
                  AccessLost, StopActive, StopHeld, StopEnded, StartedCold, TransferReady, TransferChanged, FileReplaced, MetadataChanged, TransferAccepted, TransferEnded, TransferLost,
                  DirectEarly, DirectRejected, DirectLate, DirectReconnected, IsolationFailed, Isolated, CustomConfirmed, ReopenedRestricted, ChildrenHeld, TerminalHeld, Unsubscribing, Resubscribed,
-                 ChangeWhileDetached, ReopenNewModel, VerifyNewModel, RestoreModel, Finished } stage_ = Setup;
+                 ChangeWhileDetached, ReopenNewModel, VerifyNewModel, RestoreModel,
+                 PageInitial, PageFailure, PageRetry, PageLeaving, PageSwitched,
+                 BusyDeparture, ReleasedIdle, QueuedConfirmed, GoalCold, GoalOpened, GoalRead, HooksChecked,
+                 HookStale, HookTrusted, BoardRejected, BoardChecked, GoalStopping, GoalStopped, GoalCleared,
+                 GoalRestarted, GoalPartial, GoalRechecked, GoalStaleStop, GoalSwitchStop, GoalAway, GoalBack,
+                 GoalLost, GoalReturned, Finished } stage_ = Setup;
 
     void reviewRecovery(const QJsonObject& state, const QString& text, const QJsonArray& skills,
                         const QString& origin = "withdrawn") {
@@ -234,12 +244,21 @@ class SessionView final : public AgentApp::IAgentView {
             accessPhase_ = phase;
             stage_ = TransferReady;
         }
+        if (phase == "page-safety") stage_ = PageInitial;
+        if (phase == "goals") stage_ = GoalCold;
         token_ = sessions_->Subscribe([this] {
             if (QThread::currentThread() != qApp->thread()) {
                 wrongThread_ = true;
                 return;
             }
             const auto state = sessions_->Snapshot();
+            if (state["goal"].isObject()) goalStatuses_.insert(state["goal"].toObject()["status"].toString());
+            if (stage_>=PageFailure && stage_<=PageSwitched && state["threadId"]=="primary") {
+                const auto count = state["messages"].toArray().size();
+                if ((count!=0 && count!=1 && count!=7) ||
+                    (stage_==PageFailure && (count!=1 || state["steerRecovery"].toObject()["state"]!="submission")))
+                    partialPage_ = true;
+            }
             if (accessPhase_ == "access-custom-disconnect" && state["ready"].toBool() && state["threadId"] == "primary")
                 stage_ = AccessLost;
             if ((stage_ == Steered || stage_ == DirectLate) && state["steerConfirming"].toBool()
@@ -305,12 +324,13 @@ class SessionView final : public AgentApp::IAgentView {
         }
         if (!ready && QFileInfo::exists(root_.filePath("server-failure.txt")))
             throw std::runtime_error("Session fixture rejected RPC");
-        if (!ready && stage_ != Lost && stage_ != TransferLost && stage_ != AccessLost) return;
+        if (!ready && stage_ != Lost && stage_ != TransferLost && stage_ != AccessLost && stage_ != GoalLost) return;
         require(projectError_.isEmpty(), qPrintable(projectError_));
         require(invalidSteer_.isEmpty(), qPrintable(invalidSteer_));
         if (saving_ || openingProject_ || historyPending_ || (pendingSteers_ && stage_ != InterruptedFull)) return;
         if (stage_ != ForeignRefused && stage_ != ActiveRefused && stage_ != ForeignRestoreRefused
-            && stage_ != FileReplaced && stage_ != MetadataChanged && stage_ != IsolationFailed)
+            && stage_ != FileReplaced && stage_ != MetadataChanged && stage_ != IsolationFailed
+            && stage_ != HookStale && stage_ != BoardRejected && stage_ != ActiveGoalRefused)
             require(historyError_.isEmpty(), qPrintable(historyError_));
         QString error;
         const auto primary = find(threads, "primary");
@@ -319,6 +339,173 @@ class SessionView final : public AgentApp::IAgentView {
         const auto receipt = confirmed_.value(state["threadId"].toString()).size();
         const auto marker = markers.isEmpty() ? QString{} : markers.first().toObject().value("name").toString();
         switch (stage_) {
+        case GoalCold:
+        case GoalReturned: {
+            if (!state["canResumeThread"].toBool()) return;
+            const auto goal = state["goal"].toObject();
+            require(!writable && !state["permissionConfirmed"].toBool() && !state["canSetGoal"].toBool()
+                    && !state["canReadBoard"].toBool() && state["canPauseGoal"].toBool()
+                    && state["goalKnown"].toBool() && goal["status"] == "active"
+                    && goal["tokensUsed"] == 23 && goal["timeUsedSeconds"] == 4 && goal["tokenBudget"] == 160
+                    && find(rows, "context", "past")["role"] == "system", "cold history woke the goal or lost native state");
+            if (stage_ == GoalReturned) {
+                require(goal["objective"] == "accepted-before-disconnect" && receipt == 0, "lost native goal after reconnect");
+                return finish();
+            }
+            require(goal["objective"] == "saved", "wrong cold goal");
+            return native("thread/resume", {{"threadId", "primary"}}, GoalOpened);
+        }
+        case GoalOpened:
+            if (!writable || !state["canSetGoal"].toBool() || !primary["canSetRead"].toBool()) return;
+            require(state["canReadBoard"].toBool() && !state["canResumeThread"].toBool(), "explicit resume failed");
+            native("thread/goal/get", {{"threadId", "primary"}}, GoalRead);
+            return sessions_->NativeAction("thread/readState/update", {{"threadId", "primary"},
+                {"operation", QJsonObject{{"type", "read"}}}, {"expectedRevision", primary["readRevision"]}},
+                [](QJsonObject, QString error) { require(error.isEmpty(), "concurrent read-state update failed"); });
+        case GoalRead:
+            if (primary["readRevision"] != "seen") return;
+            require(!state["goalPending"].toBool() && historyResult_["goal"].toObject()["status"] == "blocked"
+                    && state["goal"].toObject()["status"] == "blocked"
+                    && goalStatuses_.contains("usageLimited") && goalStatuses_.contains("budgetLimited")
+                    && goalStatuses_.contains("complete"), "late get replaced a newer goal event");
+            return native("hooks/list", {{"threadId", "primary"}}, HooksChecked);
+        case HooksChecked: {
+            const auto hooks = historyResult_["data"].toArray();
+            const auto runs = state["hookRuns"].toArray();
+            if (runs.size() < 2 || runs.at(1).toObject()["status"] == "running") return;
+            require(hooks.size() == 1 && historyResult_["scope"] == "thread" && historyResult_["warningCount"] == 1
+                    && !QJsonDocument(historyResult_).toJson().contains("PRIVATE-FIXTURE-")
+                    && runs.size() == 2 && runs.first().toObject()["status"] == "blocked"
+                    && runs.last().toObject()["status"] == "completed" && runs.last().toObject()["durationMs"] == 112,
+                    "native hook redaction or repeated handler identity");
+            const auto hook = hooks.first().toObject();
+            require(hook["canTrust"].toBool(), "explicit hook review missing");
+            hookReview_ = {{"threadId", "primary"}, {"confirmed", true}, {"currentHash", hook["currentHash"]}, {"key", hook["key"]}};
+            auto wrong = hookReview_;
+            wrong["currentHash"] = "sha256:" + QString(64, 'e');
+            return native("hooks/trust", wrong, HookStale);
+        }
+        case HookStale:
+            require(!historyError_.isEmpty(), "changed native hook trusted");
+            historyError_.clear();
+            return native("hooks/trust", hookReview_, HookTrusted);
+        case HookTrusted:
+            require(historyResult_["data"].toArray().size() == 1
+                    && historyResult_["data"].toArray().first().toObject()["trustStatus"] == "trusted",
+                    "hook trust not read back");
+            return native("thread/messageBoard/read", {{"threadId", "primary"}, {"operation", "post"},
+                        {"arguments", QJsonObject{}}}, BoardRejected);
+        case BoardRejected:
+            require(!historyError_.isEmpty(), "message board mutation accepted");
+            historyError_.clear();
+            return native("thread/messageBoard/read", {{"threadId", "primary"}, {"operation", "get_channels"},
+                        {"arguments", QJsonObject{}}}, BoardChecked);
+        case BoardChecked:
+            require(historyResult_["result"].toObject()["n_returned"] == 1, "native board read lost");
+            stage_ = GoalStopping;
+            sessions_->NativeAction("thread/goal/set", {{"threadId", "primary"}, {"status", "active"}},
+                [this](QJsonObject, QString error) { require(error.isEmpty() && !activated_, "goal activation receipt");
+                    activated_ = true; });
+            break;
+        case GoalStopping:
+            if (state["activeTurnId"] != "goal-turn") return;
+            require(!activated_ && state["goalPending"].toBool(), "turn did not arrive before goal receipt");
+            sessions_->Stop("primary", "goal-turn");
+            sessions_->Stop("primary", "goal-turn");
+            return native("thread/messageBoard/read", {{"threadId", "primary"}, {"operation", "get_channels"},
+                        {"arguments", QJsonObject{}}}, GoalStopped);
+        case GoalStopped:
+            if (!writable || state["goalPending"].toBool()) return;
+            require(activated_ && state["goal"].toObject()["status"] == "paused" && receipt == 0,
+                    "stop raced goal activation or sent input");
+            return native("thread/goal/set", {{"threadId", "primary"}, {"status", "active"}}, GoalRestarted);
+        case GoalRestarted:
+            if (state["activeTurnId"] != "pause-error") return;
+            stage_ = GoalPartial;
+            return sessions_->Stop("primary", "pause-error");
+        case GoalPartial:
+            if (state["busy"].toBool() || state["goalPending"].toBool()) return;
+            require(!state["goalError"].toString().isEmpty() && !state["goalKnown"].toBool(),
+                    "interruption masked an unconfirmed pause");
+            return native("thread/goal/get", {{"threadId", "primary"}}, GoalRechecked);
+        case GoalRechecked:
+            require(state["goal"].toObject()["status"] == "active" && !state["busy"].toBool(),
+                    "active goal fabricated a running turn");
+            return native("thread/messageBoard/read", {{"threadId", "primary"}, {"operation", "get_channels"},
+                        {"arguments", QJsonObject{}}}, GoalStaleStop);
+        case GoalStaleStop:
+            if (state["activeTurnId"] != "stale-stop") return;
+            native("thread/goal/get", {{"threadId", "primary"}}, GoalSwitchStop);
+            return sessions_->Stop("primary", "stale-stop");
+        case GoalSwitchStop:
+            if (state["activeTurnId"] != "switch-stop") return;
+            require(state["goal"].toObject()["objective"] == "revised" && !state["goalPending"].toBool()
+                    && !find(threads, "worker").isEmpty(), "late stop targeted a replacement turn");
+            stage_ = GoalAway;
+            sessions_->NativeAction("thread/goal/get", {{"threadId", "primary"}}, [](QJsonObject, QString error) {
+                require(!error.isEmpty(), "missing goal read confirmation");
+            });
+            sessions_->Stop("primary", "switch-stop");
+            sessions_->Stop("primary", "switch-stop");
+            return sessions_->SelectThread("worker");
+        case GoalAway:
+            if (state["threadId"] != "worker" || primary["title"] != "stop-finished") return;
+            require(!state["goalKnown"].toBool() && !state["busy"].toBool() && !state["canSend"].toBool(),
+                    "pending stop leaked into another agent");
+            stage_ = GoalBack;
+            return sessions_->SelectThread("primary");
+        case GoalBack:
+            if (!writable || !state["canStartQueued"].toBool()) return;
+            require(state["goal"].toObject()["status"] == "paused" && queue.size() == 1
+                    && queue.first().toObject()["id"] == "kept" && state["canRemoveQueued"].toBool(),
+                    "reselect lost the original pause or the pending queue");
+            return native("thread/goal/clear", {{"threadId", "primary"}}, GoalCleared);
+        case GoalCleared:
+            require(state["goalKnown"].toBool() && state["goal"].isNull(), "goal clear not reflected");
+            stage_ = GoalLost;
+            sessions_->NativeAction("thread/goal/set", {{"threadId", "primary"}, {"objective", "accepted-before-disconnect"},
+                {"status", "active"}, {"tokenBudget", 160}}, [](QJsonObject, QString error) {
+                    require(!error.isEmpty(), "missing mutation reply was reported successful");
+                });
+            break;
+        case GoalLost:
+            if (ready) return;
+            require(!state["goalKnown"].toBool() && !state["canSend"].toBool(), "stale goal survived disconnect");
+            stage_ = GoalReturned;
+            return sessions_->Reconnect();
+        case PageInitial:
+            if (rows.size()!=1 || !state["hasMore"].toBool()) return;
+            require(rows.first().toObject()["id"]=="recent" && state["steerRecovery"].toObject()["state"]=="submission",
+                    "missing unresolved submission before history load");
+            stage_=PageFailure;
+            return sessions_->More();
+        case PageFailure:
+            if (state["error"].toString().isEmpty()) return;
+            require(!partialPage_ && rows.size()==1 && state["hasMore"].toBool() &&
+                    state["steerRecovery"].toObject()["state"]=="submission", "failed page confirmed input");
+            stage_=PageRetry;
+            return sessions_->More();
+        case PageRetry:
+            if (rows.size()!=7) return;
+            require(!partialPage_ && state["steerRecovery"].toObject().isEmpty() && state["hasMore"].toBool(),
+                    "partial publication or delayed receipt lost");
+            for (int i=0;i<6;++i) {
+                const auto row=rows.at(i).toObject();
+                require(row["turnId"]=="page"+QString::number(i/2) && row["id"]=="row"+QString::number(i),
+                        "interleaved item or cursor order");
+            }
+            require(rows.last().toObject()["id"]=="recent", "older page replaced recent data");
+            stage_=PageLeaving;
+            return sessions_->More();
+        case PageLeaving:
+            if (primary["title"]!="switch-now") return;
+            stage_=PageSwitched;
+            return sessions_->SelectThread("secondary");
+        case PageSwitched:
+            if (!writable || state["threadId"]!="secondary" || rows.isEmpty()) return;
+            require(!partialPage_ && rows.size()==1 && rows.first().toObject()["id"]=="secondary",
+                    "late history reply leaked after selection change");
+            return finish();
         case TransferReady: {
             if (markers.isEmpty() || state["threadId"] != "primary") return;
             queuedSkills_ = QJsonArray{QJsonObject{{"name", marker}, {"path", markers.first().toObject()["path"]}}};
@@ -349,11 +536,12 @@ class SessionView final : public AgentApp::IAgentView {
                 return finish();
             }
             if (accessPhase_ == "transfer-submit-queued") {
-                if (!writable) return;
+                require(!writable, "automatic resume of an unconfirmed cold queue");
+                if (!state["canResumeThread"].toBool()) return;
                 require(queue.size() == 1 && queue.first().toObject()["id"] == "submitted"
                         && queue.first().toObject()["skills"].toArray() == queuedSkills_
                         && state["steerRecovery"].toObject().isEmpty(), "queued submission was replayed or lost");
-                return finish();
+                return native("thread/resume", {{"threadId", "primary"}}, QueuedConfirmed);
             }
             if (accessPhase_ == "transfer-direct") {
                 if (!state["canSteerNow"].toBool()) return;
@@ -536,6 +724,15 @@ class SessionView final : public AgentApp::IAgentView {
             if (!writable) return;
             require(state["threadId"] == "primary" && state["permission"] == "read-only", "model restore changed authority");
             return finish();
+        case BusyDeparture:
+            if (!activeQueue || state["activeTurnId"]!="busy" || rows.isEmpty()) return;
+            require(state["steerRecovery"].toObject().isEmpty(),"busy departure still owns input");
+            stage_=ReleasedIdle;
+            return sessions_->SelectThread("secondary");
+        case ReleasedIdle:
+            if (!writable || find(threads,"secondary")["title"]!="released-idle") return;
+            require(state["threadId"]=="secondary" && primary["status"]!="active","unsafe idle release");
+            return finish();
         case ChildrenHeld:
             if (!writable || primary["title"] != "child-held") return;
             sessions_->SelectThread("primary");
@@ -612,6 +809,12 @@ class SessionView final : public AgentApp::IAgentView {
                 return finish();
             }
             if (!writable) return;
+            if (accessPhase_ == "access-release-busy") {
+                if (!state["canRemoveProject"].toBool()) return;
+                require(state["threadId"]=="primary","busy release target");
+                stage_=BusyDeparture;
+                return sessions_->Send("busy");
+            }
             if (accessPhase_ == "access-release" || accessPhase_ == "access-release-model"
                 || accessPhase_ == "access-release-restrict") {
                 if (!state["canRemoveProject"].toBool()) return;
@@ -1286,6 +1489,18 @@ class SessionView final : public AgentApp::IAgentView {
         case Compacted:
             if (!writable || !state["canRemoveProject"].toBool() || find(rows, "summary", "compact").isEmpty()) return;
             require(!find(rows, "opening", "original").isEmpty(), "compaction removed original history");
+            history("archive", "spare", ActiveGoalRefused);
+            break;
+        case ActiveGoalRefused:
+            require(!historyError_.isEmpty() && !find(threads, "spare").isEmpty()
+                    && state["threadId"] == "source", "archived a cold root with an active goal");
+            historyError_.clear();
+            stage_ = UnknownGoalRefused;
+            return sessions_->DeleteThread("spare");
+        case UnknownGoalRefused:
+            if (state["error"].toString().isEmpty() || find(threads, "spare")["operationPending"].toBool()) return;
+            require(!find(threads, "spare").isEmpty() && state["threadId"] == "source",
+                    "deleted a root with an unknown goal");
             history("archive", "spare", Archived);
             break;
         case Archived:
@@ -1439,6 +1654,12 @@ class SessionView final : public AgentApp::IAgentView {
             require(!writable && receipt == 2, "withdrawal sent input or restored authorization");
             finish();
             break;
+        case QueuedConfirmed:
+            if (!writable) return;
+            require(receipt == 0 && queue.size() == 1 && queue.first().toObject()["id"] == "submitted"
+                    && queue.first().toObject()["skills"].toArray() == queuedSkills_
+                    && state["steerRecovery"].toObject().isEmpty(), "queued submission changed on explicit resume");
+            return finish();
         case Finished:
             break;
         }

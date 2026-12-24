@@ -33,6 +33,10 @@ void Workspace::buildConversation() {
     top->addWidget(title_,1);
     earlier_ = button("loadEarlierButton",QStringLiteral("更早记录"));
     top->addWidget(earlier_);
+    sessionTools_ = button("sessionToolsButton",QStringLiteral("目标与协作"));
+    sessionTools_->setAccessibleName(QStringLiteral("会话目标、消息板与 Hooks"));
+    top->addWidget(sessionTools_);
+    connect(sessionTools_,&QPushButton::clicked,this,&Workspace::showSessionTools);
     plan_ = new QCheckBox(QStringLiteral("计划模式"));
     plan_->setObjectName("planMode");
     plan_->setToolTip(QStringLiteral("让 Codex 先制定计划，关闭后再进入执行模式。"));
@@ -294,15 +298,18 @@ void Workspace::steerQueued(const QJsonObject& target) {
         }
         steer_->setEnabled(false);
         removeQueued_->setEnabled(false);
+        drafts_[{project,thread}].guiding = true;
         sessions_.SteerQueued(thread,turn,id,target["entryFingerprint"].toString(),
             [self=QPointer<Workspace>(this),project,thread](QJsonObject recovery,QString error) {
             if (!self || !self->sessionSubscription_) return;
             auto draft = self->drafts_.find({project,thread});
+            if (draft != self->drafts_.end()) draft->guiding = false;
             // Persistent recovery is owned by the session. A late callback
             // cannot recreate a record already resolved by a native receipt.
             if (recovery.isEmpty() && !error.isEmpty() && draft != self->drafts_.end()) {
                 draft->steerError = error;
             }
+            self->discardEmptyDraft({project,thread});
             self->schedule();
         });
         render();
@@ -469,7 +476,8 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
     if (row.isEmpty()) {
         activityId_.clear();
         activities_->clear();
-        activityText_.clear();
+        activityItems_ = {};
+        activityProgress_.clear();
         activities_->hide();
         activityState_->setText(QStringLiteral("选择会话或 Agent 查看活动"));
         return;
@@ -487,8 +495,14 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
     if (ready && runningAgents_) state += QStringLiteral(" · %1 个 Agent 运行中").arg(runningAgents_);
     if (ready && waitingAgents_) state += QStringLiteral(" · %1 个 Agent 待处理").arg(waitingAgents_);
     activityState_->setText(state);
+    const auto visible = ready ? items : QJsonArray{};
+    if (activityId_ == threadId_ && activityItems_ == visible && activityProgress_ == progress) return;
+    const int y = activityId_ == threadId_ ? activities_->verticalScrollBar()->value() : 0;
+    activityId_ = threadId_;
+    activityItems_ = visible;
+    activityProgress_ = progress;
     QStringList lines;
-    if (ready) for (const auto& value : items) {
+    for (const auto& value : visible) {
         const auto item = value.toObject();
         const auto title = item.value("title").toString().toHtmlEscaped();
         const auto detail = item.value("detail").toString().toHtmlEscaped();
@@ -497,13 +511,8 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
     }
     if (!progress.isEmpty()) lines << QStringLiteral("<b>最近进展</b><br>") +
         progress.toHtmlEscaped().replace('\n',"<br>");
-    const auto html = lines.join("<br><br>");
-    activities_->setVisible(!html.isEmpty());
-    if (activityId_ == threadId_ && html == activityText_) return;
-    const int y = activityId_ == threadId_ ? activities_->verticalScrollBar()->value() : 0;
-    activityId_ = threadId_;
-    activityText_ = html;
-    activities_->setHtml(html);
+    activities_->setVisible(!lines.isEmpty());
+    activities_->setHtml(lines.join("<br><br>"));
     activities_->setMaximumHeight(qBound(60,int(lines.size()*3+1)*activities_->fontMetrics().lineSpacing()+6,264));
     activities_->verticalScrollBar()->setValue(y);
 }
@@ -741,6 +750,7 @@ void Workspace::submitDraft(const QString& text, const QJsonArray& skills, bool 
             if (self->current(latest) && latest.value("steerRecovery").toObject().isEmpty())
                 original->steerError = error;
         }
+        self->discardEmptyDraft(key);
         self->schedule();
     };
     if (steer) sessions_.SteerNow(text,skills,done);

@@ -99,6 +99,8 @@ bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
+    streamTimer_.setSingleShot(true);
+    QObject::connect(&streamTimer_, &QTimer::timeout, &streamTimer_, [this] { Publish(); });
     settingsDeadline_.setSingleShot(true);
     QObject::connect(&settingsDeadline_, &QTimer::timeout, &settingsDeadline_, [this] {
         if (!pendingSettings_.value("accepted").toBool()) return;
@@ -136,12 +138,17 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
 
 void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     ++connection_;
+    streamTimer_.stop();
+    navigation_ = {};
+    profilesByProvider_.clear();
+    profilesIndexed_ = false;
     settingsDeadline_.stop();
     if (connectionSubscription_) adapter_->Unsubscribe(connectionSubscription_);
     if (modelSubscription_) settings_->UnsubscribeModelSettings(modelSubscription_);
     if (projectSubscription_) projects_->Unsubscribe(projectSubscription_);
     connectionSubscription_ = modelSubscription_ = projectSubscription_ = 0;
     listeners_.clear();
+    resumeDone_ = {};
     history_.reset();
     nextSearch_.reset();
     searchHits_.clear();
@@ -171,7 +178,6 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     fullAccess_ = {};
     customAccess_ = {};
     stoppedTurns_ = {};
-    loadedRecoveries_.clear();
     invalidRecoveries_.clear();
     readOnly_.clear();
     namedEmpty_.clear();
@@ -193,6 +199,19 @@ void SessionModule::Unsubscribe(quint64 subscription) {
 }
 
 void SessionModule::Notify() {
+    navigation_.dirty = true;
+    Publish();
+}
+
+void SessionModule::StreamChanged(const QString& id, bool activity) {
+    if (activity && !navigation_.dirty) navigation_.activityChanges.insert(id);
+    // All changes have already been applied in native order. Batch only
+    // listener wakeups within this event-loop turn. Explicit reads stay live.
+    if (!streamTimer_.isActive()) streamTimer_.start(0);
+}
+
+void SessionModule::Publish() {
+    streamTimer_.stop();
     if (refreshDeferred_ && !opening_ && !PermissionChanging() && adapter_ && adapter_->Ready())
         return RefreshListing();
     ++notification_;
@@ -208,11 +227,13 @@ void SessionModule::Fail(const QString& reason) {
 
 void SessionModule::Request(const QString& method, QJsonObject params, ICodexAdapterModule::Reply reply) {
     const auto connection = connection_;
+    navigation_.dirty = true;
     ++inFlight_;
     adapter_->Request(method, std::move(params),
         [this, connection, reply = std::move(reply)](QJsonObject result, QString error) {
             if (!adapter_ || connection != connection_) return;
             --inFlight_;
+            navigation_.dirty = true;
             const auto before = notification_;
             reply(std::move(result), std::move(error));
             // A stale page may be deliberately ignored. Its completion can
@@ -277,12 +298,42 @@ bool SessionModule::CanRemoveQueued() const {
 
 bool SessionModule::CanStartQueued() const {
     const auto it = threads_.constFind(current_);
-    return CanSend() && it->status == "idle" && !it->busy() && !it->queued.isEmpty();
+    return CanSend() && !it->goalPending && it->stopAfterGoal.isEmpty()
+        && it->status == "idle" && !it->busy() && !it->queued.isEmpty();
 }
 
-QJsonObject SessionModule::Snapshot() const {
+void SessionModule::ProjectNavigation() const {
+    auto& cache = navigation_;
+    const bool ready = adapter_ && adapter_->Ready();
+    const bool projectsReady = projects_ && projects_->ProjectsReady();
+    const auto active = projects_ ? projects_->ActiveProjectId() : QString{};
+    if (!cache.dirty && cache.ready == ready && cache.projectsReady == projectsReady && cache.activeProject == active) {
+        bool changed = false;
+        for (const auto& id : std::as_const(cache.activityChanges)) {
+            const auto it = threads_.constFind(id);
+            const auto pos = cache.positions.value(id, -1);
+            if (pos < 0 || it == threads_.cend()) continue;
+            auto row = cache.rows.at(pos).toObject();
+            const auto activities = it->activity.rows();
+            const auto progress = it->activity.progress();
+            if (row.value("activities") == activities && row.value("progress") == progress) continue;
+            row["activities"] = activities;
+            row["progress"] = progress;
+            cache.rows.replace(pos, row);
+            changed = true;
+        }
+        cache.activityChanges.clear();
+        if (changed) ++cache.revision;
+        return;
+    }
+    cache.activeProject = active;
+    cache.ready = ready;
+    cache.projectsReady = projectsReady;
+    cache.positions.clear();
+    cache.activityChanges.clear();
     QJsonArray rows;
-    const auto blocked = ProtectedThreads();
+    cache.blocked = ProtectedThreads();
+    const auto& blocked = cache.blocked;
     for (const auto& id : order_) {
         const auto it = threads_.constFind(id);
         if (it == threads_.cend()) continue;
@@ -302,8 +353,19 @@ QJsonObject SessionModule::Snapshot() const {
                                 {"canAcceptDirectInput", it->direct && !it->child}};
         const auto flags = it->activityFlags();
         for (auto key = flags.begin(); key != flags.end(); ++key) row.insert(key.key(), key.value());
+        cache.positions.insert(id, rows.size());
         rows.append(row);
     }
+    if (cache.rows != rows) {
+        cache.rows = std::move(rows);
+        ++cache.revision;
+    }
+    cache.dirty = false;
+}
+
+QJsonObject SessionModule::Snapshot() const {
+    ProjectNavigation();
+    const auto& blocked = navigation_.blocked;
     const auto thread = threads_.value(current_);
     const bool ready = adapter_ && adapter_->Ready();
     // The list publishes roots before the selected thread can be opened.
@@ -330,12 +392,13 @@ QJsonObject SessionModule::Snapshot() const {
             {"rootUnavailable", rootUnavailable_}, {"skillWarning", skillWarning_},
             {"canSearch", CanHistory("search", {}, blocked)}, {"canListArchived", CanHistory("archived", {}, blocked)},
             {"canRemoveProject", removable}, {"creatingThread", CreatingThread()},
-            {"profileId", profile_}, {"permission", permission_}, {"threads", rows},
+            {"profileId", profile_}, {"permission", permission_}, {"threads", navigation_.rows},
+            {"threadsRevision", navigation_.revision},
             {"permissionConfirmed", PermissionConfirmed()},
             {"effectiveSandbox", PermissionConfirmed() ? thread.effectiveSandbox : QJsonObject{}},
             {"permissionChanging", PermissionChanging()},
             {"permissionPending", restoringSelection || opening_ || PermissionChanging()},
-            {"messages", transcript_.rows()}, {"busy", thread.busy()}, {"activeTurnId", thread.activeTurn},
+            {"busy", thread.busy()}, {"activeTurnId", thread.activeTurn},
             {"canSend", CanSend()}, {"canReorderQueued", CanSend() && thread.queued.size() > 1},
             {"approvalsReviewer", thread.reviewer},
             {"modelReroute", thread.modelReroute.value("turnId") == (thread.busy() ? thread.activeTurn : thread.lastFinished)
@@ -349,6 +412,8 @@ QJsonObject SessionModule::Snapshot() const {
             {"canChangeSettings", IdleForSettings()},
             {"hasMore", !paging_ && !cursor_.isEmpty()}, {"requests", PendingRequests()}, {"skills", skills_},
             {"usage", thread.usage}, {"recoveryIssue", RecoveryIssue()}};
+    transcript_.project(result);
+    CollaborationState(result, thread);
     const auto flags = thread.activityFlags();
     for (auto key = flags.begin(); key != flags.end(); ++key) result.insert(key.key(), key.value());
     return result;
@@ -448,16 +513,22 @@ bool SessionModule::SavePreferences() {
 }
 
 QString SessionModule::ProfileFor(const QString& provider) const {
-    QString match;
-    for (const auto& profile : settings_->ModelSettings().profiles) {
-        if (NativeProvider::ProviderId(profile) != provider) continue;
-        if (!match.isEmpty()) return {};
-        match = profile.id;
+    if (!profilesIndexed_) {
+        profilesByProvider_.clear();
+        const auto settings = settings_->ModelSettings();
+        for (const auto& profile : settings.profiles) {
+            const auto key = NativeProvider::ProviderId(profile);
+            if (profilesByProvider_.contains(key)) profilesByProvider_[key].clear();
+            else profilesByProvider_.insert(key, profile.id);
+        }
+        profilesIndexed_ = true;
     }
-    return match;
+    return profilesByProvider_.value(provider);
 }
 
 void SessionModule::ModelChanged() {
+    profilesIndexed_ = false;
+    navigation_.dirty = true;
     if (!adapter_->Ready()) return Notify();
     AgentModelProfile model;
     QString error;
@@ -484,7 +555,11 @@ void SessionModule::ModelChanged() {
 }
 
 void SessionModule::ClearView(const QString& threadId) {
+    navigation_.dirty = true;
+    resumeReason_.clear();
+    FinishResume(QStringLiteral("会话已切换，未重复恢复。"));
     if (threadId != current_) ConsiderRelease();
+    if (auto binding = live_.find(threadId); binding != live_.end()) binding->departure.reset();
     ++view_;
     current_ = threadId;
     profile_.clear();
@@ -498,7 +573,7 @@ void SessionModule::ClearView(const QString& threadId) {
         ? QStringLiteral("read-only") : QStringLiteral("workspace-write");
     cursor_.clear();
     visitedPages_.clear();
-    transcript_ = {};
+    transcript_.clear();
     opening_ = resumed_ = paging_ = loaded_ = false;
     error_.clear();
 }
@@ -574,17 +649,24 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
         if (stage == OpenStage::Interrupted && (permission_ != "danger-full-access"
             || !fullAccess_.contains(current_) || live != live_.cend() || thread.status != "notLoaded"))
             return OpenFailure(QStringLiteral("中断会话的原授权已变化，未恢复执行。"), false);
+        const bool stopping = !thread.interrupting.isEmpty() && thread.goalPending;
+        if (stage == OpenStage::Initial && stopping
+            && (live == live_.cend() || !live->subscribed || live->stamp != modelStamp_
+                || live->permission != permission_))
+            return OpenFailure(QStringLiteral("原回合的停止操作仍待核对，未恢复执行。"), false);
+        if (stage == OpenStage::Initial && !stopping
+            && !(thread.fresh && live != live_.cend() && live->subscribed))
+            return BeforeResume();
+        if (stage == OpenStage::Recheck && (!thread.queueReady || !thread.queued.isEmpty()
+            || thread.goal.isUndefined() || thread.activeGoal()))
+            return BrowseOnly(QStringLiteral("设置复核期间目标或待发状态发生变化，请核对后再恢复。"));
         if (live != live_.cend()) {
             if (live->project != project_.id || live->provider != thread.provider || live->service != serviceStamp_
                 || !sameRoot(live->root, project_.path))
                 return OpenFailure(QStringLiteral("当前线程的模型服务已变更，请重新连接核对。"), false);
             model_ = live->model;
-            if (!live->subscribed && stage == OpenStage::Initial) {
-                if (thread.busy()) return OpenFailure(QStringLiteral("原生会话正忙，未自动恢复输入。"), false);
-                checkingQueue_ = true;
-                ReadQueue(current_);
-                return Notify();
-            }
+            if (!live->subscribed && thread.busy())
+                return OpenFailure(QStringLiteral("原生会话正忙，未自动恢复输入。"), false);
             if (live->stamp != modelStamp_) {
                 if (stage == OpenStage::Initial && !thread.busy()) {
                     checkingQueue_ = true;
@@ -610,18 +692,13 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
                 if (!live->subscribed) return ReattachForSettings();
                 return ChangeSettings(permission_, live->plan, true);
             }
-            if (thread.fresh && live->subscribed) {
+            if (live->subscribed && (thread.fresh || thread.activeGoal() || !thread.queued.isEmpty()
+                || !thread.interrupting.isEmpty())) {
                 model_ = model.model;
                 planMode_ = live->plan;
                 effort_ = live->effort;
                 return Opened(false);
             }
-        } else if (stage == OpenStage::Initial && (thread.status != "notLoaded" || thread.direct || fullAccess_.contains(current_) || isCustom(permission_))) {
-            // thread/read has no effective sandbox. A loaded thread without
-            // a verified subscription must not drain an unknown queue.
-            checkingQueue_ = true;
-            ReadQueue(current_);
-            return Notify();
         }
     }
     const bool full = needsGrant(permission_);
@@ -697,6 +774,7 @@ void SessionModule::Open(const QString& profileId, bool create, OpenStage stage)
 
 void SessionModule::OpenFailure(const QString& reason, bool create) {
     opening_ = resumed_ = checkingQueue_ = false;
+    FinishResume(reason);
     if (needsGrant(permission_)) permission_ = QStringLiteral("read-only");
     if (!create) {
         if (auto it = threads_.find(current_); it != threads_.end()) it->reviewer.clear();
@@ -710,6 +788,7 @@ void SessionModule::OpenFailure(const QString& reason, bool create) {
 
 void SessionModule::Opened(bool create, const QJsonObject& initialPage) {
     opening_ = false;
+    resumeReason_.clear();
     const auto id = current_;
     const auto thread = threads_.value(id);
     live_.insert(id, LiveThread{project_.id, thread.provider, model_, permission_, modelStamp_, planMode_, effort_, serviceStamp_, project_.path});
@@ -727,6 +806,8 @@ void SessionModule::Opened(bool create, const QJsonObject& initialPage) {
         }
     } else RememberPermission(id, permission_);
     SaveSelection();
+    FinishResume(resumed_ ? QString{} : error_);
+    if (create) GoalRequest("thread/goal/get", {{"threadId", id}}, [](QJsonObject, QString) {});
     ReadQueue(id);
     if (thread.fresh) loaded_ = true;
     else if (!loaded_) LoadPage(initialPage);
@@ -835,6 +916,7 @@ void SessionModule::CheckEffectiveSettings() {
         return (resumed_ || restoring) && !thread.fresh && thread.direct && !thread.busy()
             && thread.status == "idle" && thread.projectRoot && (thread.queueReady || restoring)
             && thread.queued.isEmpty() && thread.queueRequest == queue
+            && !thread.goal.isUndefined() && !thread.activeGoal() && !thread.goalPending
             && ((restoring && !live_.contains(id)) || (live.project == project_.id
                 && live.provider == thread.provider && live.service == serviceStamp_))
             && !recoveries_.contains(id) && !steering_.contains(id)
@@ -861,17 +943,23 @@ void SessionModule::CheckEffectiveSettings() {
                 [this, id, current, safe](QString failure) {
                     if (!current()) return;
                     if (!failure.isEmpty() || !safe()) return UnconfirmedSettings();
-                    Request("thread/resume", {{"threadId", id}, {"excludeTurns", true}},
-                        [this, id, current, safe](QJsonObject effective, QString reason) {
+                    GoalRequest("thread/goal/get", {{"threadId", id}},
+                        [this, id, current, safe](QJsonObject, QString error) {
                             if (!current()) return;
-                            const auto native = effective["thread"].toObject();
-                            if (!reason.isEmpty() || !safe() || !ProjectRootThread(native) || native["id"] != id
-                                || native["status"].toObject()["type"] != "idle"
-                                || native["modelProvider"] != threads_.value(id).provider) return UnconfirmedSettings();
-                            effective["sandboxPolicy"] = effective.take("sandbox");
-                            effective["effort"] = effective.take("reasoningEffort");
-                            pendingSettings_["observed"] = effective;
-                            ConfirmSettings();
+                            if (!error.isEmpty() || !safe()) return UnconfirmedSettings();
+                            Request("thread/resume", {{"threadId", id}, {"excludeTurns", true}},
+                                [this, id, current, safe](QJsonObject effective, QString reason) {
+                                    if (!current()) return;
+                                    const auto native = effective["thread"].toObject();
+                                    if (!reason.isEmpty() || !safe() || !ProjectRootThread(native) || native["id"] != id
+                                        || native["status"].toObject()["type"] != "idle"
+                                        || native["modelProvider"] != threads_.value(id).provider)
+                                        return UnconfirmedSettings();
+                                    effective["sandboxPolicy"] = effective.take("sandbox");
+                                    effective["effort"] = effective.take("reasoningEffort");
+                                    pendingSettings_["observed"] = effective;
+                                    ConfirmSettings();
+                                });
                         });
                 });
         });
@@ -1046,8 +1134,37 @@ void SessionModule::Stop(const QString& threadId, const QString& turnId) {
     if (!thread.interrupting.isEmpty()) return;
     threads_[current_].interrupting = thread.activeTurn;
     if (const auto op = steering_.value(current_)) op->cancelled = true;
-    Request("turn/interrupt", {{"threadId", current_}, {"turnId", thread.activeTurn}},
-        [this, id = current_, turn = thread.activeTurn](QJsonObject, const QString& error) {
+    if (thread.goalPending) {
+        threads_[current_].stopAfterGoal = turnId;
+        return Notify();
+    }
+    PauseAndInterrupt(threadId, turnId, thread.activeGoal());
+}
+
+void SessionModule::PauseAndInterrupt(const QString& threadId, const QString& turnId, bool knownActive) {
+    const auto thread = threads_.value(threadId);
+    if (thread.activeTurn != turnId || thread.interrupting != turnId || thread.child || !adapter_->Ready()) return;
+    // The kernel owns both effects. Pausing alone does not interrupt, and
+    // an interrupt alone does not revoke a persistent objective.
+    if (knownActive && thread.projectRoot) {
+        return GoalRequest("thread/goal/set", {{"threadId", threadId}, {"origin", "user"}, {"status", "paused"}},
+            [this, threadId, turnId](QJsonObject, QString) {
+                const auto root = threads_.value(threadId);
+                if (current_ == threadId && root.activeTurn == turnId
+                    && (root.goal.isUndefined() || root.activeGoal()))
+                    error_ = QStringLiteral("未能确认目标已暂停，请核对目标状态。");
+                InterruptTurn(threadId, turnId);
+            });
+    }
+    InterruptTurn(threadId, turnId);
+}
+
+void SessionModule::InterruptTurn(const QString& threadId, const QString& turnId) {
+    const auto thread = threads_.value(threadId);
+    if (thread.activeTurn != turnId || thread.interrupting != turnId || thread.child || !adapter_->Ready())
+        return Notify();
+    Request("turn/interrupt", {{"threadId", threadId}, {"turnId", turnId}},
+        [this, id = threadId, turn = turnId](QJsonObject, const QString& error) {
             if (error.isEmpty()) return;
             auto it = threads_.find(id);
             if (it == threads_.end() || it->interrupting != turn) return;

@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 
+from NativeCollaboration import Exchange, check_projection, delivery, messages, output_text
+
 
 MODEL = "gpt-5.5"
 PARENT = "isolated-parent-input"
@@ -74,11 +76,14 @@ class Responses(BaseHTTPRequestHandler):
                 return self.reply(encode({"input_tokens": 300}), "application/json")
             assert self.path == "/v1/responses", self.path
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert body["model"] == MODEL and body["stream"]
+            exchange = getattr(self.server, "exchange", None)
+            assert body["model"] == (exchange.model if exchange else MODEL) and body["stream"]
             with self.server.lock:
-                step, item = self.next_item(body)
+                step, item = exchange.reply(body) if exchange else self.next_item(body)
                 assert step not in self.server.steps, f"duplicate model step {step}"
                 self.server.steps.append(step)
+            if exchange:
+                exchange.before_response(step)
             if step == "controls-active":
                 # Keep the actual turn busy until the client has edited the native queue.
                 self.server.received.set()
@@ -111,39 +116,36 @@ class Responses(BaseHTTPRequestHandler):
     @staticmethod
     def next_item(body):
         inputs = body["input"]
-        text = json.dumps(inputs)
-        last = next((row for row in reversed(inputs) if row.get("role") == "user"), {})
-        for part in last.get("content", []):
-            value = part.get("text", "")
-            if value.startswith(("stop-active-", "stop-retained-", "stop-fresh-", "stop-after-resume-")):
-                return value, answer("answered-" + value)
+        users = messages(inputs, "user")
+        if users and users[-1].startswith(("stop-active-", "stop-retained-", "stop-fresh-", "stop-after-resume-")):
+            return users[-1], answer("answered-" + users[-1])
         outputs = {}
         for item in inputs:
             if item.get("type") == "function_call_output":
                 key = item["call_id"]
                 assert key not in outputs, "duplicated tool output"
-                outputs[key] = item["output"]
-        if PROFILE_INPUT in text:
+                outputs[key] = output_text(item["output"])
+        if PROFILE_INPUT in users:
             assert not outputs
             return "profile-selection", answer("profile-reply")
-        if TERMINAL_INPUT in text:
+        if TERMINAL_INPUT in users:
             assert {"exec_command", "write_stdin"} <= {t.get("name") for t in body["tools"]}
             assert list(outputs) == list(TERMINAL_CALLS[:len(outputs)])
             if len(outputs) == len(TERMINAL_CALLS):
                 return "terminals-running", answer("terminal-reply")
             identity = TERMINAL_CALLS[len(outputs)]
             return identity, call(identity, "exec_command", {"cmd": SLEEP, "login": False, "yield_time_ms": 250})
-        if ACTIVE in text:
-            assert REMOVED not in text, "deleted queue input reached the provider"
-            if STEER not in text:
-                assert not outputs and QUEUED not in text
+        if ACTIVE in users:
+            assert REMOVED not in users, "deleted queue input reached the provider"
+            if STEER not in users:
+                assert not outputs and QUEUED not in users
                 return "controls-active", call(PROBE, TOOL["name"], CHILD_ARGUMENTS)
-            assert SAMPLE in json.dumps(outputs[PROBE]), "preview result missing after steer"
-            if QUEUED in text:
-                assert "steered-reply" in text, "queued input reached the active turn"
+            assert json.loads(outputs[PROBE]) == {"sample": SAMPLE}, "preview result missing after steer"
+            if QUEUED in users:
+                assert "steered-reply" in messages(inputs, "assistant"), "queued input reached the active turn"
                 return "controls-queued", answer("queued-reply")
             return "controls-steered", answer("steered-reply")
-        if PLAN_INPUT in text:
+        if PLAN_INPUT in users:
             assert not outputs
             assert any("<collaboration_mode>" in part["text"] and "<proposed_plan>" in part["text"]
                        for item in inputs if item.get("role") == "developer"
@@ -151,21 +153,18 @@ class Responses(BaseHTTPRequestHandler):
             item = answer("native-plan")
             item["content"][0]["text"] = "Review\n<proposed_plan>\n" + PLAN_TEXT + "</proposed_plan>\nReady."
             return "controls-plan", item
-        if PARENT not in text:
-            assert CHILD in text and INSPECT not in text, "unexpected input or inherited parent history"
+        if PARENT not in users:
+            assert delivery(inputs, False, "NEW_TASK", "/root", "/root/worker", CHILD) == 1
+            assert not any(row.get("call_id") == INSPECT for row in inputs), "inherited parent history"
             if not outputs:
                 assert any(t["type"] == "function" and t["name"] == TOOL["name"] for t in body["tools"])
                 return "child-inspect", call(CHILD_INSPECT, TOOL["name"], CHILD_ARGUMENTS)
-            assert SAMPLE in json.dumps(outputs[CHILD_INSPECT])
+            assert json.loads(outputs[CHILD_INSPECT]) == {"sample": SAMPLE}
             if PERMISSIONS not in outputs:
                 return "child-request", call(PERMISSIONS, "request_permissions",
                                              {"permissions": {"file_system": {"write": ["."]}}},
                                              namespace="permissions")
-            decision = outputs[PERMISSIONS]
-            if isinstance(decision, list):
-                part, = decision
-                decision = part["text"]
-            decision = json.loads(decision)
+            decision = json.loads(outputs[PERMISSIONS])
             assert decision["scope"] == "turn" and not any(decision["permissions"].values())
             return "child", answer(CHILD_REPLY)
         if not outputs:
@@ -173,15 +172,112 @@ class Responses(BaseHTTPRequestHandler):
             group, = [t for t in body["tools"] if t["type"] == "namespace" and t["name"] == "collaboration"]
             assert {"spawn_agent", "wait_agent"} <= {t["name"] for t in group["tools"]}
             return "inspect", call(INSPECT, TOOL["name"], ARGUMENTS)
-        assert "fixture-missing-file" in json.dumps(outputs[INSPECT]), "tool failure did not reach the next step"
+        assert outputs[INSPECT] == "fixture-missing-file", "tool failure did not reach the next step"
         if SPAWN not in outputs:
             return "spawn", call(SPAWN, "spawn_agent", {"task_name": "worker", "message": CHILD,
-                                                         "fork_turns": "none"}, namespace="collaboration")
-        assert "/root/worker" in json.dumps(outputs[SPAWN]), "native spawn did not return the task path"
-        if CHILD_REPLY not in text and WAIT not in outputs:
+                                                         "fork_turns": "none"}, namespace="collaboration",
+                                 encrypted_function_args=[])
+        assert json.loads(outputs[SPAWN])["task_name"] == "/root/worker"
+        received = delivery(inputs, False, "FINAL_ANSWER", "/root/worker", "/root", CHILD_REPLY)
+        if not received and WAIT not in outputs:
             return "wait", call(WAIT, "wait_agent", {"timeout_ms": 10000}, namespace="collaboration")
-        assert CHILD_REPLY in text, "parent did not observe the child completion"
+        assert received == 1, "parent did not observe the child completion"
         return "parent", answer(PARENT_REPLY)
+
+
+def verify_mail(exe, root, peer, projected):
+    exchange = Exchange(projected, call, answer)
+    home, work = root / (exchange.prefix + "home"), root / (exchange.prefix + "work")
+    home.mkdir()
+    work.mkdir()
+    sample = work / CHILD_ARGUMENTS["path"]
+    sample.write_text(SAMPLE, encoding="ascii")
+    options = thread_options(peer, work)
+    options["model"] = exchange.model
+    if projected:
+        provider = options["config"]["model_providers"][options["modelProvider"]]
+        provider["capabilities"] = {"plaintext_agent_messages": True}
+    peer.exchange = exchange
+    try:
+        with native(exe, home, peer) as server:
+            parent = confirm(server.request("thread/start", **options, historyMode="paginated", dynamicTools=[TOOL]), options)
+            turn = start_input(server, parent, exchange.question)["id"]
+
+            def complete(message):
+                params = message.get("params", {})
+                if message.get("method") == "item/tool/call":
+                    return True
+                if params.get("threadId") != parent:
+                    return False
+                if message.get("method") == "turn/completed":
+                    return True
+                item = params.get("item", {})
+                if message.get("method") == "item/started" and item.get("tool") == "wait":
+                    assert params["turnId"] == turn
+                    if item["id"] == "terminal":
+                        exchange.mark("enter-terminal")
+                        return False
+                    gate = item["id"].removeprefix("wait-")
+                    assert not exchange.gates[gate].is_set()
+                    exchange.mark(item["id"])
+                    exchange.gates[gate].set()
+                return False
+
+            # The child is still sampling when the root sends its message. Its
+            # first tool output makes the native session read the mailbox again.
+            probe = server.until(exchange.prefix + "probe", complete)
+            assert probe["method"] == "item/tool/call"
+            params = probe["params"]
+            assert params["callId"] == "probe" and params["tool"] == TOOL["name"]
+            assert params["arguments"] == CHILD_ARGUMENTS
+            server.send({"id": probe["id"], "result": {"success": True, "structuredContent": {
+                "sample": sample.read_text(encoding="ascii")}}})
+            done = server.until(exchange.prefix + "summary", complete)["params"]["turn"]
+            assert done["id"] == turn and done["status"] == "completed" and not done.get("error")
+            assert exchange.replies == ["first", "second", "last"]
+            items = [(m["params"]["threadId"], m["params"]["turnId"], m["params"]["item"])
+                     for m in server.events if m["method"] == "item/completed"]
+            activities = {i["id"]: (thread, tid, i) for thread, tid, i in items
+                          if i["type"] == "subAgentActivity"}
+            threads = {}
+            for label, path in [("all", exchange.FULL), ("none", exchange.FRESH)]:
+                thread, tid, activity = activities[label]
+                assert (thread, tid) == (parent, turn)
+                assert activity["kind"] == "started" and activity["agentPath"] == path
+                threads[label] = activity["agentThreadId"]
+            assert len({parent, *threads.values()}) == 3
+            for label, sender, receiver in [("send", parent, threads["none"]), ("follow", parent, threads["none"])]:
+                source, _, activity = activities[label]
+                assert source == sender and activity["kind"] == "interacted" and activity["agentThreadId"] == receiver
+            for thread, answers in [(threads["none"], ["first", "last"]), (threads["all"], ["second"]),
+                                    (parent, ["summary"])]:
+                outputs = [(tid, i["text"]) for owner, tid, i in items
+                           if owner == thread and i["type"] == "agentMessage"]
+                expected = ["-".join(exchange.tokens[k] for k in exchange.replies)] if thread == parent else [
+                    exchange.tokens[k] for k in answers]
+                assert [text for _, text in outputs] == expected
+                assert len({tid for tid, _ in outputs}) == len(expected)
+                assert [m["params"]["turn"]["id"] for m in server.events
+                        if m["method"] == "turn/started" and m["params"]["threadId"] == thread
+                        ] == [tid for tid, _ in outputs]
+            assert params["threadId"] == threads["none"] and params["turnId"] != turn
+            # An explicit per-thread policy wins over both bundled defaults. The
+            # peer checks actual developer input, not the config sent by the test.
+            exchange.override = exchange.prefix + "custom-policy"
+            options["config"]["features"] = {"multi_agent_v2": {
+                "enabled": True, "multi_agent_mode_hint_text": exchange.override}}
+            fresh = confirm(server.request("thread/start", **options, historyMode="paginated"), options)
+            assert fresh != parent
+            mark = len(server.events)
+            row = start_input(server, fresh, exchange.override + "-input")
+            ended = notification(server, mark, "turn/completed", fresh)["turn"]
+            assert ended["id"] == row["id"] and ended["status"] == "completed" and not ended.get("error")
+            assert peer.steps[-1] == exchange.prefix + "override"
+            print(exchange.prefix, "observed actions / elapsed ms", exchange.trace, flush=True)
+    finally:
+        for gate in exchange.gates.values():
+            gate.set()
+        del peer.exchange
 
 
 def environment(home):
@@ -269,13 +365,15 @@ class AppServer:
 
 
 @contextmanager
-def native(exe, home, peer):
+def native(exe, home, peer, *, settings=()):
     args = [exe, "-c", "features.multi_agent_v2.enabled=true", "-c", "agents.enabled=true",
             "-c", "features.multi_agent_v2_dynamic_tools=true", "-c", "features.request_permissions_tool=true",
             "-c", "features.plugins=false", "-c", "check_for_update_on_startup=false",
             "-c", "analytics.enabled=false"]
     if os.name == "nt":
         args.extend(["-c", 'windows.sandbox="unelevated"'])
+    for setting in settings:
+        args.extend(["-c", setting])
     args.extend(["app-server", "--listen", "stdio://"])
     with subprocess.Popen(args, cwd=home, env=environment(home), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -466,7 +564,9 @@ def verify(exe, root, peer):
         child_info = server.request("thread/read", threadId=child, includeTurns=False)["thread"]
         assert child_info["id"] == child and child_info["parentThreadId"] == parent
         child_turn, child_items = history(server, child)
-        assert child_turn == original_child_turn and PARENT not in json.dumps(child_items)
+        assert child_turn == original_child_turn
+        assert all(part.get("text") != PARENT for item in child_items if item["type"] == "userMessage"
+                   for part in item["content"])
         assert any(i["type"] == "agentMessage" and i["text"] == CHILD_REPLY for i in child_items)
         check = server.request("thread/list", ancestorThreadId=parent, limit=100)
         assert check["nextCursor"] is None
@@ -961,6 +1061,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
+    parser.add_argument("--case", choices=("board", "goals", "hooks"))
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     args.scratch.mkdir(parents=True, exist_ok=True)
@@ -972,7 +1073,20 @@ def main():
         service = threading.Thread(target=peer.serve_forever, daemon=True)
         service.start()
         try:
+            if args.case:
+                if args.case == "board":
+                    from NativeBoardChecks import verify as check
+                elif args.case == "goals":
+                    from NativeGoalChecks import verify as check
+                else:
+                    from NativeHookChecks import verify as check
+                check(exe, Path(temp), peer)
+                print("Native", args.case, "verified:", peer.steps, flush=True)
+                return
+            check_projection()
             verify(exe, Path(temp), peer)
+            for projected in (False, True):
+                verify_mail(exe, Path(temp), peer, projected)
             verify_profiles(exe, Path(temp), peer)
             verify_controls(exe, Path(temp), peer)
             for retain in (False, True):

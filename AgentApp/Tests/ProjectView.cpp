@@ -414,7 +414,9 @@ class ProjectView final : public AgentApp::IAgentView {
             return finish();
         }
         if (stage_ == "unavailable") {
-            if (step_ == 7) {
+            // Six membership/queue refusals, then six goal refusals before an idle removal.
+            constexpr int attempts = 13;
+            if (step_ == attempts) {
                 require(rows.isEmpty() && id.isEmpty(), "Offline project was not removed");
                 return finish();
             }
@@ -426,7 +428,7 @@ class ProjectView final : public AgentApp::IAgentView {
                     && !state["canSend"].toBool() && state["threads"].toArray().isEmpty()
                     && state["skills"].toArray().isEmpty(), "Offline project gained execution privileges");
             projects_->SetNamedEmptyHints({"blind", "away"});
-            return projects_->RemoveProject(id, done(step_ == 6));
+            return projects_->RemoveProject(id, done(step_ == attempts - 1));
         }
         if (stage_ == "reconnect") {
             if (!step_) return projects_->OpenProject(first_, {}, done(false));

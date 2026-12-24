@@ -71,9 +71,19 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 [会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 保存选择、权限偏好和需要按 ID 核实的已命名空会话提示。完全访问只在明确选择且内核确认后记入原线程的 `fullAccess` 绑定摘要，核对项目、根目录及文件系统标识、线程、服务和模型。恢复时以 Codex 原生接受的沙箱和审批策略为准。界面分别显示核对中、未确认和已生效的权限。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 分别标出待审批和等待用户输入，提问是否阻塞取原始 `isBlocking`。自动审核、严格审核和认证恢复按线程与活动回合投影，自动审核还按审核 ID 区分。只发布状态，不显示这些通知中的服务正文。
 
-离开空闲根会话后，[会话层](../AgentApp/Modules/SessionModule/ThreadRelease.cpp)用 `thread/loaded/list` 核对已加载线程。仅在原生归属及空闲状态已核实、普通及归档后代都为空、没有待答请求、未决输入、后台终端和待发项时，才调用 `thread/unsubscribe`。退订只针对本连接，其他客户端仍可能保持加载。重新选中时先等在途退订返回，再核实身份并恢复订阅。内核的 `thread/closed` 通知会清除当前连接的活动状态。
+离开空闲根会话后，[会话层](../AgentApp/Modules/SessionModule/ThreadRelease.cpp)用 `thread/loaded/list` 核对已加载线程。仅在原生归属及空闲状态已核实、普通及归档后代都为空、没有活动目标、待答请求、未决输入、后台终端和待发项时，才调用 `thread/unsubscribe`。退订只针对本连接，其他客户端仍可能保持加载。重新选中时先等在途退订返回，再核实身份并恢复订阅。内核的 `thread/closed` 通知会清除当前连接的活动状态。
 
-带待发项的完全访问会话冷启动时，还要核实中断凭据。工作台仅在本机发起停止、收到同一活动回合的中断终态且原授权有效时保存 `stoppedTurns`。恢复前检查根线程尚未加载、原授权仍匹配、队列未变，且原生最近回合的 ID、`interrupted` 状态和完成时间均可核实。新回合开始或授权变化会清除对应凭据。详见[队列恢复限制](AgentApp原生队列转引导评估.md)。
+### 目标与恢复
+
+[会话目标](../AgentApp/Modules/SessionModule/SessionGoals.cpp)以所选项目根线程的 `thread/goal/get` 和 `thread/goal/updated`、`thread/goal/cleared` 通知为准。未核实与已确认无目标分别处理，迟到的响应不覆盖新通知。用户通过 `thread/goal/set` 或 `thread/goal/clear` 修改目标，显式标注 `origin=user`。`tokenBudget` 只约束当前目标，省略表示保持，传 `null` 表示清除上限。目标状态、累计用量与当前回合状态分开显示。
+
+冷打开前先核对目标和原生队列。无法核实时只读历史。没有已核实的当前订阅且存在活动目标或待发项时，默认先浏览历史，不调用 `thread/resume`。用户确认「恢复会话…」后再次核对目标、队列和加载状态。恢复可触发内核继续目标或消费队列，客户端不补发输入。
+
+无活动目标的完全访问会话带待发项冷启动时，只有核实中断凭据才可自动恢复。工作台仅在本机发起停止、收到同一活动回合的中断终态且原授权有效时保存 `stoppedTurns`。恢复前检查根线程尚未加载、原授权仍匹配、队列未变，且原生最近回合的 ID、`interrupted` 状态和完成时间均可核实。新回合开始或授权变化会清除对应凭据。详见[队列恢复限制](AgentApp原生队列转引导评估.md)。
+
+单独暂停目标保留正在运行的回合。「停止」固定原线程和回合，如有活动目标先请求暂停，再对仍在运行的原回合请求中断。暂停未确认时仍尝试中断，分别核对两项结果。中断不会撤回待发项，`thread/queue/start` 只用于启动核对过的队首。
+
+### 历史与运行控制
 
 [历史读取](../AgentApp/Modules/SessionModule/SessionHistory.cpp)在恢复时用 `initialTurnsPage` 请求初始页，后续使用 `thread/turns/list` 与 `thread/items/list`。按线程、回合及条目身份合并实时事件和分页结果，避免旧页覆盖新活动。命令和 MCP 工具输出可由内核延迟提供，用户点「查看完整结果」时再用 `thread/items/read` 读取指定条目。
 
@@ -86,6 +96,20 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 标题查找使用项目范围的 `thread/list`。正文使用 `thread/searchOccurrences`，它只按线程查询。客户端先核对项目根和线程归属，按原生游标读取可见用户消息及助手回复，保留命中片段、回合和条目 ID。每批最多 64 页或 100 条命中。线程归属无法核实时跳过并计入页数，明确提示结果不完整。继续搜索时，会话层核对项目、列表代次和关键词，重查当前根的归属，接续原生游标及未查线程。界面回传当前查询的原始命中行。会话层复核命中标识、项目、线程与游标，用原生回合和条目查询定位正文。
 
 [运行控制](../AgentApp/Modules/SessionModule/NativeControls.cpp)先核实所选根会话，使用 `thread/backgroundTerminals/list` 查询该线程的后台终端。单项终止同时核对进程和条目标识，再调用 `thread/backgroundTerminals/terminate`。清理全部终端须单独明确确认，使用 `thread/backgroundTerminals/clean`。这些操作不枚举操作系统进程。更多候选能力见[原生扩展能力评估](AgentApp原生扩展能力评估.md)。
+
+### 原生协作与消息板
+
+[多代理指引](../codex_source/codex-rs/core/src/session/multi_agents.rs)按生效的角色、委派策略和实际工具提供，保留自定义指令。模型评估并行收益和依赖，交给子代理的独立任务须包含必要上下文。复核时提供原始证据，有条件时用确定性工具核算。补充工作优先复用原代理，收齐必要结果后整合。委派、收信与后续动作由 Codex 处理。
+
+[消息板](../AgentApp/Views/SessionUI/BoardPage.cpp)限已加载且权限确认的当前根会话树。客户端通过 `thread/messageBoard/read` 传入 `threadId`、`operation` 和原生 `arguments`，只读 `result`，不为查询恢复线程。五项查询为 `get_channels`、`list_threads`、`search_posts`、`read_thread`、`read_post`。列表按 `next_cursor` 翻页。`read_thread` 以讨论的 `thread_id` 取主题与回复，`text_preview` 可能截断。`read_post` 固定帖子 `message_id`，将 `next_offset_chars` 作为下次 `offset_chars`，读到 `n_chars` 为止。
+
+内核的[讨论工具集](../codex_source/codex-rs/message-board/src/tools/selection.rs)还包括 `create_channel`、`subscribe`、`unsubscribe`、`post`，共九项。代理按当前角色实际可用的工具操作。长篇或需复用的成果可以发帖并传递 `message_id`。通知、引用和代理消息只提供协作信息，不能授予额外权限或证明验收通过。
+
+### Hook 信任与检查证据
+
+[Hook 清单](../AgentApp/Modules/SessionModule/SessionHooks.cpp)通过 `hooks/list` 查询已加载会话或当前项目目录。用户选定一个已启用、非托管且待信任或有变更的版本，客户端重新核实来源、标识和摘要，再用 `config/batchWrite` 更新 Codex 用户配置中的 `hooks.state`，重载并回读。信任可能影响其他会话。命令 Hook 可能在模型沙箱之外运行。
+
+运行记录取自当前连接的 `hook/started` 和 `hook/completed`。断线后不从清单推断执行结果。历史中的 `hookPrompt` 只显示片段数量，隐藏正文。[资源技能](../AgentApp/Tools/Skills/asset-engineering/SKILL.md)按用户指定的项目、根会话及文件生成可供审阅的配置。检查结论仅覆盖实际核实的文件、版本和检查项。目标完成、Hook 结束或格式通过均不能单独证明业务验收通过。
 
 ### 文件与工具
 

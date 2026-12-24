@@ -142,12 +142,139 @@ def items(key):
                  text="**本周更新**\n\n- 搜索结果会优先展示更相关的记录。\n- 新增标签筛选，查找常用笔记更方便。\n- 修复了编辑长文时光标偶尔跳动的问题。")]
 
 
+class Collaboration:
+    """The peer only accepts the root and explicit operations exercised by the UI."""
+    def __init__(self):
+        self.goal = None
+        self.changes = 0
+        self.trust = False
+        self.read = 0
+        self.posts = 0
+        self.project_hooks = 0
+
+    def handle(self, method, params, rpc):
+        if method == "thread/goal/get" and params.get("threadId") == MAIN:
+            assert params == {"threadId": MAIN}
+            emit(id=rpc, result=dict(goal=self.goal))
+        elif method == "thread/goal/set":
+            expected = [
+                dict(objective="核对本周发布清单", status="active", tokenBudget=12000),
+                dict(objective="核对本周发布清单与文档"),
+                dict(tokenBudget=None), dict(status="paused"), dict(status="active")]
+            update = expected[self.changes]
+            assert params == dict(threadId=MAIN, origin="user", **update), params.keys()
+            self.changes += 1
+            if self.goal is None:
+                self.goal = dict(threadId=MAIN, tokensUsed=320, timeUsedSeconds=12, createdAt=1)
+            self.goal.update(update, updatedAt=1+self.changes)
+            emit(id=rpc, result=dict(goal=self.goal))
+            notify("thread/goal/updated", threadId=MAIN, turnId=None, goal=self.goal)
+        elif method == "thread/goal/clear":
+            assert self.changes == 5 and self.goal and params == dict(threadId=MAIN, origin="user")
+            self.goal = None
+            emit(id=rpc, result=dict(cleared=True))
+            notify("thread/goal/cleared", threadId=MAIN)
+            (ROOT / "goals-checked").touch()
+        elif method == "thread/messageBoard/read":
+            assert set(params) == {"threadId", "operation", "arguments"} and params["threadId"] == MAIN
+            data = self.board(params["operation"], params["arguments"])
+            emit(id=rpc, result=dict(result=data))
+        elif method == "hooks/list" and "cwds" in params:
+            assert set(params) == {"cwds"} and [Path(p) for p in params["cwds"]] == [ROOT / "spare"]
+            self.project_hooks += 1
+            assert self.project_hooks <= 2
+            if self.project_hooks == 1:
+                hold_reply("hooks-rename")
+            else:
+                assert (ROOT / "hooks-rename-released").exists()
+                (ROOT / "hooks-reopened").touch()
+            emit(id=rpc, result=dict(data=[dict(cwd=str(ROOT / "spare"), hooks=[], warnings=[], errors=[])]))
+        elif method == "hooks/list":
+            assert params == dict(threadId=MAIN)
+            self.read += 1
+            source = str(PROJECT / ".codex" / "hooks.json")
+            hook = dict(key="fixture-private-key", eventName="stop", handlerType="command",
+                        command="hidden-hook-command", matcher=None, timeoutSec=30, statusMessage=None,
+                        additionalContextLimit=None, sourcePath=source, source="project", pluginId=None,
+                        environmentId=None, displayOrder=0, enabled=True, isManaged=False,
+                        currentHash="sha256:"+"a"*64, trustStatus="trusted" if self.trust else "modified")
+            group = dict(cwd=str(PROJECT), hooks=[hook], warnings=[], errors=[])
+            emit(id=rpc, result=dict(data=[group]))
+            if self.read == 1:
+                run = dict(id="run-1", eventName="stop", handlerType="command", executionMode="sync", scope="thread",
+                           sourcePath=source, source="project", displayOrder=0, status="running",
+                           statusMessage=None, startedAt=1000, completedAt=None, durationMs=None, entries=[])
+                notify("hook/started", threadId=MAIN, turnId=None, run=run)
+                run.update(status="blocked", completedAt=1011, durationMs=11,
+                           entries=[dict(kind="feedback", text="hidden-hook-output")])
+                notify("hook/completed", threadId=MAIN, turnId=None, run=run)
+        elif method == "config/batchWrite" and any(e.get("keyPath") == "hooks.state" for e in params["edits"]):
+            assert not self.trust and self.read >= 2 and (ROOT / "hook-confirmed-released").exists()
+            assert params == dict(edits=[dict(keyPath="hooks.state", mergeStrategy="upsert",
+                                              value={"fixture-private-key": {"trusted_hash":"sha256:"+"a"*64}})],
+                                  reloadUserConfig=True)
+            self.trust = True
+            emit(id=rpc, result=dict(status="ok", version="2", filePath=str(ROOT / "config.toml"),
+                                     overriddenMetadata=None))
+            (ROOT / "hook-trusted").touch()
+        else:
+            return False
+        return True
+
+    def board(self, op, args):
+        def page(results, cursor=None):
+            return dict(results=results, n_returned=len(results), has_more=cursor is not None, next_cursor=cursor)
+        topic = "14148d66-c3a6-4ae1-9c5f-072bfe8c2d00"
+        msg = "6be82599-9262-4802-a40c-b4cb809c7a5a"
+        meta = dict(message_id=msg, thread_id=topic, author="/editor", channel_name="release",
+                    created_at="2026-01-01T12:00:00Z")
+        body = "📌 核对 <b>发布说明</b>。"
+        post = dict(**meta, text_preview=body[:4], n_chars=len(body), truncated=True)
+        if op == "get_channels":
+            assert args == {"limit":20}
+            return page([dict(channel_name="release", message_count=2, description="本周发布记录",
+                              created_by="/editor", created_at=meta["created_at"], last_message_id=msg)])
+        if op == "list_threads":
+            assert args == dict(limit=20, channel_name="release")
+            return page([dict(root_post=post, thread_id=topic, reply_count=1, latest_reply=None,
+                              last_activity_at=meta["created_at"])])
+        if op == "read_thread":
+            assert args == dict(limit=20, thread_id=topic)
+            return dict(root_post=post, **page([]))
+        if op == "read_post":
+            start = (0, 0, 4, 4)[self.posts]
+            assert args == dict(message_id=msg,offset_chars=start,limit_chars=4096)
+            self.posts += 1
+            if self.posts == 1:
+                return dict(**meta,text="📌",n_chars=10,next_offset_chars=10)
+            if self.posts == 2:
+                assert (ROOT / "board-offset-released").exists()
+            if self.posts == 3:
+                return dict(**meta,text=body[start:-1],n_chars=len(body)-1,next_offset_chars=len(body)-1)
+            if self.posts == 4:
+                assert (ROOT / "board-total-released").exists()
+            end = len(body) if start else 4
+            return dict(**meta,text=body[start:end],n_chars=len(body),next_offset_chars=end)
+        assert op == "search_posts" and self.posts == 4
+        if args == dict(query="发布", limit=20):
+            return page([post],"next-board")
+        if args == dict(query="切换",limit=20):
+            hold_reply("board-switch")
+            return page([dict(post,text_preview="late-board-content")])
+        assert args == dict(query="发布",limit=20,cursor="next-board")
+        (ROOT / "board-read").touch()
+        return page([dict(post,message_id="2e9bdaa3-4c04-4ea9-851b-cadec1c05034",
+                          text_preview="发布已核对",n_chars=5,truncated=False)])
+
+
 def serve():
+    tools = Collaboration()
     restored = (ROOT / "other-created").exists()
     lost_file = ROOT / "lost-direct.json"
     lost = json.loads(lost_file.read_bytes()) if lost_file.exists() else None
     cold = (ROOT / "cold-recovery").exists() or lost is not None
     pending_delete = (ROOT / "unknown-delete").exists()
+    queue_burst = 0
     stop_case = (ROOT / "stop-case").exists()
     submission_case = (ROOT / "submission-case").exists()
     checking_spare = False
@@ -277,6 +404,15 @@ def serve():
             continue
         if method == "thread/queue/list":
             assert owner and not params.get("cursor")
+            if queue_burst == 1 and owner == MAIN:
+                queue_burst = 2
+                # The first read is still pending when the same native entry
+                # changes back. All intervening notifications supersede it.
+                for _ in range(12):
+                    notify("thread/queue/changed", threadId=MAIN)
+                emit(id=rpc, result=dict(data=queue, manualStart=False, nextCursor=None))
+                queue[1]["input"][0]["text"] = STEER
+                continue
             if (ROOT / "checking-removal").is_file():
                 (ROOT / ("queue-checked-" + owner)).touch()
             if queue and not stop_case and not (ROOT / "queue-released").exists():
@@ -289,6 +425,12 @@ def serve():
                 notify("thread/queue/changed",threadId=MAIN)
             if (owner == MAIN and not pending_delete and not stop_case and len(queue) == 2 and
                     queue[1]["id"] == "to-steer" and not (ROOT / "held-edit-released").exists()):
+                if not queue_burst:
+                    hold_reply("queue-aba")
+                    queue_burst = 1
+                    queue[1]["input"][0]["text"] = "中间修订"
+                    notify("thread/queue/changed",threadId=MAIN)
+                    continue
                 changing = not (ROOT / "held-guide-released").exists()
                 hold_reply("held-guide" if changing else "held-edit")
                 queue[1]["input"][0]["text"] = "待发内容已变。" if changing else STEER
@@ -308,6 +450,8 @@ def serve():
             assert set(bindings) == {MAIN, FORK, OTHER}
             retirement_reads.update(bindings)
             emit(id=rpc,result=dict(data=[MAIN, FORK, OTHER],nextCursor=None))
+            continue
+        if tools.handle(method, params, rpc):
             continue
         if handle_project(ROOT,req,emit):
             continue
@@ -484,6 +628,10 @@ def serve():
             (ROOT / "deleted").touch()
             emit(id=rpc, result={})
         elif method in ("thread/start", "thread/resume"):
+            if lost and lost["queue"]:
+                assert method == "thread/resume" and owner == MAIN and (ROOT / "explicit-resume-released").exists()
+                assert not (ROOT / "explicit-resumed").exists()
+                (ROOT / "explicit-resumed").touch()
             if (ROOT / "noncurrent-released").exists():
                 assert (ROOT / "select-parent-released").exists(), "context menu resumed another thread"
             if restored and method == "thread/resume":

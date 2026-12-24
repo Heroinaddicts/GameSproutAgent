@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.parse
@@ -117,7 +118,44 @@ def copy_verified(source, destination, entries):
         copy(source / name, destination / name)
 
 
-def run(root, entries, unpack, verify, description):
+def verified_cli(root, arch):
+    node, package = backend.verify_runtime(root, arch)
+    # A Windows executable can load adjacent DLLs before Node enforces its
+    # permission model. Unrelated files outside the package are not inputs.
+    sidecars = {node.name.casefold() + suffix for suffix in (".local", ".manifest")}
+    for item in root.iterdir():
+        name = item.name.rstrip(" .").casefold()
+        if name.endswith(".dll") or name in sidecars:
+            raise ValueError(f"Unverified Windows loader input beside {node}")
+    return node, package
+
+
+def verify_installation(root, arch):
+    """Exercise only the verified local REA CLI, before a client watches this tree."""
+    import ctypes
+
+    node, package = verified_cli(root, arch)
+    system = ctypes.create_unicode_buffer(32768)
+    if not 0 < ctypes.windll.kernel32.GetWindowsDirectoryW(system, len(system)) < len(system):
+        raise OSError("Cannot locate the Windows directory for the REA version check")
+    env = {"SystemRoot": system.value}
+    flags = ["--permission", f"--allow-fs-read={package}", "--no-addons", "--no-global-search-paths",
+             "--disallow-code-generation-from-strings", "--max-old-space-size=192"]
+    # Windows can signal an attribute change on the first launch of a new PE.
+    # Keep it inside the installation transaction and recheck the entire tree.
+    try:
+        version = subprocess.check_output(
+            [node, *flags, package / PINS["Script"], "--version"], cwd=package, env=env,
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"REA CLI version check failed: {exc}") from exc
+    if version.strip() != PINS["Version"].encode("ascii"):
+        raise ValueError(f"Expected REA CLI version {PINS['Version']}")
+    verified_cli(root, arch)
+    return node, package, flags, env
+
+
+def run(root, entries, unpack, verify, description, *, verify_target=None):
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--arch", required=True, choices=("arm64", "x64"))
     parser.add_argument("--root", type=Path, default=root)
@@ -140,6 +178,7 @@ def run(root, entries, unpack, verify, description):
     if not root.is_absolute() or not root.name:
         parser.error("--root must be an absolute installation directory")
     files = entries(args.arch)
+    verify_target = verify_target or verify
     with ExitStack() as stack:
         sources = []
         if args.packages:
@@ -172,16 +211,16 @@ def run(root, entries, unpack, verify, description):
                         with (candidate / name).open("xb") as output:
                             shutil.copyfileobj(handle, output)
                 stack.close()
-                verify(candidate, args.arch)
+                verify_target(candidate, args.arch)
                 candidate.rename(root)  # Windows rename cannot overwrite an existing entry.
         elif args.install or args.verify:
-            verify(root, args.arch)
+            verify_target(root, args.arch)
     target = root if args.install or args.verify else args.from_runtime or args.packages
     print(f"Verified ({args.arch}) {target}")
 
 
 if __name__ == "__main__":
     try:
-        run(ROOT, packages, extract, backend.verify_runtime, __doc__)
+        run(ROOT, packages, extract, backend.verify_runtime, __doc__, verify_target=verify_installation)
     except (OSError, ValueError, tarfile.TarError) as exc:
         raise SystemExit(f"Windows REA: {exc}") from exc

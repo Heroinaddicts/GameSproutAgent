@@ -162,7 +162,7 @@ void CodexAdapterModule::Reconnect() {
     // The packaged CLI starts a Git/HTTP marketplace sync whenever plugins
     // are enabled. Its app-server subcommand has no sync-only opt-out.
     QStringList args{"-c","features.multi_agent_v2.enabled=true","-c","features.multi_agent_v2_dynamic_tools=true",
-                     "-c","agents.enabled=true",
+                     "-c","agents.enabled=true","-c","features.agent_message_board=true",
                      "-c","features.plugins=false","-c","check_for_update_on_startup=false",
                      "-c","analytics.enabled=false"};
 #ifdef Q_OS_WIN
@@ -655,13 +655,39 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
             binding->project != projects_->ActiveProjectId())
             return reject(QStringLiteral("当前会话的 REA 资料查询不可用，请核对配套运行包和项目。"));
     }
-    if (method == "thread/queue/delete") {
-        // Withdrawal never submits input. A verified root remains eligible
-        // even if the provider has changed or its permissions need repair.
+    if (method == "thread/messageBoard/read" || method == "hooks/list") {
         const auto selected = projects_->ActiveProjectId();
-        const auto invalid = QStringLiteral("请核对当前项目、会话及待撤回的排队消息。");
+        const auto invalid = QStringLiteral("请核对当前项目与已打开的根会话。");
+        if (selected.isEmpty()) return reject(invalid);
+        if (method == "hooks/list" && threadId.isEmpty()) {
+            const auto roots = params.value("cwds").toArray();
+            if (params.size() != 1 || roots.size() != 1 || !assignedRoot(*projects_,selected,roots.first().toString()))
+                return reject(invalid);
+        } else {
+            const auto live = bindings_.constFind(threadId);
+            if (live == bindings_.cend() || !live->subscribed() || live->child || live->project != selected ||
+                !assignedRoot(*projects_,selected,live->cwd)) return reject(invalid);
+            if (method == "thread/messageBoard/read" &&
+                (live->changing || live->permission.isEmpty() || !live->pendingSandbox.isEmpty()))
+                return reject(QStringLiteral("请先核对会话的实际权限。"));
+        }
+        return Send(method,std::move(params),std::move(reply));
+    }
+    const bool setGoal = method == "thread/goal/set";
+    const bool clearGoal = method == "thread/goal/clear";
+    if ((setGoal || clearGoal) && (params.value("origin") != "user" || (clearGoal && params.size() != 2)))
+        return reject(QStringLiteral("更改目标需要用户明确操作。"));
+    const bool pauseOnly = setGoal && params.size() == 3 && params.value("status") == "paused";
+    if (method == "thread/queue/delete" || pauseOnly || clearGoal) {
+        // Neither withdrawal nor stopping a goal can start a turn. Keep both
+        // available if the provider changed or permissions need repair.
+        const auto selected = projects_->ActiveProjectId();
+        const auto invalid = (clearGoal || pauseOnly)
+            ? QStringLiteral("请核对当前项目和目标所属的根会话。")
+            : QStringLiteral("请核对当前项目、会话及待撤回的排队消息。");
         if (!projects_->ProjectsReady() || selected.isEmpty() || threadId.isEmpty() ||
-            params.size() != 2 || params.value("queuedSubmissionId").toString().trimmed().isEmpty())
+            (method == "thread/queue/delete" &&
+             (params.size() != 2 || params.value("queuedSubmissionId").toString().trimmed().isEmpty())))
             return reject(invalid);
         const auto prior = bindings_.constFind(threadId);
         if (prior != bindings_.cend() && !prior->project.isEmpty()) {
@@ -671,7 +697,7 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
         // Cold history may be visible without a successful resume. Check
         // native ownership without loading the thread or granting any input.
         Send("thread/read",{{"threadId",threadId},{"includeTurns",false}},
-            [this,selected,threadId,invalid,params=std::move(params),reply=std::move(reply)]
+            [this,selected,threadId,method,invalid,params=std::move(params),reply=std::move(reply)]
             (QJsonObject result,QString error) mutable {
                 const auto row = result.value("thread").toObject();
                 if (error.isEmpty() && (!ready_ || projects_->ActiveProjectId() != selected ||
@@ -681,19 +707,23 @@ void CodexAdapterModule::Dispatch(const QString& method, QJsonObject params, Rep
                     !row["parentThreadId"].toString().isEmpty() ||
                     !row["attachedToThreadId"].toString().isEmpty() || row["ephemeral"].toBool()))
                     error = invalid;
-                if (error.isEmpty()) Send("thread/queue/delete",std::move(params),std::move(reply));
+                if (error.isEmpty()) Send(method,std::move(params),std::move(reply));
                 else if (reply) reply({},std::move(error));
             });
         return;
     }
     const bool settings = method == "thread/settings/update";
-    if (settings || method == "thread/compact/start" ||
+    if (settings || setGoal || method == "thread/compact/start" ||
         method == "turn/start" || method == "turn/steer" || method == "turn/settings/update" ||
         method == "thread/queue/add" || method == "thread/queue/update" || method == "thread/queue/start" ||
         method == "thread/queue/reorder") {
         auto binding = bindings_.find(threadId);
         if (binding == bindings_.end() || !binding->subscribed() || binding->project.isEmpty() || binding->provider.isEmpty())
             return reject(QStringLiteral("请先打开对应项目的 Codex 会话。"));
+        // Setting an active goal can start a turn immediately.
+        if (setGoal && (binding->child || binding->project != projects_->ActiveProjectId() ||
+                        !assignedRoot(*projects_,binding->project,binding->cwd)))
+            return reject(QStringLiteral("请先核对目标所属的项目和根会话。"));
         if (binding->changing || (binding->permission.isEmpty() && binding->pendingSandbox.isEmpty()))
             return reject(QStringLiteral("请先核对会话的实际模型和权限。"));
         // No additional roots, environment changes or model overrides may

@@ -307,6 +307,7 @@ def history():
     project = project_id(ROOT, CWD)
     names = {source: "Needle notes", spare: "Reference", fork: "Forked notes", "outside": "Foreign"}
     archived = branched = compacted = False
+    goal_checks = 0
 
     def entry(key):
         row = dict(thread(key), name=names[key], preview=names[key])
@@ -318,6 +319,16 @@ def history():
 
     for raw in sys.stdin.buffer:
         req = json.loads(raw)
+        if req.get("method") == "thread/goal/get" and req["params"]["threadId"] == spare and goal_checks < 3:
+            # This root has never been selected. The same final check is
+            # required for both archive and delete, with no implicit resume.
+            assert compacted and not archived and req["params"] == dict(threadId=spare)
+            goal_checks += 1
+            audit("archive-goal", attempt=goal_checks)
+            goal = dict(threadId=spare, objective="pending", status="active", tokenBudget=None,
+                        tokensUsed=0, timeUsedSeconds=0, createdAt=1, updatedAt=1)
+            write(id=req["id"], result=[dict(goal=goal), {}, dict(goal=None)][goal_checks - 1])
+            continue
         if handle_project(ROOT, req, write) or req.get("method") == "initialized":
             continue
         method, params, rpc = req["method"], req.get("params", {}), req["id"]
@@ -392,10 +403,190 @@ def history():
             notify("turn/completed", threadId=owner, turn=turn("compact", "completed"))
             continue
         elif method in ("thread/archive", "thread/unarchive"):
+            assert goal_checks == 3
             assert params == dict(threadId=spare) and archived == (method == "thread/unarchive")
             archived = not archived
             notify("thread/archived" if archived else "thread/unarchived", threadId=spare)
             result = {} if archived else dict(thread=entry(spare))
+        else:
+            raise AssertionError(method)
+        write(id=rpc, result=result)
+
+
+def collaboration(reconnected):
+    """Active native goal on cold history; no resume until the user asks."""
+    goal = dict(threadId=PARENT, objective="saved" if not reconnected else "accepted-before-disconnect",
+                status="active", tokenBudget=160, tokensUsed=23, timeUsedSeconds=4, createdAt=1, updatedAt=2)
+    opened = trusted = history = False
+    reads = writes = hooks = boards = 0
+    pending_activation = pending_read = pending_refresh = None
+    digest = "sha256:" + "b" * 64
+    private = "PRIVATE-FIXTURE-hook"
+
+    def changed(status):
+        goal.update(status=status, updatedAt=goal["updatedAt"] + 1)
+        notify("thread/goal/updated", threadId=PARENT, turnId=None, goal=goal)
+
+    for raw in sys.stdin.buffer:
+        request = json.loads(raw)
+        method, params = request["method"], request.get("params") or {}
+        if method == "initialized":
+            continue
+        rpc = request["id"]
+        owner = params.get("threadId")
+        if owner == CHILD:
+            assert pending_read is not None and opened and writes == 4
+            if method == "thread/read":
+                write(id=rpc, result=dict(thread=thread(CHILD)))
+            else:
+                assert method == "thread/turns/list"
+                audit("collab", request="switched")
+                write(id=pending_read, error=dict(code=-32603, message=private))
+                pending_read = None
+                write(id=rpc, result=dict(data=[], nextCursor=None))
+            continue
+        if owner is not None:
+            assert owner == PARENT
+        if method == "thread/goal/get":
+            assert params == dict(threadId=PARENT)
+            reads += 1
+            if opened and reads == 3:
+                pending_refresh = rpc
+                continue
+            elif opened and reads == 5:
+                old = goal.copy()
+                notify("turn/completed", threadId=PARENT, turn=turn("stale-stop", "completed"))
+                goal["objective"] = "revised"
+                changed("active")
+                notify("turn/started", threadId=PARENT, turn=turn("switch-stop", "inProgress"))
+                result = dict(goal=old)
+            elif opened and reads == 6:
+                pending_read = rpc
+                continue
+            else:
+                result = dict(goal=goal)
+        elif method == "thread/readState/update":
+            assert pending_refresh is not None and params == dict(
+                threadId=PARENT, operation=dict(type="read"), expectedRevision="unseen")
+            old = goal.copy()
+            for state in ("usageLimited", "budgetLimited", "complete", "blocked"):
+                changed(state)
+            notify("thread/goal/cleared", threadId=CHILD)
+            write(id=pending_refresh, result=dict(goal=old))
+            pending_refresh = None
+            result = dict(readState=dict(revision="seen", firstUnread=None))
+        elif method == "thread/queue/list" and writes == 5:
+            assert owner == PARENT and not reconnected
+            result = dict(data=[dict(id="kept", clientUserMessageId="kept-client",
+                                    input=[dict(type="text", text="unchanged")])],
+                          manualStart=False, nextCursor=None)
+        elif method == "config/batchWrite" and any(e["keyPath"] == "hooks.state" for e in params["edits"]):
+            assert not trusted and hooks == 3
+            assert params == dict(edits=[dict(keyPath="hooks.state", mergeStrategy="upsert",
+                                              value={private: {"trusted_hash": digest}})], reloadUserConfig=True)
+            trusted = True
+            result = dict(status="ok", filePath=str(ROOT / "config.toml"), version="2", overriddenMetadata=None)
+            audit("collab", request="trust")
+        elif handle_project(ROOT, request, write):
+            continue
+        elif method == "initialize":
+            result = dict(userAgent="goal-fixture")
+        elif method == "skills/list":
+            result = dict(data=[])
+        elif method == "thread/list":
+            rows = [thread(CHILD)] if "ancestorThreadId" in params else [thread(PARENT, False)]
+            result = dict(data=rows, nextCursor=None)
+        elif method == "thread/read":
+            result = dict(thread=thread(PARENT, opened))
+        elif method == "thread/turns/list":
+            assert reads >= 1 and (not opened or reads == 7)
+            result = dict(data=[] if opened else [turn("past", "completed")], nextCursor=None)
+        elif method == "thread/items/list":
+            assert not opened and params["turnId"] == "past"
+            history = True
+            item = dict(type="hookPrompt", id="context", fragments=[dict(hookRunId=private, text=private)])
+            result = dict(data=[dict(turnId="past", item=item, completedAtMs=10)], nextCursor=None)
+            audit("collab", request="cold" if not reconnected else "reconnected")
+        elif method == "thread/resume":
+            assert not reconnected and history and not opened and reads == 2
+            assert params["sandbox"] == "read-only" and "initialTurnsPage" not in params
+            opened = True
+            notify("thread/readState/changed", threadId=PARENT,
+                   readState=dict(revision="unseen", firstUnread=dict(type="threadStart")))
+            result = dict(thread=thread(PARENT), model=params["model"], modelProvider=params["modelProvider"],
+                          approvalsReviewer="user", sandbox=sandbox("read-only"), approvalPolicy="on-request")
+            audit("collab", request="explicit")
+        elif method == "hooks/list":
+            assert opened and params == dict(threadId=PARENT)
+            hooks += 1
+            if hooks == 1:
+                # The native handler id and start second may both repeat.
+                for status in ("blocked", "completed"):
+                    run = dict(id=private, eventName="stop", handlerType="command", source="project",
+                               executionMode="sync", scope="turn", sourcePath=private, startedAt=3,
+                               status="running", statusMessage=private, entries=[])
+                    notify("hook/started", threadId=PARENT, turnId="past", run=run)
+                    run.update(status=status, completedAt=4, durationMs=112, entries=[dict(kind="context", text=private)])
+                    notify("hook/completed", threadId=PARENT, turnId="past", run=run)
+            row = dict(key=private, handlerType="command", command=private, source="project", eventName="stop",
+                       enabled=True, isManaged=False, currentHash=digest, trustStatus="trusted" if trusted else "modified")
+            result = dict(data=[dict(cwd=str(CWD), hooks=[row], warnings=[private], errors=[])])
+        elif method == "thread/messageBoard/read":
+            assert opened and trusted and params == dict(threadId=PARENT, operation="get_channels", arguments={})
+            boards += 1
+            if boards == 2:
+                assert pending_activation is not None and writes == 1
+                write(id=pending_activation, result=dict(goal=goal))
+                pending_activation = None
+            elif boards == 3:
+                assert writes == 4 and reads == 4
+                notify("turn/started", threadId=PARENT, turn=turn("stale-stop", "inProgress"))
+            result = dict(result=dict(results=[{"channel_name": "release"}], n_returned=1, has_more=False, next_cursor=None))
+            audit("collab", request="board")
+        elif method == "thread/goal/set":
+            writes += 1
+            assert opened and params["origin"] == "user" and not reconnected
+            audit("collab", request="set-" + str(writes))
+            if writes == 1:
+                assert goal["status"] == "blocked" and params == dict(threadId=PARENT, origin="user", status="active")
+                goal.update(status="active", updatedAt=9)
+                pending_activation = rpc
+                notify("turn/started", threadId=PARENT, turn=turn("goal-turn", "inProgress"))
+                continue
+            if writes in (2, 5):
+                assert pending_activation is None and params == dict(threadId=PARENT, origin="user", status="paused")
+                if writes == 5:
+                    assert reads == 6 and pending_read is None and goal["objective"] == "revised"
+                changed("paused")
+                result = dict(goal=goal)
+            elif writes == 3:
+                assert params == dict(threadId=PARENT, origin="user", status="active")
+                changed("active")
+                write(id=rpc, result=dict(goal=goal))
+                notify("turn/started", threadId=PARENT, turn=turn("pause-error", "inProgress"))
+                continue
+            elif writes == 4:
+                assert params == dict(threadId=PARENT, origin="user", status="paused")
+                write(id=rpc, error=dict(code=-32603, message=private))
+                continue
+            else:
+                assert writes == 6 and params == dict(threadId=PARENT, origin="user", status="active",
+                                                     objective="accepted-before-disconnect", tokenBudget=160)
+                (ROOT / "phase").write_text("goal-reconnect", encoding="ascii")
+                return
+        elif method == "turn/interrupt":
+            key, state = {2: ("goal-turn", "paused"), 4: ("pause-error", "active"), 5: ("switch-stop", "paused")}[writes]
+            assert goal["status"] == state and params == dict(threadId=PARENT, turnId=key)
+            audit("collab", request="interrupt")
+            notify("turn/completed", threadId=PARENT, turn=turn(key, "interrupted"))
+            if writes == 5:
+                notify("thread/name/updated", threadId=PARENT, threadName="stop-finished")
+            result = {}
+        elif method == "thread/goal/clear":
+            assert params == dict(threadId=PARENT, origin="user") and goal["status"] == "paused" and reads == 7
+            notify("thread/goal/cleared", threadId=PARENT)
+            result = dict(cleared=True)
+            audit("collab", request="clear")
         else:
             raise AssertionError(method)
         write(id=rpc, result=result)
@@ -528,6 +719,8 @@ def transfer_check(phase):
     page = 0
     deleted = False
     accepted = False
+    resumed = False
+    checked = 0
     for raw in sys.stdin.buffer:
         req = json.loads(raw)
         method = req["method"]
@@ -553,12 +746,27 @@ def transfer_check(phase):
             result = dict(data=[thread(PARENT, False)], nextCursor=None)
         elif method == "thread/read":
             result = dict(thread=thread(PARENT, False))
+        elif method == "thread/queue/list" and not resumed and phase != "transfer-submit-queued":
+            # The steer cases enqueue work during the live "guide" turn.
+            # The cold, unstarted queue is covered by transfer-submit-queued.
+            assert not checked and not params.get("cursor")
+            checked += 1
+            result = dict(data=[], manualStart=False, nextCursor=None)
+        elif method == "thread/turns/list" and phase == "transfer-submit-queued":
+            assert not resumed and checked == 1
+            result = dict(data=[turn("guide", "completed")], nextCursor=None)
         elif method == "thread/resume":
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
-            assert params["initialTurnsPage"] == dict(limit=12, sortDirection="desc", itemsView="notLoaded")
-            initial = dict(data=[turn("guide", "inProgress" if pending else "completed")], nextCursor=None)
+            assert not resumed
+            resumed = True
             result = dict(thread=thread(PARENT), model=params["model"], modelProvider=params["modelProvider"],
-                          approvalsReviewer="user", sandbox=sandbox("read-only"), approvalPolicy="on-request", initialTurnsPage=initial)
+                          approvalsReviewer="user", sandbox=sandbox("read-only"), approvalPolicy="on-request")
+            if phase == "transfer-submit-queued":
+                assert checked == 2 and "initialTurnsPage" not in params
+            else:
+                assert checked == 1
+                assert params["initialTurnsPage"] == dict(limit=12, sortDirection="desc", itemsView="notLoaded")
+                result["initialTurnsPage"] = dict(data=[turn("guide", "inProgress" if pending else "completed")], nextCursor=None)
         elif method == "thread/queue/add":
             assert phase == "transfer-submit"
             entry = submission(params, "submitted")
@@ -624,6 +832,8 @@ def transfer_check(phase):
             continue
         elif method == "thread/queue/list":
             if phase == "transfer-submit-queued":
+                if not resumed:
+                    checked += 1
                 client = (ROOT / "last-submit-id").read_text(encoding="ascii")
                 result = dict(data=[dict(id="submitted", clientUserMessageId=client, input=parts)],
                               manualStart=False, nextCursor=None)
@@ -677,10 +887,104 @@ def transfer_check(phase):
         write(id=rpc, result=result)
 
 
-def lifecycle(change_model=False, restrict=False):
+def page_safety():
+    """Replay the exact unconfirmed input left by transfer-submit."""
+    original = recovery_path(PARENT).read_bytes()
+    record = recovery(PARENT)
+    roots = [PARENT, "secondary"]
+    attempt = 0
+    pending, tails, order = {}, {}, []
+    late = None
+
+    def reply(rpc, key, name, cursor=None, receipt=False):
+        item = dict(id=name, type="agentMessage", text=name)
+        if receipt:
+            item = dict(id=name, type="userMessage", clientId=record["clientUserMessageId"], content=record["input"])
+        write(id=rpc, result=dict(data=[dict(turnId=key, item=item, completedAtMs=1)], nextCursor=cursor))
+
+    for raw in sys.stdin.buffer:
+        req = json.loads(raw)
+        if handle_project(ROOT, req, write) or req["method"] == "initialized":
+            continue
+        method, params, rpc = req["method"], req.get("params", {}), req["id"]
+        owner = params.get("threadId")
+        if method == "initialize":
+            result = dict(userAgent="page-safety")
+        elif method == "skills/list":
+            result = dict(data=[dict(cwd=str(CWD), skills=[
+                dict(name="fixture", path=str(SKILL), enabled=True, description="transfer")])])
+        elif method == "thread/list":
+            result = dict(data=[] if "ancestorThreadId" in params else [thread(k,False) for k in roots], nextCursor=None)
+        elif method == "thread/read":
+            assert owner in roots
+            result = dict(thread=thread(owner,False))
+        elif method == "thread/resume":
+            assert owner in roots and params["initialTurnsPage"]["itemsView"] == "notLoaded"
+            current = "recent" if owner == PARENT else owner
+            result = dict(thread=thread(owner), model=params["model"], modelProvider=params["modelProvider"],
+                          cwd=str(CWD), approvalsReviewer="user", sandbox=sandbox(params["sandbox"]),
+                          approvalPolicy=params["approvalPolicy"],
+                          initialTurnsPage=dict(data=[turn(current,"completed")],
+                                                nextCursor="before" if owner == PARENT else None))
+        elif method == "thread/turns/list":
+            attempt += 1
+            assert owner == PARENT and attempt <= 3 and not pending
+            assert params["cursor"] == ("before" if attempt < 3 else "earlier")
+            if attempt == 2:
+                # The first failed page has an outstanding sibling. Its
+                # response arrives during a retry of exactly the same cursor.
+                assert recovery_path(PARENT).read_bytes() == original and late
+                reply(late, "page1", "stale")
+            if attempt == 3:
+                assert not recovery_path(PARENT).exists()
+            prefix = "page" if attempt < 3 else "late"
+            order = [prefix+str(i) for i in (2,1,0)]
+            result = dict(data=[turn(k,"completed") for k in order], nextCursor="earlier" if attempt<3 else None)
+        elif method == "thread/items/list":
+            key = params["turnId"]
+            assert params["sortDirection"]=="asc" and params["limit"]==100
+            if key == "recent":
+                reply(rpc,key,key)
+            elif key == "secondary":
+                assert attempt==3 and set(pending)==set(order)
+                for k in order:
+                    reply(pending[k], k, "discard-"+k)
+                (ROOT/"page-safe").touch()
+                reply(rpc,key,key)
+            elif params.get("cursor"):
+                assert attempt==2 and key in order and key not in tails and params["cursor"]=="cursor-"+key
+                tails[key]=rpc
+                if len(tails)==3:
+                    for k in order:
+                        reply(tails[k], k, "row"+str(int(k[-1])*2+1))
+                    pending.clear()
+            else:
+                assert key in order and key not in pending
+                if not pending:
+                    assert key==order[0]
+                pending[key]=rpc
+                if len(pending)==3:
+                    if attempt==1:
+                        reply(pending["page2"],"page2","too-early",receipt=True)
+                        late=pending["page1"]
+                        write(id=pending["page0"],error=dict(code=-32603,message="offline page unavailable"))
+                        pending.clear()
+                    elif attempt==2:
+                        for k in order:
+                            reply(pending[k],k,"row"+str(int(k[-1])*2),"cursor-"+k,receipt=k=="page2")
+                    else:
+                        notify("thread/name/updated", threadId=PARENT, threadName="switch-now")
+            continue
+        else:
+            raise AssertionError(method)
+        write(id=rpc, result=result)
+
+
+def lifecycle(change_model=False, restrict=False, busy=False):
     """Probe only previously visited idle roots. Delay unsubscribe until re-selection."""
-    single_probe = change_model or restrict
-    label = "release-restrict" if restrict else "release-model" if change_model else "release"
+    single_probe = change_model or restrict or busy
+    label = "release-busy" if busy else "release-restrict" if restrict else "release-model" if change_model else "release"
+    ended = False
     roots = [PARENT, "secondary"]
     resumed = set()
     probe = 0
@@ -695,7 +999,12 @@ def lifecycle(change_model=False, restrict=False):
         owner = params.get("threadId")
         if method == "thread/queue/list" and single_probe and detached and owner == PARENT:
             verified = True
+        if method == "thread/queue/add" and busy:
+            assert owner == PARENT and not ended and resumed == {PARENT}
+            consume(rpc, params, "busy")
+            continue
         if method == "thread/loaded/list":
+            assert not busy or ended
             if probe >= (1 if single_probe else 3) and not params.get("cursor"):
                 write(id=rpc, result=dict(data=[], nextCursor=None))
                 continue
@@ -727,6 +1036,12 @@ def lifecycle(change_model=False, restrict=False):
         elif method == "thread/unsubscribe" and single_probe:
             assert owner == PARENT and probe == 1 and not detached
             detached = True
+            if busy:
+                assert ended
+                audit(label,action="unsubscribed")
+                write(id=rpc, result=dict(status="unsubscribed"))
+                notify("thread/name/updated", threadId="secondary", threadName="released-idle")
+                continue
             if restrict:
                 # The thread stays loaded under its original permissions. The
                 # same path now designates a different isolated test directory.
@@ -793,6 +1108,14 @@ def lifecycle(change_model=False, restrict=False):
             result = dict(thread=thread(owner), model=params["model"], modelProvider=params["modelProvider"],
                           cwd=str(CWD), approvalsReviewer="user", sandbox=sandbox(params["sandbox"]),
                           approvalPolicy=params["approvalPolicy"], initialTurnsPage=dict(data=[], nextCursor=None))
+            if busy and owner == "secondary":
+                assert not ended and probe==0
+                write(id=rpc,result=result)
+                audit(label,action="ended")
+                ended = True
+                notify("turn/completed", threadId=PARENT, turn=turn("busy","completed"))
+                notify("thread/status/changed", threadId=PARENT, status=dict(type="idle"))
+                continue
         elif method == "thread/turns/list":
             result = dict(data=[], nextCursor=None)
         else:
@@ -1382,10 +1705,14 @@ def serve():
 if __name__ == "__main__":
     try:
         phase = (ROOT / "phase").read_text(encoding="ascii")
-        if phase.startswith("transfer-"):
+        if phase in ("goals", "goal-reconnect"):
+            collaboration(phase == "goal-reconnect")
+        elif phase == "page-safety":
+            page_safety()
+        elif phase.startswith("transfer-"):
             transfer_check(phase)
-        elif phase in ("access-release", "access-release-model", "access-release-restrict"):
-            lifecycle(phase == "access-release-model", phase == "access-release-restrict")
+        elif phase in ("access-release", "access-release-model", "access-release-restrict","access-release-busy"):
+            lifecycle(phase == "access-release-model", phase == "access-release-restrict", phase == "access-release-busy")
         elif phase.startswith("access-"):
             access_check(phase)
         elif phase == "navigation":

@@ -98,12 +98,17 @@ endfunction()
 
 function(add_native_test name script timeout)
     add_test(NAME ${name} COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/${script}"
-        --exe "${test_codex_exe}" --scratch "${CMAKE_CURRENT_BINARY_DIR}/${name}/$<CONFIG>")
+        --exe "${test_codex_exe}" --scratch "${CMAKE_CURRENT_BINARY_DIR}/${name}/$<CONFIG>" ${ARGN})
     set_tests_properties(${name} PROPERTIES TIMEOUT ${timeout} LABELS "integration;native")
 endfunction()
 
 add_native_test(Agent.Execution.NativeHistoryContract CheckNativeHistoryContract.py 120)
 add_native_test(Agent.Execution.NativeAppServer NativeAppServerTests.py 180)
+foreach(check IN ITEMS Board Goals Hooks)
+    string(TOLOWER "${check}" scenario)
+    add_native_test(Agent.Execution.Native${check} NativeAppServerTests.py 180 --case "${scenario}")
+    set_tests_properties(Agent.Execution.Native${check} PROPERTIES RESOURCE_LOCK agent_restart PROCESSORS 2)
+endforeach()
 add_desktop_test(Agent.Desktop.Project ProjectView CheckProject.py 90)
 set(AGENTAPP_TEST_MAPPED_PARENT "" CACHE STRING "Existing Windows mapped parent for the project test")
 if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "")
@@ -124,11 +129,15 @@ if(WIN32)
 endif()
 add_desktop_test(Agent.Desktop.Session SessionView CheckSession.py 120)
 if(WIN32)
-    # The full session suite launches 44 fresh hosts with independent package checks.
+    # The full session suite launches fresh hosts with independent package checks.
     # Keep the per-launch deadline enforced by DesktopFixture.
     set_property(TEST Agent.Desktop.Session PROPERTY TIMEOUT 300)
 endif()
 add_desktop_test(Agent.Desktop.UiReplay UiReplayView UiReplay.py 180)
+add_desktop_test(Agent.Desktop.PerformanceReplay PerformanceView PerformanceReplay.py 120)
+if(WIN32)
+    target_link_libraries(PerformanceView PRIVATE psapi)
+endif()
 add_desktop_test(Agent.Desktop.RealClient RealClientView CheckRealClient.py 180)
 add_desktop_test(Agent.Execution.NativeEngineering EngineeringView CheckEngineering.py 180)
 set_tests_properties(Agent.Execution.NativeEngineering PROPERTIES

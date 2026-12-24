@@ -2,6 +2,7 @@
 #include "AgentStateFile.h"
 #include "ICodexAdapterModule.h"
 #include "../Shared/ManagedProcess.h"
+#include "../Shared/NativeGoal.h"
 #include "../Shared/NativeQueueCheck.h"
 #include "../Shared/ProjectFileAccess.h"
 
@@ -342,7 +343,20 @@ void ProjectModule::Change::ContinueRemoval(ProjectModule* host) {
     if (!roots.isEmpty()) {
         ancestor = roots.takeLast();
         archived = false;
-        return CheckRemoval(host);
+        // A persisted goal can be active even on a notLoaded root. Use the
+        // same membership proof as the queue scan, including named empty roots.
+        if (!candidates.contains(ancestor)) return CheckRemoval(host);
+        host->adapter_->Request("thread/goal/get", {{"threadId", ancestor}},
+            [host, guard, op, id = ancestor](QJsonObject result, QString error) {
+                if (!guard || op != host->change_) return;
+                const auto goal = result.value("goal");
+                if (!error.isEmpty() || !NativeGoal::valid(id, goal))
+                    return host->Complete(QStringLiteral("无法核实会话的原生目标，已取消移除项目。"));
+                if (goal.toObject()["status"] == "active")
+                    return host->Complete(QStringLiteral("项目中仍有活动目标，请先暂停目标再移除项目。"));
+                op->CheckRemoval(host);
+            });
+        return;
     }
     NativeQueueCheck::verify(candidates.values(),
         [host, guard, op](const QString& method, QJsonObject params, ICodexAdapterModule::Reply done) {
@@ -374,6 +388,7 @@ bool ProjectModule::Launch(AgentApp::AgentModuleApi* api) {
             if (method == "thread/started" && thread["projectId"] == change_->project.id)
                 change_->invalidated = true;
             if (!request.isUndefined() || method == "thread/queue/changed" || method == "turn/started"
+                || method == "thread/goal/updated" || method == "thread/goal/cleared"
                 || method == "thread/project/updated" || method == "thread/archived"
                 || method == "thread/unarchived" || method == "thread/deleted"
                 || (method == "thread/status/changed" && params["status"].toObject()["type"] == "active"))

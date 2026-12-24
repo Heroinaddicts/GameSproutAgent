@@ -55,13 +55,15 @@ def main():
         for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue", "thinking",
                       "access", "resume-access", "guide-start", "guide-failed", "steer-receipt", "immediate", "output",
                       "catalog-late", "stale-order", "noncurrent", "select-parent",
-                      "approve-held", "auth-recovery", "auto-review", "answer-held", "replace-diff", "held-guide", "held-edit"):
+                          "approve-held", "auth-recovery", "auto-review", "answer-held", "replace-diff", "queue-aba", "held-guide", "held-edit"):
             if not (root / (guard + "-released")).is_file():
                 raise AssertionError(f"Missing UI guard for pending {guard}")
         if not (root / "initial-page").exists() or not (root / "output-requested").exists():
             raise AssertionError("Missing native resume page or deferred tool output")
         for operation in ("read-marked","queue-edited","body-found","disable-skill","enable-skill",
-                          "terminal-ended","terminals-cleaned","hit-located","markdown-located","custom-selected","custom-reset"):
+                          "terminal-ended","terminals-cleaned","hit-located","markdown-located","custom-selected","custom-reset",
+                          "goals-checked","board-read","hook-trusted","board-switch-released",
+                          "board-offset-released","board-total-released","hooks-rename-released","hooks-reopened"):
             assert (root / operation).is_file(), f"Missing native operation: {operation}"
         if not (root / "deleted").is_file() or not (root / "project" / "SKILL.md").is_file():
             raise AssertionError("Expected one confirmed native deletion and preservation of project files")
@@ -81,7 +83,7 @@ def main():
         evidence.mkdir(exist_ok=True)
         for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
                      "activities.png", "activities-narrow.png", "thinking-narrow.png", "immediate-narrow.png",
-                     "inventory.png","skills.png","profiles.png","terminals.png","search-hit.png"):
+                     "goal.png","message-board.png","hooks.png","inventory.png","skills.png","profiles.png","terminals.png","search-hit.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")
@@ -133,6 +135,7 @@ def main():
             if edited:
                 (root / "direct-edited").touch()
             launch(args, root, b"ui-replay-reconnected")
+            assert (root / "explicit-resumed").exists(), "reconnect requires explicit native queue resume"
             assert not recovery(root).exists()
 
 

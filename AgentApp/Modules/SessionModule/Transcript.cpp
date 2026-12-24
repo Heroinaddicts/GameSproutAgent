@@ -3,6 +3,8 @@
 
 #include <QJsonDocument>
 #include <QStringList>
+#include <QStringView>
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -64,6 +66,52 @@ QString toolText(const QJsonObject& item) {
 }
 } // namespace
 
+const QJsonArray& Transcript::rows() const {
+    // Internal readers may need the latest text before the next UI batch.
+    // Keep the complete suffix for that batch, but never apply it twice.
+    for (auto it = tails_.begin(); it != tails_.end(); ++it) {
+        if (it->applied == it->text.size()) continue;
+        auto row = rows_.at(it.key()).toObject();
+        auto text = row.value("text").toString();
+        text.append(QStringView{it->text}.mid(it->applied));
+        row["text"] = text;
+        row["role"] = it->role;
+        rows_.replace(it.key(), row);
+        it->applied = it->text.size();
+    }
+    return rows_;
+}
+
+void Transcript::project(QJsonObject& snapshot) const {
+    snapshot["messages"] = rows();
+    if (reset_ || !dirty_.isEmpty()) {
+        base_ = reset_ ? -1 : revision_;
+        ++revision_;
+        changes_ = {};
+        appends_ = {};
+        if (!reset_) {
+            auto positions = dirty_.values();
+            std::sort(positions.begin(), positions.end());
+            for (auto pos : positions) changes_.append(qint64(pos));
+            for (auto it = tails_.cbegin(); it != tails_.cend(); ++it)
+                if (it->pure) appends_.insert(QString::number(it.key()), it->text);
+        }
+        reset_ = false;
+        dirty_.clear();
+        tails_.clear();
+    }
+    snapshot["messagesRevision"] = revision_;
+    snapshot["messagesBaseRevision"] = base_;
+    snapshot["messageChanges"] = changes_;
+    snapshot["messageAppends"] = appends_;
+}
+
+void Transcript::clear() {
+    const auto revision = revision_;
+    *this = Transcript{};
+    revision_ = revision;
+}
+
 void Transcript::put(const Key& key, const QString& role, const QString& text, bool append) {
     if (key.first.isEmpty() || key.second.isEmpty() || text.isEmpty()) return;
     if (append) {
@@ -72,12 +120,29 @@ void Transcript::put(const Key& key, const QString& role, const QString& text, b
     }
     const auto pos = index_.value(key, -1);
     if (pos < 0) {
+        if (!reset_) dirty_.insert(rows_.size());
         index_.insert(key, rows_.size());
         rows_.append(QJsonObject{{"id", key.second}, {"turnId", key.first}, {"role", role}, {"text", text}});
         return;
     }
+    if (append) {
+        auto& tail = tails_[pos];
+        if (tail.text.isEmpty()) {
+            // An already-dirty row was inserted, replaced or had metadata
+            // changed in this batch. It has no safe append-only base.
+            tail.pure = !reset_ && !dirty_.contains(pos) && rows_.at(pos).toObject().value("role") == role;
+        } else if (tail.role != role) tail.pure = false;
+        tail.role = role;
+        tail.text.append(text);
+        if (!reset_) dirty_.insert(pos);
+        return;
+    }
+    if (!reset_) dirty_.insert(pos);
+    // A snapshot replaces the full pending value, including any fragments
+    // received since the last view read. Never append it to a partial reply.
+    tails_.remove(pos);
     auto row = rows_.at(pos).toObject();
-    row["text"] = append ? row["text"].toString() + text : text;
+    row["text"] = text;
     row["role"] = role;
     rows_.replace(pos, row);
 }
@@ -103,6 +168,9 @@ void Transcript::snapshot(const QString& turn, const QJsonObject& item, bool com
         reconciling_.remove(key);
     } else openTypes_.insert(key, type);
     if (type == "userMessage") put(key, "user", lines(item["content"].toArray()));
+    else if (type == "hookPrompt")
+        put(key, "system", QStringLiteral("原生 Hook 上下文共 %1 段，内容已隐藏，执行结果未核验。")
+            .arg(item["fragments"].toArray().size()));
     else if (type == "agentMessage") put(key, "assistant", item["text"].toString());
     else if (type == "reasoning") put(key, "reasoning", lines(item["summary"].toArray()));
     else if (type == "plan") put(key, "plan", item["text"].toString());
@@ -121,6 +189,8 @@ void Transcript::snapshot(const QString& turn, const QJsonObject& item, bool com
         row.remove("outputType");
     } else return;
     rows_.replace(pos, row);
+    if (auto tail = tails_.find(pos); tail != tails_.end()) tail->pure = false;
+    if (!reset_) dirty_.insert(pos);
 }
 
 bool Transcript::loading(const QString& turn, const QString& id, bool pending) {
@@ -130,6 +200,8 @@ bool Transcript::loading(const QString& turn, const QString& id, bool pending) {
     if (!row["outputDeferred"].toBool() || row["outputLoading"].toBool() == pending) return false;
     row["outputLoading"] = pending;
     rows_.replace(pos, row);
+    if (auto tail = tails_.find(pos); tail != tails_.end()) tail->pure = false;
+    if (!reset_) dirty_.insert(pos);
     return true;
 }
 
@@ -192,6 +264,9 @@ void Transcript::update(const QString& method, const QJsonObject& params) {
 
 QHash<QString, QStringList> Transcript::prepend(Transcript page) {
     QHash<QString, QStringList> reads;
+    rows();
+    page.rows();
+    page.tails_.clear();
     // Arrival order of a live response may overlap the newest history page.
     // A live completion must win, and an item can occupy only one row.
     for (const auto& value : std::as_const(rows_)) {
@@ -221,6 +296,8 @@ QHash<QString, QStringList> Transcript::prepend(Transcript page) {
         }
     }
     page.finished_.unite(finished_);
+    page.revision_ = revision_;
+    page.reset_ = true;
     *this = std::move(page);
     return reads;
 }

@@ -53,6 +53,12 @@ def transfer_cases(args, root, peer):
     assert submitted["state"] == "submission" and not {"turnId", "queuedSubmissionId"} & submitted.keys()
     assert submitted["clientUserMessageId"] == (root / "last-submit-id").read_text(encoding="ascii")
     crash = path.read_bytes()
+    selection = root / "profile/thread-preferences.json"
+    saved_selection = selection.read_bytes()
+    assert not launch("page-safety")
+    assert (root / "page-safe").is_file()
+    selection.write_bytes(saved_selection)
+    path.write_bytes(crash)
     wrong = json.loads(crash)
     wrong["record"]["scope"] = hashlib.sha256(b"another-root").hexdigest()
     path.write_text(json.dumps(wrong), encoding="utf-8")
@@ -152,7 +158,12 @@ def access_cases(args, root, peer):
     assert json.loads(path.read_bytes())["readOnly"] == ["primary"]
     launch("access-release")
     launch("access-release-model")
+    prior = path.read_bytes()
+    launch("access-release-busy")
+    path.write_bytes(prior)
     calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+    assert [r["action"] for r in calls if r["kind"] == "release-busy"] == [
+        "resume-primary", "resume-secondary", "ended", "unsubscribed"]
     # The first three release probes and the selected thread's resume can overlap.
     actions = [row["action"] for row in calls if row["kind"] == "release"]
     assert [op for op in actions if op.startswith("resume-")] == [
@@ -239,6 +250,14 @@ def check(args, root):
             if phase == "fresh":
                 access_cases(args, root, peer)
                 transfer_cases(args, root, peer)
+                (root / "phase").write_text("goals", encoding="ascii")
+                goals = run(args, root, peer, env={"AGENT_SESSION_PASS": "goals"})
+                assert b"Native session verified" in goals.stdout
+                events = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+                assert [e["request"] for e in events if e["kind"] == "collab"] == [
+                    "cold", "explicit", "trust", "board", "set-1", "board", "set-2", "interrupt",
+                    "set-3", "set-4", "interrupt", "board", "switched", "set-5", "interrupt",
+                    "clear", "set-6", "reconnected"]
         except Exception:
             audit = root / "rpc.jsonl"
             events = [json.loads(line) for line in audit.read_bytes().splitlines()] if audit.exists() else []
@@ -279,7 +298,10 @@ def check(args, root):
             assert [r["selected"] for r in calls if r["kind"] == "archived-list"] == [
                 None, ["outside"], ["spare"]]
             assert sum(r["kind"] == "searched" for r in calls) == 1
-            assert sum(r["kind"] == "archive-preflight" for r in calls) == 1
+            assert sum(r["kind"] == "archive-preflight" for r in calls) == 3
+            assert [r["attempt"] for r in calls if r["kind"] == "archive-goal"] == [1, 2, 3]
+            assert not any(r["kind"] == phase and r["method"] == "thread/resume" and r["owner"] == "spare"
+                           for r in calls[:next(i for i, r in enumerate(calls) if r.get("method") == "thread/archive")])
             assert metadata["selected"][project] == "branch" and "branch" in metadata["readOnly"]
             continue
         if phase == "navigation":

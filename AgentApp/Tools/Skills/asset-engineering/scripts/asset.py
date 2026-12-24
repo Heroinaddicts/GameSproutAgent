@@ -100,15 +100,20 @@ def tools():
             "ffprobe": installed(engineering, "ffmpeg/bin/ffprobe.exe") if engineering else None}
 
 
-def read_asset(path, formats=FORMATS, limit=LIMIT):
+def check_name(path, formats):
     if path.anchor or ":" in str(path) or path.suffix.lower() not in formats:
         raise ValueError("expected a supported project-relative asset")
-    current = Path.cwd()
     for part in path.parts:
         if (part.startswith(".") or part.endswith((" ", ".")) or re.search(r'[\x00-\x1f<>"|?*]', part)
                 or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", part.split(".")[0].rstrip(), re.I)
                 or re.search(r"(^|[-_.])(secrets?|credentials?|private[-_]?key|tokens?)([-_.]|$)", part, re.I)):
             raise ValueError("invalid or private input path")
+
+
+def read_asset(path, formats=FORMATS, limit=LIMIT, *, root=None):
+    check_name(path, formats)
+    current = root or Path.cwd()
+    for part in path.parts:
         current /= part
         info = current.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -119,6 +124,10 @@ def read_asset(path, formats=FORMATS, limit=LIMIT):
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise ValueError("asset changed during validation")
         data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+    if (not os.path.samestat(after, current.lstat()) or after.st_nlink != 1
+            or after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns):
+        raise ValueError("asset changed during validation")
     if len(data) > limit:
         raise ValueError("asset and resources exceed 64 MiB")
     return data

@@ -21,11 +21,15 @@ Agent.Execution.CodexExecutable
 Agent.Execution.ProfileExit
 Agent.Execution.NativeHistoryContract
 Agent.Execution.NativeAppServer
+Agent.Execution.NativeBoard
+Agent.Execution.NativeGoals
+Agent.Execution.NativeHooks
 Agent.Execution.NativeEngineering
 Agent.Desktop.Project
 Agent.Desktop.ModelSettings
 Agent.Desktop.Session
 Agent.Desktop.UiReplay
+Agent.Desktop.PerformanceReplay
 Agent.Desktop.RealClient
 Agent.Tools.EngineeringSkills
 Agent.Tools.DotNetCpp

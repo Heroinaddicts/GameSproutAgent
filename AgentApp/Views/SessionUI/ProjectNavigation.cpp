@@ -32,6 +32,19 @@
 using namespace UiParts;
 
 namespace {
+// Splice a disappearing group once, keeping the actual surviving nodes. In
+// particular, do not move each surviving sibling to cover a removed prefix.
+void detachRows(QTreeWidgetItem* parent, const QSet<QTreeWidgetItem*>& rows) {
+    if (rows.isEmpty()) return;
+    if (rows.size() == 1) {
+        parent->takeChild(parent->indexOfChild(*rows.cbegin()));
+        return;
+    }
+    auto kept = parent->takeChildren();
+    kept.removeIf([&](QTreeWidgetItem* item) { return rows.contains(item); });
+    if (!kept.isEmpty()) parent->addChildren(kept);
+}
+
 class NavigationTree final : public QTreeWidget {
     void mousePressEvent(QMouseEvent* event) override {
         // QAbstractItemView otherwise selects the row before the context menu opens.
@@ -145,9 +158,10 @@ void Workspace::buildNavigation() {
     });
     const auto expansion = [this](QTreeWidgetItem* item) {
         if (!search_->text().isEmpty()) return;
-        const auto key = item->data(0,Qt::UserRole+1).toString() + '/' + item->data(0,Qt::UserRole).toString();
-        if (item->isExpanded()) collapsed_.remove(key);
-        else collapsed_.insert(key);
+        const auto id = item->data(0,Qt::UserRole).toString();
+        auto& folded = item->parent() ? collapsedThreads_[treeProject_] : collapsedProjects_;
+        if (item->isExpanded()) folded.remove(id);
+        else folded.insert(id);
     };
     connect(tree_,&QTreeWidget::itemCollapsed,this,expansion);
     connect(tree_,&QTreeWidget::itemExpanded,this,expansion);
@@ -205,16 +219,11 @@ void Workspace::buildNavigation() {
         if (project) {
             tree_->setCurrentItem(item);
         } else {
-            menuReadRevision_.clear();
-            menuTitle_.clear();
-            for (const auto& value : threads_) {
-                const auto row = value.toObject();
-                if (row.value("id") != id) continue;
-                menuTitle_ = row.value("title").toString().simplified();
-                menuReadRevision_ = row.value("readRevision").toString();
-                menuUnread_ = row.value("unread").toBool();
-                break;
-            }
+            const auto row = threadRow(id);
+            if (row.isEmpty()) return;
+            menuTitle_ = row.value("title").toString().simplified();
+            menuReadRevision_ = row.value("readRevision").toString();
+            menuUnread_ = row.value("unread").toBool();
             markRead_->setText(menuUnread_ ? QStringLiteral("标为已读") : QStringLiteral("标为未读"));
         }
         menuTarget_ = id;
@@ -532,66 +541,155 @@ void Workspace::browseHistory(bool archived) {
     if (archived) load(false);
 }
 
-void Workspace::updateTree(const QJsonArray& threads, bool creating) {
+void Workspace::updateTree(bool creating) {
     const QSignalBlocker lock(tree_);
     const int y = tree_->verticalScrollBar()->value();
     const auto* prior = tree_->currentItem();
     const auto selectedId = creating && prior && prior->parent() ? prior->data(0,Qt::UserRole).toString() : threadId_;
-    tree_->clear();
-    QTreeWidgetItem* active = nullptr;
-    for (const auto& project : projects_.Projects()) {
-        auto* root = new QTreeWidgetItem(tree_, {project.name});
-        root->setData(0, Qt::UserRole, project.id);
-        root->setData(0, Qt::UserRole + 1, "project");
-        root->setToolTip(0, (project.name + "\n" + QDir::toNativeSeparators(project.path)).toHtmlEscaped());
-        root->setIcon(0, QIcon(":/workbench/folder.svg"));
-        auto font = root->font(0);
-        font.setBold(true);
-        root->setFont(0,font);
-        if (project.id == projectId_) active = root;
+    bool refilter = false;
+    if (treeProject_ != projectId_) {
+        if (auto* old = projectNodes_.value(treeProject_)) qDeleteAll(old->takeChildren());
+        threadNodes_.clear();
+        treeProject_ = projectId_;
+        refilter = true;
     }
+    const auto listing = projects_.Projects();
+    QSet<QString> projects;
+    for (const auto& project : listing) projects.insert(project.id);
+    QSet<QTreeWidgetItem*> removed;
+    for (auto it=projectNodes_.begin(); it!=projectNodes_.end();) {
+        if (projects.contains(it.key())) { ++it; continue; }
+        if (it.key() == treeProject_) threadNodes_.clear();
+        removed.insert(it.value());
+        it = projectNodes_.erase(it);
+        refilter = true;
+    }
+    detachRows(tree_->invisibleRootItem(),removed);
+    qDeleteAll(removed);
+    int at = 0;
+    for (const auto& project : listing) {
+        auto*& root = projectNodes_[project.id];
+        if (!root) {
+            root = new QTreeWidgetItem;
+            root->setData(0, Qt::UserRole, project.id);
+            root->setData(0, Qt::UserRole + 1, "project");
+            root->setIcon(0, QIcon(":/workbench/folder.svg"));
+            auto font = tree_->font();
+            font.setBold(true);
+            root->setFont(0,font);
+        }
+        if (root->text(0) != project.name) {
+            root->setText(0,project.name);
+            refilter = true;
+        }
+        const auto hint = (project.name + "\n" + QDir::toNativeSeparators(project.path)).toHtmlEscaped();
+        if (root->toolTip(0) != hint) root->setToolTip(0,hint);
+        if (tree_->topLevelItem(at) != root) {
+            if (root->treeWidget()) tree_->takeTopLevelItem(tree_->indexOfTopLevelItem(root));
+            tree_->insertTopLevelItem(at,root);
+            refilter = true;
+        }
+        ++at;
+    }
+    if (projects_.ProjectsReady()) {
+        collapsedProjects_.intersect(projects);
+        collapsedThreads_.removeIf([&](auto it) { return !projects.contains(it.key()); });
+    }
+    auto* active = projectNodes_.value(projectId_);
     runningAgents_ = waitingAgents_ = 0;
     if (active) {
-        QHash<QString, QTreeWidgetItem*> map;
-        QHash<QString, QString> parents;
+        auto& map = threadNodes_;
+        QHash<QString,QString> parents;
         QSet<QString> running;
-        // A newer subagent can appear before its parent in thread/list.
-        for (const auto& value : threads) {
+        QList<std::pair<QTreeWidgetItem*,QString>> statusUpdates;
+        for (const auto& value : std::as_const(threads_)) {
             const auto thread = value.toObject();
             const auto id = thread.value("id").toString();
-            if (id.isEmpty() || map.contains(id)) continue;
-            const auto parent = thread.value("parentThreadId").toString();
-            const auto name = thread.value("title").toString().simplified();
+            if (id.isEmpty()) continue;
             const bool child = thread.value("isSubAgent").toBool();
-            if (child && thread.value("status") == "active") running.insert(id);
+            if (child) {
+                parents.insert(id,thread.value("parentThreadId").toString());
+                if (thread.value("status") == "active") running.insert(id);
+            }
+            auto*& row = map[id];
+            if (!row) {
+                row = new QTreeWidgetItem;
+                row->setData(0,Qt::UserRole,id);
+                row->setForeground(1,QBrush(QColor("#297553")));
+            }
+            const auto kind = child ? QStringLiteral("agent") : QStringLiteral("thread");
+            const auto name = thread.value("title").toString().simplified();
             const auto title = name.isEmpty() || name == id ? (child ? QStringLiteral("Agent") : QStringLiteral("新会话")) : name;
+            if (row->data(0,Qt::UserRole+1) != kind || row->text(0) != title) {
+                if (row->data(0,Qt::UserRole+1) != kind) {
+                    row->setData(0,Qt::UserRole+1,kind);
+                    row->setIcon(0,QIcon(child ? ":/workbench/agent.svg" : ":/workbench/session.svg"));
+                }
+                row->setText(0,title);
+                row->setToolTip(0,(title + "\n" + id + (child ? QStringLiteral("\nAgent · 只读") : QString{})).toHtmlEscaped());
+                if (!search_->text().isEmpty()) refilter = true;
+            }
             const bool unread = thread.value("unread").toBool();
+            if (row->font(0).bold() != unread) {
+                auto font = tree_->font();
+                font.setBold(unread);
+                row->setFont(0,font);
+            }
             auto status = waiting_.contains(id) ? activityLabel(waiting_.value(id),true) :
                 thread.value("operationPending").toBool() ? QStringLiteral("处理中") : threadState(thread.value("status").toString());
             if (unread && status.isEmpty()) status = QStringLiteral("未读");
-            auto* row = new QTreeWidgetItem(QStringList{title, status});
-            if (unread) {
-                auto font = tree_->font();
-                font.setBold(true);
-                row->setFont(0,font);
-            }
-            row->setData(0, Qt::UserRole, id);
-            row->setData(0, Qt::UserRole + 1, child ? "agent" : "thread");
-            row->setIcon(0, QIcon(child ? ":/workbench/agent.svg" : ":/workbench/session.svg"));
-            row->setToolTip(0, (title + "\n" + id + (child ? QStringLiteral("\nAgent · 只读") : QString{})).toHtmlEscaped());
-            row->setForeground(1, QBrush(QColor("#297553")));
-            map.insert(id,row);
-            if (child) parents.insert(id,parent);
+            if (row->text(1) == status) continue;
+            if (row->treeWidget()) statusUpdates.emplaceBack(row,std::move(status));
+            else row->setText(1,status);
         }
-        for (const auto& value : threads) {
+        if (!statusUpdates.isEmpty()) {
+            // Each attached item's dataChanged can synchronously measure the
+            // entire column. Keep all notifications, but size the final batch once.
+            auto* header = tree_->header();
+            const auto mode = header->sectionResizeMode(1);
+            const bool batch = statusUpdates.size() > 1 && mode == QHeaderView::ResizeToContents;
+            if (batch) header->setSectionResizeMode(1,QHeaderView::Fixed);
+            for (const auto& [row,status] : std::as_const(statusUpdates)) row->setText(1,status);
+            if (batch) header->setSectionResizeMode(1,mode);
+        }
+        // Detach surviving children first. Parents can arrive after their
+        // children, change identity or disappear in the same native page.
+        const auto parentFor = [&](const QString& id) {
+            const auto parent = parents.value(id);
+            return threadIndices_.contains(parent) ? map.value(parent,active) : active;
+        };
+        QList<QTreeWidgetItem*> retired;
+        QHash<QTreeWidgetItem*,QSet<QTreeWidgetItem*>> detach;
+        for (auto it=map.begin(); it!=map.end();) {
+            auto* row = it.value();
+            const bool gone = !threadIndices_.contains(it.key());
+            auto* parent = row->parent();
+            if (parent && (gone || parent != parentFor(it.key()))) {
+                detach[parent].insert(row);
+                refilter = true;
+            }
+            if (!gone) { ++it; continue; }
+            retired.append(row);
+            it = map.erase(it);
+        }
+        for (auto it=detach.cbegin(); it!=detach.cend(); ++it) detachRows(it.key(),it.value());
+        qDeleteAll(retired);
+        QHash<QTreeWidgetItem*,int> next;
+        for (const auto& value : std::as_const(threads_)) {
             const auto id = value.toObject().value("id").toString();
             auto* row = map.value(id);
-            if (!row || row->parent()) continue;
-            auto* parent = map.value(parents.value(id),active);
-            for (auto* p=parent; p; p=p->parent()) {
-                if (p == row) { parent = active; break; }
+            if (!row) continue;
+            auto* parent = parentFor(id);
+            if (parent != row->parent()) {
+                for (auto* p=parent; p; p=p->parent()) {
+                    if (p == row) { parent = active; break; }
+                }
             }
-            parent->addChild(row);
+            const auto index = next[parent]++;
+            if (parent->child(index) == row) continue;
+            if (auto* old = row->parent()) old->takeChild(old->indexOfChild(row));
+            parent->insertChild(index,row);
+            refilter = true;
         }
         // Count only actual descendants of this thread, even in collapsed branches.
         if (auto* selected = map.value(threadId_)) {
@@ -608,10 +706,11 @@ void Workspace::updateTree(const QJsonArray& threads, bool creating) {
                 }
             }
         }
-        tree_->setCurrentItem(map.value(selectedId,active));
+        auto* selected = map.value(selectedId,active);
+        if (tree_->currentItem() != selected) tree_->setCurrentItem(selected);
     }
-    filterTree();
-    tree_->verticalScrollBar()->setValue(y);
+    if (refilter) filterTree();
+    if (tree_->verticalScrollBar()->value() != y) tree_->verticalScrollBar()->setValue(y);
 }
 
 void Workspace::filterTree() {
@@ -629,8 +728,11 @@ void Workspace::filterTree() {
     if (query.isEmpty()) {
         const QSignalBlocker lock(tree_);
         for (QTreeWidgetItemIterator it(tree_); *it; ++it) {
-            const auto key = (*it)->data(0,Qt::UserRole+1).toString() + '/' + (*it)->data(0,Qt::UserRole).toString();
-            if ((*it)->childCount()) (*it)->setExpanded(!collapsed_.contains(key));
+            if (!(*it)->childCount()) continue;
+            const auto id = (*it)->data(0,Qt::UserRole).toString();
+            const bool folded = (*it)->parent() ? collapsedThreads_.value(treeProject_).contains(id)
+                                                : collapsedProjects_.contains(id);
+            if ((*it)->isExpanded() == folded) (*it)->setExpanded(!folded);
         }
     }
 }

@@ -425,25 +425,28 @@ void SessionModule::ListThreads(QString cursor, QStringList ids, QSet<QString> s
         namedEmpty_.subtract(listing->listed);
         if (before != namedEmpty_.size()) SavePreferences();
         for (const auto& id : std::as_const(namedEmpty_)) {
-            if (!threads_.value(id).fresh && !deleting_.contains(id) && !removed_.contains(id)
-                       && !archived_.contains(id)) {
+            const auto it = threads_.constFind(id);
+            if ((it == threads_.cend() || !it->fresh) && !deleting_.contains(id)
+                && !removed_.contains(id) && !archived_.contains(id)) {
                 if (id == listing->selection) listing->hints.prepend(id);
                 else listing->hints.append(id);
             }
         }
         for (const auto& id : std::as_const(ids)) {
-            if (threads_.value(id).child || deleting_.contains(id)) continue;
+            const auto it = threads_.constFind(id);
+            if (it == threads_.cend() || it->child || deleting_.contains(id)) continue;
             unverifiedRoots_.insert(id);
             if (id == listing->selection) listing->roots.prepend(id);
             else listing->roots.append(id);
         }
         for (const auto& id : std::as_const(order_)) {
             if (listing->listed.contains(id)) continue;
-            const auto thread = threads_.value(id);
-            if (thread.child || thread.busy() || thread.posting || thread.fresh || deleting_.contains(id)
-                || renaming_.contains(id) || thread.lastEvent == listing_
+            const auto it = threads_.find(id);
+            if (it == threads_.end()) continue;
+            if (it->child || it->busy() || it->posting || it->fresh || deleting_.contains(id)
+                || renaming_.contains(id) || it->lastEvent == listing_
                 || (listingView_ != view_ && id == current_)) ids.append(id);
-            else threads_.remove(id);
+            else threads_.erase(it);
         }
         order_ = std::move(ids);
         listingPending_ = false;
@@ -483,8 +486,26 @@ void SessionModule::ListBranches(const std::shared_ptr<Listing>& listing) {
         });
     }
     treeVerified_ = listing->active == 0 && listingError_.isEmpty() && unverifiedRoots_.isEmpty();
+    const auto before = notification_;
     RestoreSelection(*listing);
-    Notify();
+    if (listing->generation != listing_ || notification_ != before) {
+        listing->notifyPending = false;
+        return;
+    }
+    // The roots, selected view and final operation permissions are immediate.
+    // Several independent ancestor replies in the same event loop iteration
+    // need only one intermediate snapshot of the growing tree.
+    if (!listing->active || !listingError_.isEmpty()) {
+        listing->notifyPending = false;
+        return Notify();
+    }
+    if (listing->notifyPending) return;
+    listing->notifyPending = true;
+    QTimer::singleShot(0, &settingsDeadline_, [this, listing, connection = connection_] {
+        if (connection != connection_ || listing->generation != listing_ || !listing->notifyPending) return;
+        listing->notifyPending = false;
+        Notify();
+    });
 }
 
 void SessionModule::FilterArchived(const std::shared_ptr<Listing>& listing) {
@@ -707,9 +728,79 @@ void SessionModule::LoadPage(const QJsonObject& initialPage) {
     Notify();
 }
 
+struct SessionModule::Page {
+    struct Row {
+        QJsonObject item;
+        QJsonValue completedAtMs;
+        bool deferred;
+    };
+    struct Turn {
+        QJsonObject head;
+        QString cursor, error;
+        QSet<QString> seen;
+        QList<Row> buffered;
+        bool complete = false;
+    };
+    QList<Turn> turns;
+    QList<qsizetype> ready;
+    qsizetype first = 0, firstFailure = 0;
+    int active = 0;
+    bool pumping = false, failed = false;
+    quint64 view = 0;
+    QString threadId, sourceCursor, next;
+    Transcript history;
+
+    bool current(const SessionModule& owner) const {
+        return !failed && owner.paging_ && view == owner.view_ && threadId == owner.current_
+            && sourceCursor == owner.cursor_;
+    }
+
+    // Preserve serial side effects. Out-of-order batches cannot acknowledge
+    // input or update approvals until all earlier turns have succeeded.
+    void drain(SessionModule& owner) {
+        if (!current(owner)) return;
+        const auto thread = owner.threads_.find(threadId);
+        while (first < turns.size()) {
+            auto& turn = turns[first];
+            const auto id = turn.head["id"].toString();
+            const bool live = turn.head["status"] == "inProgress" && thread != owner.threads_.end()
+                && thread->activeTurn == id && thread->lastFinished != id && !thread->activity.ended(id);
+            for (const auto& row : std::as_const(turn.buffered)) {
+                const auto& item = row.item;
+                const bool finished = row.completedAtMs.isDouble();
+                owner.CheckSteerReceipt(threadId, id, item);
+                // A native command can still be running after the turn ends.
+                history.item(id, item, row.deferred || finished, row.deferred);
+                if (!live) continue;
+                if (item["type"] == "fileChange" && !finished)
+                    owner.FileChanges(threadId, id, item["id"].toString(), item["changes"], false);
+                auto activityItem = item;
+                if (finished) activityItem["completedAtMs"] = row.completedAtMs;
+                thread->activity.history(id, activityItem);
+            }
+            turn.buffered.clear();
+            // A failed response can follow valid pages (or rows) of this
+            // turn. Apply that prefix, then report the first error in order.
+            if (first == firstFailure) {
+                const auto issue = turn.error;
+                failed = true;
+                turns.clear();
+                history = {};
+                return owner.PageError(issue);
+            }
+            if (!turn.complete) break;
+            history.terminal(turn.head);
+            ++first;
+        }
+    }
+};
+
 void SessionModule::AcceptPage(const QJsonObject& result) {
     if (!result["data"].isArray()) return PageError({});
     auto page = std::make_shared<Page>();
+    page->view = view_;
+    page->threadId = current_;
+    page->sourceCursor = cursor_;
     page->next = result["nextCursor"].toString();
     if (!page->next.isEmpty() && (page->next == cursor_ || visitedPages_.contains(page->next)))
         return PageError(QStringLiteral("历史回合游标重复。"));
@@ -719,10 +810,11 @@ void SessionModule::AcceptPage(const QJsonObject& result) {
         const auto id = turn["id"].toString();
         if (id.isEmpty() || ids.contains(id)) return PageError({});
         ids.insert(id);
-        page->turns.prepend(turn);
+        page->turns.prepend(Page::Turn{turn});
     }
+    page->firstFailure = page->turns.size();
     if (!loaded_ && !page->turns.isEmpty()) {
-        const auto latest = page->turns.last();
+        const auto latest = page->turns.last().head;
         auto& thread = threads_[current_];
         if (latest["status"] == "inProgress" && thread.activeTurn.isEmpty()
             && latest["id"] != thread.lastFinished) {
@@ -740,11 +832,67 @@ void SessionModule::AcceptPage(const QJsonObject& result) {
             thread.activity.clear();
         }
     }
+    // Prefetch the newest turn while reading the contiguous prefix from
+    // the oldest end. Only drain() applies the results, in native order.
+    if (!page->turns.isEmpty()) {
+        page->ready.append(page->turns.size() - 1);
+        for (qsizetype i = 0; i + 1 < page->turns.size(); ++i) page->ready.append(i);
+    }
     LoadItems(page);
 }
 
-void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& cursor) {
-    if (page->turns.isEmpty()) {
+void SessionModule::LoadItems(const std::shared_ptr<Page>& page) {
+    if (page->pumping || !page->current(*this)) return;
+    page->pumping = true;
+    // Codex supports concurrent thread/items/list. A turn's opaque cursor
+    // chain remains serial, including if Request reports an error inline.
+    constexpr int parallelTurns = 3;
+    while (page->current(*this) && page->active < parallelTurns && !page->ready.isEmpty()) {
+        const auto index = page->ready.takeFirst();
+        if (index >= page->firstFailure) continue;
+        const auto& turn = page->turns.at(index);
+        const auto turnId = turn.head["id"].toString();
+        QJsonObject params{{"threadId", current_}, {"turnId", turnId}, {"sortDirection", "asc"}, {"limit", 100},
+                           {"deferOutput", QJsonObject{{"commandExecution", true}, {"mcpToolCall", true}}}};
+        if (!turn.cursor.isEmpty()) params["cursor"] = turn.cursor;
+        ++page->active;
+        Request("thread/items/list", params, [this, page, index, turnId](const QJsonObject& result, const QString& error) {
+            if (!page->current(*this)) return;
+            --page->active;
+            if (index >= page->firstFailure) return LoadItems(page);
+            auto& slot = page->turns[index];
+            const auto fail = [&](const QString& issue) {
+                // Keep earlier cursor chains running, even on inline failure
+                // of the prefetched newest turn. Later replies are obsolete.
+                slot.error = issue;
+                page->firstFailure = index;
+                if (index == page->first) return page->drain(*this);
+                LoadItems(page);
+            };
+            if (!error.isEmpty() || !result["data"].isArray()) return fail(error);
+            const auto rows = result["data"].toArray();
+            for (const auto& value : rows) {
+                const auto row = value.toObject(), item = row["item"].toObject();
+                const bool deferred = row["outputDeferred"].toBool();
+                if (row["turnId"] != turnId || item["id"].toString().isEmpty()
+                    || (deferred && item["type"] != "commandExecution" && item["type"] != "mcpToolCall"))
+                    return fail({});
+                slot.buffered.append(Page::Row{item, row["completedAtMs"], deferred});
+            }
+            slot.cursor = result["nextCursor"].toString();
+            slot.complete = slot.cursor.isEmpty();
+            if (!slot.complete) {
+                if (slot.seen.contains(slot.cursor)) return fail(QStringLiteral("消息分页游标重复。"));
+                slot.seen.insert(slot.cursor);
+                page->ready.prepend(index);
+            }
+            if (index == page->first) page->drain(*this);
+            LoadItems(page);
+        });
+    }
+    page->pumping = false;
+    if (page->current(*this) && !page->active && page->first == page->turns.size()) {
+        const auto view = page->view;
         const auto overlaps = transcript_.prepend(std::move(page->history));
         if (!cursor_.isEmpty()) visitedPages_.insert(cursor_);
         cursor_ = page->next;
@@ -759,7 +907,6 @@ void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& 
         }
         loaded_ = true;
         paging_ = false;
-        const auto view = view_;
         for (auto it = overlaps.cbegin(); it != overlaps.cend(); ++it) {
             const auto turn = it.key();
             for (qsizetype offset = 0; offset < it.value().size(); offset += 100) {
@@ -778,39 +925,4 @@ void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& 
         }
         return Notify();
     }
-    const auto turnId = page->turns.first()["id"].toString();
-    QJsonObject params{{"threadId", current_}, {"turnId", turnId}, {"sortDirection", "asc"}, {"limit", 100},
-                       {"deferOutput", QJsonObject{{"commandExecution", true}, {"mcpToolCall", true}}}};
-    if (!cursor.isEmpty()) params["cursor"] = cursor;
-    Request("thread/items/list", params, [this, view = view_, page, turnId](const QJsonObject& result, const QString& error) {
-        if (view != view_) return;
-        if (!error.isEmpty() || !result["data"].isArray()) return PageError(error);
-        for (const auto& value : result["data"].toArray()) {
-            const auto row = value.toObject(), item = row["item"].toObject();
-            const bool deferred = row["outputDeferred"].toBool();
-            if (row["turnId"] != turnId || item["id"].toString().isEmpty()
-                || (deferred && item["type"] != "commandExecution" && item["type"] != "mcpToolCall"))
-                return PageError({});
-            CheckSteerReceipt(current_, turnId, item);
-            // A native command can still be running after the turn ends.
-            page->history.item(turnId, item, deferred || row["completedAtMs"].isDouble(), deferred);
-            auto& thread = threads_[current_];
-            if (page->turns.first()["status"] == "inProgress" && thread.activeTurn == turnId) {
-                if (item["type"] == "fileChange" && !row["completedAtMs"].isDouble())
-                    FileChanges(current_, turnId, item["id"].toString(), item["changes"], false);
-                auto activityItem = item;
-                if (row["completedAtMs"].isDouble()) activityItem["completedAtMs"] = row["completedAtMs"];
-                thread.activity.history(turnId, activityItem);
-            }
-        }
-        const auto next = result["nextCursor"].toString();
-        if (next.isEmpty()) {
-            page->history.terminal(page->turns.takeFirst());
-            page->cursors.clear();
-        } else {
-            if (page->cursors.contains(next)) return PageError(QStringLiteral("消息分页游标重复。"));
-            page->cursors.insert(next);
-        }
-        LoadItems(page, next);
-    });
 }

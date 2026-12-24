@@ -1,4 +1,5 @@
 #include "SessionModule.h"
+#include "../Shared/NativeGoal.h"
 #include "../Shared/NativeQueueCheck.h"
 
 #include <QUuid>
@@ -43,7 +44,8 @@ QSet<QString> SessionModule::ProtectedThreads() const {
     // Only the roots in this project (and their ancestors) are affected.
     for (auto it = threads_.constBegin(); it != threads_.constEnd(); ++it)
         if (recoveries_.contains(it.key()) || invalidRecoveries_.contains(it.key())
-            || !inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
+            || !inactive(it->status) || it->busy() || it->posting || it->activity.hasRows()
+            || it->activeGoal() || it->goalPending
             || !it->queued.isEmpty() || (it->queueRequest && !it->queueReady)) protect(it.key());
     for (const auto& discovery : discovering_) protect(discovery.parent);
     for (const auto& request : requests_)
@@ -76,6 +78,14 @@ void SessionModule::Removed(QSet<QString> ids) {
     for (const auto& id : std::as_const(ids)) {
         live_.remove(id);
         patches_.remove(id);
+        acceptedSteers_.remove(id);
+        // The native ID is permanently deleted. Do not touch any record on
+        // disk or invalidate a receipt still being matched by a live action.
+        if (!steering_.contains(id) && !queueChanges_.contains(id)) {
+            recoveryEvidence_.remove(id);
+            invalidRecoveries_.remove(id);
+            recoveries_.remove(id);
+        }
         threads_.remove(id);
         discovering_.remove(id);
         archived_.remove(id);
@@ -227,15 +237,31 @@ void SessionModule::CheckDescendants(const std::shared_ptr<TreeCheck>& check, QS
             },
             [this, check, changed](QString failure) {
                 const auto id = check->root;
-                const auto it = threads_.constFind(id);
-                const auto blocked = ProtectedThreads();
                 if (failure.isEmpty() && (check->listing != listing_ || check->project != project_.id
-                    || !deleting_.contains(id) || it == threads_.cend() || it->child || listingPending_
-                    || Subtree(id) != check->tree || blocked.contains(id) || blocked.intersects(check->descendants)
+                    || !deleting_.contains(id) || !threads_.contains(id) || listingPending_
                     || !CheckRoot())) failure = changed;
-                deleting_.subtract(check->tree);
-                if (!failure.isEmpty()) return check->checked({}, failure);
-                check->checked(check->tree | check->descendants, {});
+                if (!failure.isEmpty()) {
+                    deleting_.subtract(check->tree);
+                    return check->checked({}, failure);
+                }
+                // The sidebar may never have opened this root. Listing status
+                // and an empty queue do not rule out a persistent objective.
+                Request("thread/goal/get", {{"threadId", id}},
+                    [this, check, id, changed](QJsonObject result, QString error) {
+                        const bool pending = deleting_.contains(id);
+                        deleting_.subtract(check->tree);
+                        const auto goal = result.value("goal");
+                        if (!error.isEmpty() || !NativeGoal::valid(id, goal))
+                            return check->checked({}, QStringLiteral("无法核实会话目标，已取消操作。"));
+                        if (goal.toObject()["status"] == "active")
+                            return check->checked({}, QStringLiteral("请先核对并暂停活动目标。"));
+                        const auto it = threads_.constFind(id);
+                        const auto blocked = ProtectedThreads();
+                        if (!pending || check->listing != listing_ || check->project != project_.id || it == threads_.cend()
+                            || it->child || listingPending_ || Subtree(id) != check->tree || blocked.contains(id)
+                            || blocked.intersects(check->descendants) || !CheckRoot()) return check->checked({}, changed);
+                        check->checked(check->tree | check->descendants, {});
+                    });
             });
     });
 }

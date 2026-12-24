@@ -61,6 +61,10 @@ QJsonArray SessionModule::QueueRows(const Thread& thread) const {
 
 void SessionModule::NativeAction(const QString& action, QJsonObject params, Reply done) {
     if (!done) return;
+    if (action == "thread/goal/get" || action == "thread/goal/set" || action == "thread/goal/clear"
+        || action == "thread/resume" || action == "thread/messageBoard/read"
+        || action == "hooks/list" || action == "hooks/trust")
+        return CollaborationAction(action, std::move(params), std::move(done));
     if (action == "thread/readState/update" || action == "thread/searchOccurrences" || action == "thread/turns/list")
         return HistoryNativeAction(action, std::move(params), std::move(done));
     if (action == "permissionProfile/list" || action == "thread/backgroundTerminals/list"
@@ -126,7 +130,8 @@ void SessionModule::ApplyQueueChange(const std::shared_ptr<QueueChange>& change)
         || change->turn != thread.activeTurn || change->lastFinished != thread.lastFinished
         || change->permission != permission_ || deleting_.contains(id) || !adapter_->Ready()
         || (!remove && !isolate && !InputBound()) || !CheckRoot()
-        || (start && (thread.status != "idle" || thread.busy() || thread.queued.isEmpty()
+        || (start && (thread.status != "idle" || thread.busy() || thread.goalPending
+                      || !thread.stopAfterGoal.isEmpty() || thread.queued.isEmpty()
                       || thread.queued.first().id != target)))
         return FinishQueueChange(change, QStringLiteral("会话或待发消息已变化，未提交操作。"));
     if (isolate) return Quarantine(change);
@@ -371,6 +376,13 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
     if (it == threads_.end() || it->child || !adapter_->Ready()) return;
     if (!previous) {
         it->queueReady = false;
+        if (it->queueLoading) {
+            // A notification supersedes the whole read, not just its current
+            // page. Coalesce the burst into one fresh read from the beginning.
+            it->queueDirty = true;
+            return;
+        }
+        it->queueDirty = false;
         it->queueLoading = true;
         it->queueRequest = ++nextToken_;
     }
@@ -395,6 +407,7 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
                 return;
             }
             thread->queueLoading = false;
+            if (thread->queueDirty) return ReadQueue(id);
             const auto reject = [&] {
                 const auto reason = error.isEmpty() ? QStringLiteral("内核队列状态未确认，请刷新会话。") : error;
                 if (change && change->checking) return FinishQueueChange(change, reason);
@@ -410,11 +423,7 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
                 const auto key = entry["id"].toString();
                 if (key.isEmpty() || page->ids.contains(key) || !entry["input"].isArray()) return reject();
                 page->ids.insert(key);
-                const QueuedInput row(entry);
-                if (const auto op = steering_.value(id); op && row.id == op->entry.id
-                    && row.fingerprint != op->entry.fingerprint)
-                    op->cancelled = true;
-                page->rows.append(row);
+                page->rows.append(QueuedInput(entry));
             }
             if (!result["nextCursor"].isNull()) {
                 const auto next = result["nextCursor"].toString();
@@ -426,7 +435,11 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
             thread->queued = page->rows;
             QCryptographicHash hash(QCryptographicHash::Sha256);
             hash.addData(id.toUtf8());
-            for (const auto& row : std::as_const(page->rows)) hash.addData(row.fingerprint.toLatin1());
+            for (const auto& row : std::as_const(page->rows)) {
+                if (transfer && !transfer->entry.id.isEmpty() && row.id == transfer->entry.id
+                    && row.fingerprint != transfer->entry.fingerprint) transfer->cancelled = true;
+                hash.addData(row.fingerprint.toLatin1());
+            }
             thread->queueFingerprint = QString::fromLatin1(hash.result().toHex());
             thread->queueReady = true;
             if (change && change->checking) return ApplyQueueChange(change);
@@ -434,9 +447,7 @@ void SessionModule::ReadQueue(const QString& id, const std::shared_ptr<QueuePage
             CheckSteerQueue(id, page->rows);
             if (id == current_ && checkingQueue_) {
                 checkingQueue_ = false;
-                if (!page->rows.isEmpty()) return CheckInterruptedQueue();
-                if (!CheckRoot()) { opening_ = false; return Notify(); }
-                return Open(profile_, false, OpenStage::QueueChecked);
+                return CheckedResume();
             }
             Notify();
         });
@@ -459,7 +470,8 @@ void SessionModule::CheckInterruptedQueue() {
             const auto turns = result["data"].toArray();
             const auto latest = turns.size() == 1 ? turns.first().toObject() : QJsonObject{};
             const auto root = threads_.value(id);
-            if (!error.isEmpty() || latest["id"] != stopped || latest["status"] != "interrupted"
+            if (!error.isEmpty() || root.goal.isUndefined() || root.activeGoal()
+                || latest["id"] != stopped || latest["status"] != "interrupted"
                 || latest["completedAt"].toInteger() <= 0 || stoppedTurns_.value(id) != stopped
                 || !root.queueReady || root.queueRequest != queue || root.queued.isEmpty()
                 || !VerifyProject(error)) return OpenFailure(message, false);

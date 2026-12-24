@@ -47,6 +47,7 @@ def serve():
     reject_rename = True
     archive_owner = None
     removal_checks = 0
+    goal_reads = set()
     removing = False
     reads = 0
     search_roots = ["returning"] + [f"root-{i}" for i in range(1, 65)] if stage == "search-batches" else []
@@ -69,6 +70,10 @@ def serve():
                     projectId=project_id(root, cwd), status=dict(type="idle"), ephemeral=False,
                     canAcceptDirectInput=True, modelProvider=PROVIDER, model=MODEL["model"], turns=[],
                     preview="Returning session", path=str(root / f"{key}.jsonl"))
+
+    def goal(key, status):
+        return dict(threadId=key, objective="Offline check", status=status, tokenBudget=None,
+                    tokensUsed=10, timeUsedSeconds=1, createdAt=100, updatedAt=101)
 
     def empty(key):
         row = dict(thread(key, second), preview="", name="Named without a turn")
@@ -113,9 +118,28 @@ def serve():
             continue
         if stage == "unavailable":
             assert method not in {"thread/start", "thread/resume", "skills/list", "thread/queue/add",
-                                  "thread/delete", "thread/archive", "turn/start"}, method
+                                  "thread/delete", "thread/archive", "turn/start",
+                                  "thread/goal/set", "thread/goal/clear"}, method
             if method == "project/delete":
-                assert removal_checks == 7 and params["projectId"] == config["owner"]
+                assert removal_checks == 13 and params["projectId"] == config["owner"]
+                assert {(7, "offline"), (8, "blind"), (9, "offline"), (10, "blind"),
+                        (11, "offline"), (12, "offline"), (13, "offline"), (13, "blind")} <= goal_reads
+            if method == "thread/goal/get":
+                key = params["threadId"]
+                assert removing and key in ("offline", "blind") and params == dict(threadId=key)
+                assert (removal_checks, key) not in goal_reads
+                goal_reads.add((removal_checks, key))
+                if (removal_checks, key) in ((7, "offline"), (8, "blind")):
+                    send(id=req["id"], result=dict(goal=goal(key, "active")))
+                elif removal_checks == 9 and key == "offline":
+                    send(id=req["id"], error=dict(code=-32603, message="Synthetic unavailable goal"))
+                elif removal_checks == 10 and key == "blind":
+                    send(id=req["id"], result=dict(goal=goal("different-thread", "paused")))
+                elif removal_checks == 11 and key == "offline":
+                    send(id=req["id"], result={})
+                else:
+                    send(id=req["id"], result=dict(goal=goal(key, "paused") if key == "blind" else None))
+                continue
             if method == "thread/read":
                 key = params["threadId"]
                 assert removing and key in ("blind", "away") and params == dict(threadId=key, includeTurns=False)
@@ -129,6 +153,9 @@ def serve():
                 continue
             if method == "thread/queue/list":
                 assert params["limit"] == 1 and params["threadId"] in ("offline", "worker", "blind")
+                if removal_checks == 12 and params["threadId"] == "offline":
+                    assert (12, "offline") in goal_reads
+                    send(method="thread/goal/updated", params=dict(threadId="offline", goal=goal("offline", "active")))
                 if (params["threadId"], removal_checks) in (("worker", 1), ("blind", 5)):
                     send(id=req["id"], result=dict(data=[dict(id="pending")], manualStart=False, nextCursor=None))
                     continue

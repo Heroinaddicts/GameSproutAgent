@@ -17,6 +17,8 @@ QJsonObject SessionModule::Thread::activityFlags() const {
 void SessionModule::FileChanges(const QString& thread, const QString& turn, const QString& item,
                                 const QJsonValue& changes, bool replace) {
     if (thread.isEmpty() || turn.isEmpty() || item.isEmpty()) return;
+    const auto owner = threads_.constFind(thread);
+    if (owner != threads_.cend() && (owner->lastFinished == turn || owner->activity.ended(turn))) return;
     const auto key = qMakePair(turn, item);
     auto& pending = patches_[thread];
     // An older history page or a replayed start cannot overwrite a patch
@@ -56,6 +58,11 @@ void SessionModule::Respond(QJsonValue requestId, QJsonObject result, QString er
 
 void SessionModule::Disconnected(const QString& message) {
     ++connection_;
+    // All callbacks of the previous generation are now rejected in Request.
+    // Deletion tombstones must outlive stale reads, not a new connection.
+    removed_.clear();
+    archived_.clear();
+    navigation_.dirty = true;
     ++view_;
     ++listing_;
     ++skillsRequest_;
@@ -65,6 +72,9 @@ void SessionModule::Disconnected(const QString& message) {
     waitingModel_ = planMode_ = checkingQueue_ = false;
     settingsDeadline_.stop();
     pendingSettings_ = {};
+    hookWritePending_ = false;
+    resumeReason_.clear();
+    FinishResume(QStringLiteral("连接中断，请重新核对原生会话，未重发。"));
     live_.clear();
     releases_.clear();
     searchHits_.clear();
@@ -82,6 +92,11 @@ void SessionModule::Disconnected(const QString& message) {
         thread.activity.clear();
         thread.clearReviews();
         thread.readState = thread.modelReroute = {};
+        thread.goal = QJsonValue::Undefined;
+        thread.goalPending = 0;
+        thread.goalError.clear();
+        thread.stopAfterGoal.clear();
+        thread.hookRuns = {};
         thread.readStamp = thread.readPending = 0;
         thread.reviewer.clear();
         thread.nameUpdated = false;
@@ -91,7 +106,7 @@ void SessionModule::Disconnected(const QString& message) {
         thread.activeFlags = {};
         thread.queued = {};
         thread.queueFingerprint.clear();
-        thread.queueReady = thread.queueLoading = false;
+        thread.queueReady = thread.queueLoading = thread.queueDirty = false;
         thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
     }
@@ -118,9 +133,12 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
     it->fresh = false;
     const bool running = status == "inProgress";
     if (running) {
-        if (it->lastFinished == turnId) return;
+        if (it->lastFinished == turnId || it->activity.ended(turnId)) return;
         if (!stoppedTurns_.take(id).isUndefined()) SavePreferences();
-        if (it->interrupting != turnId) it->interrupting.clear();
+        if (it->interrupting != turnId) {
+            it->interrupting.clear();
+            it->stopAfterGoal.clear();
+        }
         it->activity.event("turn/started", {{"turn", turn}});
         if (it->activeTurn != turnId) {
             it->modelReroute = {};
@@ -146,6 +164,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
             it->activeTurn.clear();
             it->clearReviews();
             it->interrupting.clear();
+            it->stopAfterGoal.clear();
             if (it->status != "systemError") it->status = "idle";
             it->activeFlags = {};
         }
@@ -165,7 +184,18 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         return RefreshListing();
     }
     if (!adapter_->Ready()) return;
-    if (method == "client/mcpStatus") return Notify();
+    // Usage and local MCP availability are projections only. Neither starts
+    // work nor changes ownership, the queue, approvals or subscriber state.
+    if (requestId.isUndefined() && method == "client/mcpStatus") return Publish();
+    if (requestId.isUndefined() && method == "thread/tokenUsage/updated") {
+        const auto id = params["threadId"].toString();
+        auto thread = threads_.find(id);
+        if (thread == threads_.end() || removed_.contains(id)) return;
+        thread->lastEvent = listing_;
+        thread->usage = params["tokenUsage"].toObject();
+        if (id == current_) Publish();
+        return;
+    }
     if (!releases_.isEmpty()) {
         const auto cancel = [this](const QString& id) {
             if (auto check = releases_.value(id); check && check->phase != ReleaseCheck::Unsubscribe)
@@ -176,6 +206,8 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
             const auto native = params["thread"].toObject();
             cancel(native["id"].toString());
             cancel(native["parentThreadId"].toString());
+            cancel(native["source"].toObject()["subAgent"].toObject()["thread_spawn"]
+                       .toObject()["parent_thread_id"].toString());
         }
     }
     if (!requestId.isUndefined()) {
@@ -201,6 +233,8 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
 
     const auto id = params["threadId"].toString();
     if (id.isEmpty() || removed_.contains(id)) return;
+    if (method == "turn/started" || method == "turn/completed" || method == "thread/status/changed")
+        DepartedEvent(id, method, params);
     if (method == "thread/project/updated") {
         // Unassignment preserves the thread and the user's restriction.
         // Invalidate outstanding reads without a thread/deleted tombstone.
@@ -233,6 +267,19 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         patches_.remove(id);
     }
     if (method == "thread/readState/changed") return ReadStateChanged(id, params["readState"].toObject());
+    if (method == "thread/goal/updated" || method == "thread/goal/cleared") {
+        auto it = threads_.find(id);
+        if (it == threads_.end() || !it->projectRoot) return;
+        GoalEvent(*it, params, method == "thread/goal/cleared");
+        return Notify();
+    }
+    if (method == "hook/started" || method == "hook/completed") {
+        auto it = threads_.find(id);
+        if (it == threads_.end()) return;
+        HookEvent(*it, method, params);
+        if (id == current_) Publish();
+        return;
+    }
     if (method == "thread/settings/updated") return SettingsUpdated(id, params["threadSettings"].toObject());
     if (method == "item/started" || method == "item/completed") {
         const auto item = params["item"].toObject();
@@ -257,8 +304,31 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
     }
     auto it = threads_.find(id);
     if (it != threads_.end()) it->lastEvent = listing_;
-    if (it != threads_.end() && method != "turn/started" && method != "turn/completed")
+    if (it != threads_.end() && method != "turn/started" && method != "turn/completed") {
+        const bool hadRows = it->activity.hasRows();
+        const auto progress = it->activity.progress();
         it->activity.event(method, params);
+        const bool progressChanged = progress != it->activity.progress();
+        // A busy thread already protects its ancestors independently of
+        // activity. Otherwise a change in that protection needs a full pass.
+        if (hadRows != it->activity.hasRows() && !it->busy()) navigation_.dirty = true;
+        if (method == "item/agentMessage/delta" || method == "item/plan/delta"
+            || method == "item/reasoning/summaryTextDelta" || method == "item/commandExecution/outputDelta"
+            || method == "item/mcpToolCall/progress") {
+            if (id == current_) transcript_.update(method, params);
+            const bool activity = method == "item/plan/delta" || progressChanged;
+            if (id == current_ || activity) StreamChanged(id, activity);
+            return;
+        }
+        const bool item = method == "item/started" || method == "item/completed";
+        const auto type = item ? params["item"].toObject()["type"].toString() : QString{};
+        if ((item && type != "userMessage" && type != "subAgentActivity")
+            || method == "item/fileChange/patchUpdated" || method == "turn/plan/updated" || method == "error") {
+            if (id == current_) transcript_.update(method, params);
+            if (!navigation_.dirty) navigation_.activityChanges.insert(id);
+            return Publish();
+        }
+    }
     if (method == "serverRequest/resolved" || method == "turn/completed" || method == "thread/closed") {
         const auto turnId = params["turn"].toObject()["id"].toString();
         if (method == "turn/completed" && patches_.contains(id)) {
@@ -308,16 +378,21 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
     } else if (method == "thread/status/changed") {
         it->setStatus(params["status"].toObject());
     } else if (method == "thread/queue/changed") {
-        if (!it->child) ReadQueue(id);
+        if (it->child) return;
+        // A -> B -> A invalidates a press immediately. A submitted operation
+        // still checks its own identities against a fresh, complete read.
+        const bool ready = it->queueReady;
+        ReadQueue(id);
+        if (ready) Notify();
         return;
     } else if (method == "thread/name/updated") {
         it->name = params["threadName"].toString().trimmed();
         it->nameUpdated = true;
-    } else if (method == "thread/tokenUsage/updated") {
-        it->usage = params["tokenUsage"].toObject();
     } else if (method == "thread/closed") {
         it->activeTurn.clear();
         it->interrupting.clear();
+        it->stopAfterGoal.clear();
+        it->goalPending = 0;
         it->fresh = false;
         it->modelReroute = {};
         it->clearReviews();

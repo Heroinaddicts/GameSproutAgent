@@ -14,7 +14,7 @@ import tempfile
 SOURCE = Path(__file__).absolute().parent
 MANIFEST = "manifest.json"
 SKILLS = {
-    "asset-engineering": ("asset.py", "platforms.py"),
+    "asset-engineering": ("asset.py", "platforms.py", "check_hook.py"),
     "cpp-engineering": ("cpp.py",),
     "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py", "ReaRuntime.def", "host_tools.py",
                            "evidence.py", "multi.py", "batch.py", "rea_mcp.py", "rea_mcp.mjs"),

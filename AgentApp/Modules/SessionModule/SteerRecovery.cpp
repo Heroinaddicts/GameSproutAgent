@@ -99,8 +99,12 @@ bool isolateFile(const QString& path, const QByteArray& digest) {
 // Load only the original input awaiting a native receipt. A corrupt file
 // must never affect a different thread or be replaced by its next write.
 void SessionModule::LoadRecovery(const QString& id) {
-    if (id.isEmpty() || loadedRecoveries_.contains(id)) return;
-    loadedRecoveries_.insert(id);
+    // A negative lookup belongs to the projected row, not a process-wide
+    // set of every visited project. Keep actual unresolved evidence intact.
+    auto thread = threads_.find(id);
+    if (thread == threads_.end() || thread->recoveryChecked) return;
+    thread->recoveryChecked = true;
+    if (recoveries_.contains(id) || invalidRecoveries_.contains(id)) return;
     QJsonObject row;
     QByteArray fileDigest;
     const bool readable = readRecord(recoveryPath(projects_->DataDirectory(), id), id, row, &fileDigest);

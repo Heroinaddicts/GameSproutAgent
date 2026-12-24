@@ -79,6 +79,8 @@ public:
     }
 
     QString progress() const { return progress_; }
+    bool hasRows() const { return !plan_.isEmpty() || !actions_.isEmpty(); }
+    bool ended(const QString& turn) const { return ended_.contains(turn); }
     void clear() { *this = AgentActivity{}; }
 
 private:

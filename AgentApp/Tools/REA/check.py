@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,7 +26,7 @@ def main():
     parser.add_argument("--arch", required=True, choices=("arm64", "x64"))
     parser.add_argument("--scratch", type=Path, default=APP.parent / "build-tools/rea-check")
     args = parser.parse_args()
-    node, package = install.backend.verify_runtime(args.root, args.arch)
+    node, package, flags, env = install.verify_installation(args.root, args.arch)
     if args.scratch.is_relative_to(args.root):
         parser.error("keep the scratch directory outside the verified runtime")
     install.prepare(args.scratch, create=True)
@@ -35,13 +34,6 @@ def main():
         ReaDelivery.check(args.root, Path(work))
     scripts = APP / "Modules/ToolRunModule"
     base = (scripts / "rea_inspect.mjs").read_text(encoding="utf-8")
-    env = {"PATH": str(node.parent), "SystemRoot": os.environ["SystemRoot"]}
-    flags = ["--permission", f"--allow-fs-read={package}", "--no-addons", "--no-global-search-paths",
-             "--disallow-code-generation-from-strings", "--max-old-space-size=192"]
-    version = subprocess.check_output([node, *flags, install.PINS["Script"], "--version"], cwd=package,
-                                      env=env, timeout=15).decode().strip()
-    if version != install.PINS["Version"]:
-        raise AssertionError(f"Unexpected REA CLI version: {version}")
 
     def inspect(data, view, other=None, *, query="", limit=16, **options):
         runner = base

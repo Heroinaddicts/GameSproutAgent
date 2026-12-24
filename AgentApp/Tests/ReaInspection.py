@@ -158,6 +158,10 @@ def verify_il(pages):
     assert pages["tail"]["items"] == ["IL_0040: ldc.i4.s 42", "IL_0042: ret"], pages["tail"]
 
 
+def windows_arch():
+    return {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}[platform.machine().lower()]
+
+
 def configure_runtime(root, env, suite, agent):
     if suite == "offline":
         env["AGENTAPP_REA_ROOT"] = str(root / "missing-rea")
@@ -174,9 +178,17 @@ def configure_runtime(root, env, suite, agent):
     node = runtime / ("node.exe" if os.name == "nt" else "node")
     assert node.is_file() and (runtime / "node_modules/rea-agents/scripts/rea.mjs").is_file(), runtime
     if os.name == "nt" and suite == "runtime":
-        # Only this isolated copy will be altered after a successful page.
+        # Use the same offline installation as Setup. Only this fresh tree is mutated later.
         private = root / "runtime"
-        shutil.copytree(runtime, private, symlinks=True)
+        assert root.is_absolute() and Path(sys.executable).is_absolute() and not os.path.lexists(private)
+        installer = repo / "AgentApp/Tools/REA/install.py"
+        child = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
+        for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"):
+            child[key] = str(root)
+        subprocess.run([sys.executable, "-I", "-S", "-B", installer, "--arch", windows_arch(),
+                        "--from-runtime", runtime, "--root", private, "--install"],
+                       cwd=root, env=child, stdin=subprocess.DEVNULL, check=True)
+        assert not (private / "node.exe").samefile(node)
         runtime = private
         # The spelling of the local launcher's path can differ from its final handle path.
         spelling = str(runtime.absolute())
@@ -196,8 +208,7 @@ def check_host_catalog(runtime):
     package = runtime / "node_modules/rea-agents"
     if os.name == "nt":
         installer = runpy.run_path(str(app / "Tools/REA/install.py"))
-        arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}
-        installer["check_node"](node, arch[platform.machine().lower()])
+        installer["check_node"](node, windows_arch())
         installer["check_package"](package)
     manifest = json.loads((package / ".codex-plugin/plugin.json").read_bytes())
     assert manifest["name"] == "rea" and manifest["version"] == "7.1.0"

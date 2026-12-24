@@ -106,6 +106,10 @@ def handle_project(root, req, send):
         assert set(params) <= {"cursor", "limit"} and not params.get("cursor")
         send(id=req["id"], result=dict(data=[], nextCursor=None))
         return True
+    if method == "thread/goal/get":
+        assert set(params) == {"threadId"} and isinstance(params["threadId"], str) and params["threadId"]
+        send(id=req["id"], result={"goal": None})
+        return True
     if method == "thread/queue/list":
         # Peers with queue mutations handle this method before calling us.
         assert params["threadId"] and not params.get("cursor")

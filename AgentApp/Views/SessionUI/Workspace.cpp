@@ -1,4 +1,5 @@
 #include "Workspace.h"
+#include "SessionTools.h"
 #include "Widgets.h"
 #include "Transcript.h"
 #include "RequestPanel.h"
@@ -190,6 +191,7 @@ void Workspace::showSidebar(bool visible) {
         restoreNavigation_ = false;
         if (!compact_) navigation_->show();
     }
+    thinking_->deferLayout(!visible);
     sidebar_->setVisible(visible);
     toggleSidebar_->setChecked(visible);
     split_->refresh();
@@ -212,47 +214,82 @@ QString Workspace::activityLabel(Activity activity,bool compact) {
     return {};
 }
 
-void Workspace::render() {
-    const auto state = sessions_.Snapshot();
-    const bool creating = state.value("creatingThread").toBool();
-    const bool projectReady = projects_.ProjectsReady();
-    const bool navigate = canNavigate(state);
-    if (navigation_->isEnabled() != navigate) projectsChanged_ = true;
-    navigation_->setEnabled(navigate);
-    refreshThreads_->setEnabled(navigate);
-    reconnect_->setEnabled(!creating && !projectPending_);
-    const auto project = projects_.ActiveProjectId();
-    const bool aligned = state.value("projectId").toString() == project;
-    const bool unavailable = aligned && state.value("rootUnavailable").toBool();
-    if (unavailable) {
-        if (preview_) preview_->reject();
-        if (historyDialog_) historyDialog_->reject();
-    }
-    const auto thread = aligned ? state.value("threadId").toString() : QString{};
-    const bool switched = projectId_ != project || threadId_ != thread;
-    if (sessionDialog_ && (switched || unavailable || !state.value("ready").toBool()))
-        sessionDialog_->reject();
-    if (switched) {
-        if (preview_) preview_->reject();
-        if (historyDialog_ && projectId_ != project) historyDialog_->reject();
-        if (!projectId_.isEmpty() && !threadId_.isEmpty()) {
-            auto& prior = drafts_[{projectId_,threadId_}];
-            prior.text = input_->toPlainText();
-            prior.position = input_->textCursor().position();
+void Workspace::discardEmptyDraft(const std::pair<QString,QString>& key) {
+    if (key.first == projectId_ && key.second == threadId_) return;
+    const auto it = drafts_.find(key);
+    if (it != drafts_.end() && it->pending == Draft::Pending::None && !it->guiding &&
+        it->text.isEmpty() && it->skillPath.isEmpty() && it->skillName.isEmpty() &&
+        it->steerError.isEmpty() && it->sendError.isEmpty()) drafts_.erase(it);
+}
+
+void Workspace::updateMessages(const QJsonObject& state,bool switched,bool busy) {
+    const auto revision = state.value("messagesRevision").toInteger(-1);
+    const auto messages = state.value("messages").toArray();
+    const bool changed = switched || revision < 0 || revision != messagesRevision_ || messages.size() != messageSlots_.size();
+    if (!changed && busy == lastBusy_) return;
+    bool reset = switched || messagesRevision_ < 0 || messages.size() < messageSlots_.size() ||
+        (changed && state.value("messagesBaseRevision").toInteger(-1) != messagesRevision_);
+    QList<ChatTranscript::Change> chat, summary;
+    // Nonnegative entries index chat. A complemented index identifies a public
+    // reasoning row, so an interleaved stream never shifts either projection.
+    const auto append = [this](const QJsonValue& value,bool thinking) {
+        auto& rows = thinking ? summaryRows_ : conversationRows_;
+        messageSlots_.append(thinking ? ~rows.size() : rows.size());
+        rows.append(value);
+    };
+    if (!reset && changed) {
+        const auto appends = state.value("messageAppends").toObject();
+        qsizetype previous = -1;
+        for (const auto& position : state.value("messageChanges").toArray()) {
+            const auto i = position.toInteger(-1);
+            if (i <= previous || i > messageSlots_.size() || i >= messages.size()) { reset = true; break; }
+            previous = i;
+            const auto value = messages.at(i);
+            const bool thinking = value.toObject().value("role") == "reasoning";
+            QString fragment;
+            if (i == messageSlots_.size()) append(value,thinking);
+            else {
+                const auto slot = messageSlots_.at(i);
+                if ((slot < 0) != thinking) { reset = true; break; }
+                fragment = appends.value(QString::number(i)).toString();
+                if (thinking) summaryRows_.replace(~slot,value);
+                else conversationRows_.replace(slot,value);
+            }
+            const auto slot = messageSlots_.at(i);
+            (thinking ? summary : chat).append(ChatTranscript::Change{thinking ? ~slot : slot,std::move(fragment)});
         }
-        projectId_ = project;
-        threadId_ = thread;
-        const QSignalBlocker lock(input_);
-        const auto draft = drafts_.value({projectId_,threadId_});
-        input_->setPlainText(draft.text);
-        auto cursor = input_->textCursor();
-        cursor.setPosition(qBound(0,draft.position,int(draft.text.size())));
-        input_->setTextCursor(cursor);
-        if (compact_ && !thread.isEmpty()) navigation_->hide();
+        if (messageSlots_.size() != messages.size() || (chat.isEmpty() && summary.isEmpty())) reset = true;
     }
+    if (reset) {
+        messageSlots_.clear();
+        messageSlots_.reserve(messages.size());
+        summaryRows_ = {};
+        conversationRows_ = {};
+        for (const auto& value : messages) append(value,value.toObject().value("role") == "reasoning");
+    }
+    if (reset || !chat.isEmpty() || lastBusy_ != busy)
+        history_->display(conversationRows_,switched,busy,reset ? nullptr : &chat);
+    if (reset || !summary.isEmpty())
+        thinking_->display(summaryRows_,switched,false,reset ? nullptr : &summary);
+    lastBusy_ = busy;
+    messagesRevision_ = revision;
+}
+
+QJsonObject Workspace::threadRow(const QString& id) const {
+    const auto index = threadIndices_.value(id,-1);
+    return index < 0 ? QJsonObject{} : threads_.at(index).toObject();
+}
+
+void Workspace::updateNavigation(const QJsonObject& state,bool aligned,bool switched) {
+    const auto revision = aligned ? state.value("threadsRevision").toInteger(-1) : -1;
+    const auto requests = aligned ? state.value("requests").toArray() : QJsonArray{};
+    if (revision >= 0 && revision == threadsRevision_ && !switched && !projectsChanged_ &&
+        requestRows_ == requests) return;
     const auto threads = aligned ? state.value("threads").toArray() : QJsonArray{};
+    requestRows_ = requests;
+    threadsRevision_ = revision;
     QHash<QString,Activity> waiting;
-    for (const auto& value : state.value("requests").toArray()) {
+    for (const auto& value : requests) {
         const auto request = value.toObject();
         const auto id = request.value("params").toObject().value("threadId").toString();
         if (id.isEmpty()) continue;
@@ -273,21 +310,29 @@ void Workspace::render() {
         else if (row["waitingOnApproval"].toBool()) waiting.insert(id,Activity::Approval);
         else if (row["strictReview"].toBool()) waiting.insert(id,Activity::StrictReview);
     }
-    QJsonObject selected;
     bool changed = projectsChanged_ || switched || threads.size() != threads_.size() || waiting != waiting_;
-    for (qsizetype i=0; i<threads.size(); ++i) {
+    bool reordered = threads.size() != threads_.size();
+    for (qsizetype i=0; !reordered && i<threads.size(); ++i) {
         const auto row = threads.at(i).toObject();
-        if (row.value("id") == thread) selected = row;
-        if (changed || row == threads_.at(i)) continue;
         const auto old = threads_.at(i).toObject();
-        for (const auto* key : {"id","parentThreadId","title","isSubAgent","status","operationPending","canAcceptDirectInput","unread"})
+        if (row == old) continue;
+        if (old["id"] != row["id"]) reordered = true;
+        if (!changed) for (const auto* key : {"parentThreadId","title","isSubAgent","status","operationPending","canAcceptDirectInput","unread"})
             if (old.value(key) != row.value(key)) { changed = true; break; }
     }
+    if (reordered) {
+        threadIndices_.clear();
+        for (qsizetype i=0; i<threads.size(); ++i)
+            threadIndices_.insert(threads.at(i).toObject().value("id").toString(),i);
+    }
     threads_ = threads;
-    if (changed) {
+    if (changed || reordered) {
         projectsChanged_ = false;
-        waiting_ = waiting;
-        updateTree(threads,creating);
+        waiting_ = std::move(waiting);
+        updateTree(state.value("creatingThread").toBool());
+        const auto thread = threadId_;
+        const auto project = projectId_;
+        const auto selected = threadRow(thread);
         selectedTitle_ = selected.value("title").toString().simplified();
         subAgent_ = selected.value("isSubAgent").toBool();
         readOnly_ = !thread.isEmpty() && (subAgent_ || !selected.value("canAcceptDirectInput").toBool());
@@ -299,7 +344,60 @@ void Workspace::render() {
         title_->setText(selectedTitle_);
         title_->setToolTip(selectedTitle_.toHtmlEscaped());
     }
+}
 
+void Workspace::render() {
+    const auto state = sessions_.Snapshot();
+    const bool creating = state.value("creatingThread").toBool();
+    const bool projectReady = projects_.ProjectsReady();
+    const bool navigate = canNavigate(state);
+    if (navigation_->isEnabled() != navigate) projectsChanged_ = true;
+    navigation_->setEnabled(navigate);
+    refreshThreads_->setEnabled(navigate);
+    reconnect_->setEnabled(!creating && !projectPending_);
+    const auto project = projects_.ActiveProjectId();
+    const bool aligned = state.value("projectId").toString() == project;
+    const bool unavailable = aligned && state.value("rootUnavailable").toBool();
+    if (unavailable) {
+        if (preview_) preview_->reject();
+        if (historyDialog_) historyDialog_->reject();
+    }
+    const auto thread = aligned ? state.value("threadId").toString() : QString{};
+    const bool switched = projectId_ != project || threadId_ != thread;
+    // dialogCurrent rejects replies while a project update is pending, even on rename.
+    if (sessionDialog_ && (switched || unavailable || projectPending_ || !state.value("ready").toBool()))
+        sessionDialog_->reject();
+    if (switched) {
+        const auto previous = std::pair{projectId_,threadId_};
+        if (preview_) preview_->reject();
+        if (historyDialog_ && projectId_ != project) historyDialog_->reject();
+        if (!projectId_.isEmpty() && !threadId_.isEmpty()) {
+            auto& prior = drafts_[{projectId_,threadId_}];
+            prior.text = input_->toPlainText();
+            prior.position = input_->textCursor().position();
+        }
+        projectId_ = project;
+        threadId_ = thread;
+        discardEmptyDraft(previous);
+        const QSignalBlocker lock(input_);
+        const auto draft = drafts_.value({projectId_,threadId_});
+        input_->setPlainText(draft.text);
+        auto cursor = input_->textCursor();
+        cursor.setPosition(qBound(0,draft.position,int(draft.text.size())));
+        input_->setTextCursor(cursor);
+        if (compact_ && !thread.isEmpty()) navigation_->hide();
+    }
+    updateNavigation(state,aligned,switched);
+    const auto selected = threadRow(thread);
+    // An intermediate listing (or a lost root) cannot establish absence.
+    // Prune folded entries only after the host has verified the entire tree.
+    if (aligned && !unavailable && state.value("canRemoveProject").toBool()) {
+        const auto folded = collapsedThreads_.find(project);
+        if (folded != collapsedThreads_.end()) {
+            folded->removeIf([this](const QString& id) { return !threadIndices_.contains(id); });
+            if (folded->isEmpty()) collapsedThreads_.erase(folded);
+        }
+    }
     const bool ready = state.value("ready").toBool();
     const bool busy = aligned && state.value("busy").toBool();
     const bool hasThread = aligned && !thread.isEmpty();
@@ -332,12 +430,8 @@ void Workspace::render() {
     updateActivities(selected,busy,ready);
     auto target = selected;
     if (threadPopup_) {
-        target = {};
-        for (const auto& value : threads) {
-            const auto row = value.toObject();
-            if (row.value("id") == menuTarget_ && menuProject_ == project &&
-                row.value("title").toString().simplified() == menuTitle_) { target = row; break; }
-        }
+        target = threadRow(menuTarget_);
+        if (menuProject_ != project || target.value("title").toString().simplified() != menuTitle_) target = {};
     }
     const bool available = !unavailable && navigate && ready && !target.isEmpty() &&
         !target.value("isSubAgent").toBool() && !target.value("operationPending").toBool();
@@ -354,7 +448,6 @@ void Workspace::render() {
     terminals_->setEnabled(available && target.value("id") == thread);
     terminals_->setToolTip(terminals_->isEnabled() ? QStringLiteral("查看当前会话的后台终端") :
                                                     QStringLiteral("请先打开此会话。"));
-    const auto messages = aligned ? state.value("messages").toArray() : QJsonArray{};
     const auto error = state.value("error").toString();
     const auto profile = state.value("profileId").toString();
     if (modelsChanged_ || switched || profile != profileId_) {
@@ -405,17 +498,7 @@ void Workspace::render() {
     updateQueue(hasThread ? state.value("queued").toArray() : QJsonArray{},switched);
     auto& draft = drafts_[{projectId_,threadId_}];
     const bool submitting = draft.pending != Draft::Pending::None;
-    if (switched || projected_ != messages) {
-        projected_ = messages;
-        conversationRows_ = {};
-        summaryRows_ = {};
-        for (const auto& entry : messages) {
-            if (entry.toObject().value("role") == "reasoning") summaryRows_.append(entry);
-            else conversationRows_.append(entry);
-        }
-    }
-    history_->display(conversationRows_,switched,busy);
-    thinking_->display(summaryRows_,switched,false);
+    updateMessages(aligned ? state : QJsonObject{},switched,busy);
     requests_->display(aligned ? state : QJsonObject{});
     earlier_->setVisible(hasThread && state.value("hasMore").toBool());
     latest_->setVisible(!history_->Following());
@@ -447,6 +530,18 @@ void Workspace::render() {
     remove_->setToolTip(!project.isEmpty() && !remove_->isEnabled()
         ? QStringLiteral("请等会话列表和 Agent 状态核对完毕，并先处理进行中的任务或审批。")
         : QStringLiteral("删除项目记录，保留本地目录和原生会话历史。"));
+    sessionTools_->setVisible(aligned && !project.isEmpty() && !subAgent_);
+    sessionTools_->setEnabled(projectActions && ready && !creating);
+    const auto goal = state.value("goal").toObject();
+    const bool activeGoal = hasThread && ready && state.value("goalKnown").toBool() &&
+        goal.value("threadId") == thread && goal.value("status") == "active";
+    const auto toolsTip = !ready ? QStringLiteral("连接已断开，目标和 Hooks 状态未知。") :
+        QStringLiteral("管理会话目标、只读消息板与 Hooks");
+    if (sessionTools_->toolTip() != toolsTip) sessionTools_->setToolTip(toolsTip);
+    const auto stopTip = activeGoal ? QStringLiteral("中断当前回合，并请求暂停活动目标。") :
+                                      QStringLiteral("请求中断当前回合。");
+    if (stop_->toolTip() != stopTip) stop_->setToolTip(stopTip);
+    if (toolsPanel_ && toolsPanel_->isVisible() && !switched && ready) toolsPanel_->display(state);
     const bool editable = hasThread && !unavailable && !readOnly_ && !projectPending_;
     const bool selectable = projectActions && !busy && !subAgent_ && !checkingPermission;
     const bool changeSettings = hasThread && state.value("canChangeSettings").toBool();
@@ -501,6 +596,8 @@ void Workspace::render() {
         else if (subAgent_) status = busy ? QStringLiteral("Agent 正在运行 · 仅供查看") : QStringLiteral("Agent · 只读会话");
         else if (checkingPermission) status = QStringLiteral("正在与 Codex 核对会话权限…");
         else if (!hasThread) status = QStringLiteral("选择左侧会话查看历史，或右键点击项目新建会话。");
+        else if (!state.value("resumeReason").toString().isEmpty()) status = state.value("resumeReason").toString();
+        else if (!state.value("goalError").toString().isEmpty()) status = state.value("goalError").toString();
         else if (!showPermission) status = QStringLiteral("会话权限未确认，请检查模型设置和连接状态。");
         else if (readOnly_) status = QStringLiteral("会话未开放输入，请核对模型配置和连接状态。");
         else if (busy) status = QStringLiteral("正在处理 · 新消息将自动排队");
